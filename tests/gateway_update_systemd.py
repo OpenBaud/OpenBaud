@@ -33,7 +33,7 @@ def run(*args, **kwargs):
 
 def api(path, body=None, key=TOKEN):
     req = Request("http://127.0.0.1:%d/api/%s" % (PORT,path),
-                  headers={"X-GW-Token":key,"Content-Type":"application/json"},
+                  headers={"X-GW-Token":key,"Content-Type":"application/json","X-GW-Setup":"1"},
                   data=json.dumps(body).encode() if body is not None else None)
     with urlopen(req, timeout=5) as r:
         return json.load(r)
@@ -101,7 +101,7 @@ def fixture(url):
         return io.BytesIO(json.dumps(meta).encode())
     return pkg.open('rb')
 g['open_release']=fixture
-u['main'](sys.argv[1:])
+sys.exit(u['cli'](sys.argv[1:]))
 """)
     (DIR/"openbaud-update").chmod(0o755)
     # The first trial prevents just the new executable from starting. The same binary

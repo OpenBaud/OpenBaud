@@ -618,6 +618,47 @@ test("resume failure preserves attachments and history across navigation; retry 
     assert.equal(h.t.store.files.has("a"), false);
   } finally { h.close(); }
 });
+test("gateway update checks the release and installs only the confirmed tag and digest", async () => {
+  const h = await harness();
+  try {
+    h.t.store.token = "console-test-token";
+    const path = "/api/settings/gateway-update";
+    const prior = {phase:"idle", installedVersion:"0.3.1", configured:true};
+    const release = {tag:"v0.4.0", digest:"9".repeat(64)};
+    const available = {...prior, phase:"available", release};
+    let snap = prior, installs = 0;
+    h.routes.set("GET "+path, () => response(snap));
+    h.routes.set("POST "+path+"/check", opts => {
+      assert.equal(opts.headers["X-GW-Setup"],"1");
+      snap = available;
+      return response(available);
+    });
+    h.routes.set("POST "+path+"/install", opts => {
+      assert.equal(opts.headers["X-GW-Token"],"console-test-token");
+      assert.equal(opts.headers["X-GW-Setup"],"1");
+      assert.deepEqual(JSON.parse(opts.body),{tag:release.tag,digest:release.digest});
+      installs++;
+      return response({...available,phase:"downloading"});
+    });
+    h.$("#btn-settings").click();
+    h.$("#tab-device").click();
+    await settle();
+    h.$("#gateway-update").open = true;
+    await settle();
+    h.$("#gateway-update-check").click();
+    await settle();
+    assert.equal(h.$("#gateway-update-install").hidden,false);
+    assert.equal(h.$("#gateway-update-notes").href,"https://github.com/OpenBaud/OpenBaud/releases/tag/v0.4.0");
+    h.w.confirm = () => false;
+    h.$("#gateway-update-install").click();
+    assert.equal(installs,0);
+    h.w.confirm = () => true;
+    h.$("#gateway-update-install").click();
+    await settle();
+    assert.equal(installs,1);
+    assert.equal(h.$("#gateway-update-install").hidden,true);
+  } finally { h.close(); }
+});
 test("device settings change access token and require sign-in with the new token", async () => {
   const h = await harness({auth:true});
   try {

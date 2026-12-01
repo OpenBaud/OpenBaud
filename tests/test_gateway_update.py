@@ -59,6 +59,15 @@ class GatewayUpdateTest(unittest.TestCase):
         self.assertEqual(self.restore_checks,["v0.3.2","v0.3.1"])
         self.assertEqual(self.bin.read_bytes(),b"old executable")
 
+    def test_unhealthy_old_service_stops_retrying_and_keeps_boot_recovery(self):
+        def unavailable(*args): raise self.u["UpdateError"]("Health unavailable")
+        self.globals["healthy"]=unavailable
+        self.assertEqual(self.work()["phase"],"recoveryRequired")
+        self.assertEqual(self.bin.read_bytes(),b"old executable")
+        self.assertTrue(self.u["read"]("transaction.json"))
+        self.u["recover"]()
+        self.assertEqual(self.u["read"]("state.json")["phase"],"rolledBack")
+
     def test_boot_after_interruption(self):
         class PowerLoss(BaseException): pass
         def off(*args): raise PowerLoss()

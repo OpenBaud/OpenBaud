@@ -1,7 +1,6 @@
 #!/usr/bin/python3
 """OpenBaud gateway updater. Systemd runs the install outside gw-agent's cgroup."""
 import contextlib
-import errno
 import fcntl
 import gzip
 import hashlib
@@ -17,6 +16,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
                             build_opener)
@@ -216,6 +216,7 @@ def active_binary():
     pid = int(systemctl("show", "--property=MainPID", "--value", UNIT))
     if not pid or not os.path.samefile("/proc/%d/exe" % pid, BIN):
         raise UpdateError("gw-agent.service is not running the managed executable")
+    return pid
 
 
 def gateway(port, endpoint):
@@ -245,9 +246,13 @@ def running(port):
 def healthy(port, tag, required):
     deadline = time.monotonic() + 90
     consecutive = 0
+    last_pid = None
     while time.monotonic() < deadline:
         try:
-            active_binary()
+            pid = active_binary()
+            if pid != last_pid:
+                consecutive = 0
+                last_pid = pid
             status = gateway(port, "status")
             if (status["app"] == "gw-agent" and status["version"] == tag[1:]
                     and required.issubset(running(port))):
@@ -283,9 +288,15 @@ def restore(s, restart):
     state(s, "restoring")
     copy_binary(ROOT / "previous", BIN)
     if restart:
-        systemctl("reset-failed", UNIT)
-        systemctl("restart", UNIT)
-        healthy(tx["port"], tx["old"], set(tx["instances"]))
+        try:
+            systemctl("reset-failed", UNIT)
+            systemctl("restart", UNIT)
+            healthy(tx["port"], tx["old"], set(tx["instances"]))
+        except (OSError, ValueError, KeyError, UpdateError, subprocess.SubprocessError):
+            # The old bytes are already durable. Retain the boot journal, but
+            # do not restart an unhealthy old service repeatedly from this worker.
+            state(s, "recoveryRequired", detail="Previous binary restored; inspect gw-agent.service and restart it after resolving the fault")
+            return
     state(s, "rolledBack", detail=s.get("detail") or "Previous executable restored")
     clear_journal()
 
@@ -381,6 +392,8 @@ def worker(job):
         except Exception as exc:
             # Do not write a proxy URL, authorization header or service environment into status.
             detail = str(exc) if isinstance(exc, UpdateError) else type(exc).__name__
+            if isinstance(exc, HTTPError):
+                detail = "HTTP " + str(exc.code) + " while requesting release or gateway status"
             if read("transaction.json"):
                 s["detail"] = detail
                 restore(s, True)
@@ -391,7 +404,10 @@ def worker(job):
 def recover():
     try:
         with lock(False):
-            s = read("state.json")
+            try:
+                s = read("state.json")
+            except (ValueError, UnicodeError):
+                s = {}   # A damaged display record must not block an otherwise healthy boot.
             if read("transaction.json"):
                 restore(s, False)
             elif s.get("phase") in BUSY:
@@ -459,12 +475,17 @@ def main(args):
         raise UpdateError("Unsupported updater command")
 
 
-if __name__ == "__main__":
+def cli(args):
     try:
-        main(sys.argv[1:])
+        main(args)
+        return 0
     except BlockingIOError:
         print(json.dumps({"error":"An update operation is already in progress"}))
-        sys.exit(2)
+        return 2
     except (OSError, ValueError, KeyError, UpdateError, subprocess.SubprocessError) as exc:
         print(json.dumps({"error":str(exc) if isinstance(exc, UpdateError) else type(exc).__name__}))
-        sys.exit(2)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(cli(sys.argv[1:]))

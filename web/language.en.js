@@ -1,4 +1,5 @@
 export default Object.freeze({
+  "旧程序已还原，请检查网关服务状态。": "The previous executable was restored. Check the gateway service.",
   "OpenBaud 在线升级": "OpenBaud updates",
   "查看版本说明": "Release notes",
   "检查网关更新": "Check for gateway updates",

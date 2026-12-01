@@ -27,6 +27,7 @@ static void usage(const char *argv0)
 
 int main(int argc, char **argv)
 {
+    if (argc == 2 && !strcmp(argv[1], "--version")) { puts(GW_VERSION); return 0; }
     const char *entry=strrchr(argv[0],'/'); entry=entry?entry+1:argv[0];
     if ((argc==1 && !strcmp(entry,"lanbridge-setup")) ||
         (argc==2 && !strcmp(argv[1],"--lanbridge-identity"))) {

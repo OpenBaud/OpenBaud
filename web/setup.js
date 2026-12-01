@@ -957,6 +957,77 @@ $("#ntp-form").onsubmit = (event) => { event.preventDefault(); return recoveryAc
 /* GitHub release pages show "rust-v0.1.2" tags and "sha256:<hex>" digests; accept them as pasted. */
 const releaseVersion = text => text.trim().replace(/^(?:rust-)?v/i, "");
 const releaseDigest = text => text.trim().replace(/^sha256:\s*/i, "").toLowerCase();
+const updateSection = $("#gateway-update");
+const updateLabels = {
+  idle:"可检查 GitHub 上的最新正式版。", checking:"正在检查网关版本…",
+  current:"当前已是最新正式版。", available:"有新版本可用。",
+  downloading:"正在下载并校验程序包…", verifying:"正在重启网关并验证采集任务…",
+  restoring:"正在恢复上一个版本…", rolledBack:"已恢复上一个版本。",
+  installed:"网关升级成功。", failed:"升级操作未完成。"
+};
+let updateState = null, updateTimer = null, updateBusy = false, updateRevision = 0;
+function showUpdate(s) {
+  updateState = s;
+  const tag = s.release?.tag;
+  const validTag = typeof tag === "string" && /^v\d+\.\d+\.\d+$/.test(tag);
+  const active = ["checking","downloading","verifying","restoring"].includes(s.phase);
+  $("#gateway-update-version").textContent = [s.installedVersion && "v" + s.installedVersion, validTag && tag !== "v" + s.installedVersion && tag].filter(Boolean).join(" → ");
+  $("#gateway-update-state").textContent = s.configured === false
+    ? tr("请先按发布说明启用网关升级服务。")
+    : tr(updateLabels[s.phase] || updateLabels.idle) + (s.detail ? " " + s.detail : "");
+  const notes = $("#gateway-update-notes");
+  notes.hidden = !validTag;
+  if (validTag) notes.href = "https://github.com/OpenBaud/OpenBaud/releases/tag/" + tag;
+  $("#gateway-update-check").disabled = active || updateBusy || s.configured === false;
+  $("#gateway-update-install").hidden = !(validTag && s.phase === "available" && s.configured !== false);
+  $("#gateway-update-install").disabled = updateBusy;
+}
+function updateVisible() {
+  return updateSection.open && elms.settingsDialog.open && !$("#panel-device").hidden && !elms.tokenGate.open;
+}
+async function refreshUpdate() {
+  clearTimeout(updateTimer);
+  if (!updateVisible() || updateBusy) return;
+  const revision = ++updateRevision;
+  try {
+    const s = await api("/api/settings/gateway-update");
+    if (revision === updateRevision && updateVisible()) showUpdate(s);
+  } catch (e) {
+    if (revision === updateRevision && updateVisible()) $("#gateway-update-state").textContent = tr("等待网关连接…");
+  } finally {
+    if (revision === updateRevision && updateVisible()) updateTimer = setTimeout(refreshUpdate, 2500);
+  }
+}
+async function updateAction(action) {
+  if (updateBusy) return;
+  const body = {};
+  if (action === "install") {
+    if (updateState?.phase !== "available" || !window.confirm(tr("确认升级到此版本？网关将短暂重启并恢复采集。"))) return;
+    body.tag = updateState.release.tag;
+    body.digest = updateState.release.digest;
+  }
+  updateBusy = true;
+  ++updateRevision;
+  clearTimeout(updateTimer);
+  $("#gateway-update-check").disabled = $("#gateway-update-install").disabled = true;
+  try {
+    const s = await api("/api/settings/gateway-update/" + action, {method:"POST", body:JSON.stringify(body)});
+    showUpdate({...s, installedVersion:updateState?.installedVersion});
+  } catch (e) {
+    $("#gateway-update-state").textContent = tr(e.message);
+  } finally {
+    updateBusy = false;
+    $("#gateway-update-check").disabled = false;
+    updateTimer = setTimeout(refreshUpdate, 1500);
+  }
+}
+updateSection.addEventListener("toggle", refreshUpdate);
+const updateVisibility = new MutationObserver(refreshUpdate);
+updateVisibility.observe($("#panel-device"), {attributes:true, attributeFilter:["hidden"]});
+updateVisibility.observe(elms.settingsDialog, {attributes:true, attributeFilter:["open"]});
+$("#gateway-update-check").onclick = () => updateAction("check");
+$("#gateway-update-install").onclick = () => updateAction("install");
+
 $("#install-form").onsubmit = (event) => { event.preventDefault(); return recoveryAction("codex/check", {version:releaseVersion(value("install-version"))}, "install-result", "installer"); };
 $("#btn-install").onclick = () => recoveryAction("codex/install", {actionId:store.setup?.installer?.actionId}, "install-result", "installer");
 $("#btn-rollback-install").onclick = () => recoveryAction("codex/rollback", {}, "install-result", "installer");

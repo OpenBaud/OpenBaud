@@ -12,6 +12,7 @@
 #include "gw.h"
 #include "buttons.h"
 #include "plugins.h"
+#include "plugin_files.h"
 #include "web_assets.h"
 #include "uploads.h"
 #include "file_delivery.h"
@@ -52,7 +53,7 @@
 
 enum { CST_HEAD = 0, CST_BODY, CST_SSE, CST_WAIT, CST_RESP, CST_FILE, CST_DISK };
 enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL };
-enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH };
+enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE };
 
 typedef struct {
     int fd;
@@ -1155,6 +1156,56 @@ static int prepare_turn(http_io *io, const cJSON *req)
     }
     return 0;
 }
+/* Runs on the disk queue. Network downloads and service restarts run in an
+ * independent systemd unit so the gateway can restart during a transaction. */
+static int gateway_update(const char *action, const cJSON *req, cJSON **out)
+{
+    char helper[] = "/usr/local/libexec/openbaud-update";
+    if (!strcmp(action, "status")) {
+        *out = pf_json("/var/lib/openbaud-update/state.json", 16384);
+        if (!cJSON_IsObject(*out)) {
+            cJSON_Delete(*out);
+            *out = cJSON_CreateObject();
+            cJSON_AddStringToObject(*out, "phase", "idle");
+        }
+        cJSON_AddBoolToObject(*out, "configured", access(helper, X_OK) == 0);
+        cJSON_AddStringToObject(*out, "installedVersion", GW_VERSION);
+        return 0;
+    }
+    *out = cJSON_CreateObject();
+    if (access(helper, X_OK)) {
+        cJSON_AddStringToObject(*out, "error", "Install the OpenBaud update helper first");
+        return 503;
+    }
+    char port[16];
+    snprintf(port, sizeof(port), "%d", g_port);
+    char *argv[] = {helper, (char *)action, "v" GW_VERSION, port, NULL, NULL, NULL};
+    if (!strcmp(action, "install")) {
+        const cJSON *tag = cJSON_GetObjectItemCaseSensitive(req, "tag");
+        const cJSON *digest = cJSON_GetObjectItemCaseSensitive(req, "digest");
+        if (!cJSON_IsString(tag) || strlen(tag->valuestring) > 32 ||
+            !cJSON_IsString(digest) || strlen(digest->valuestring) != 64 ||
+            strspn(digest->valuestring, "abcdef0123456789") != 64) {
+            cJSON_AddStringToObject(*out, "error", "Invalid release confirmation");
+            return 400;
+        }
+        argv[4] = tag->valuestring;
+        argv[5] = digest->valuestring;
+    }
+    char *json = NULL;
+    int rc = pf_run(argv, NULL, &json, 16384, 11000, 0);
+    cJSON *response = json ? cJSON_Parse(json) : NULL;
+    free(json);
+    if (!cJSON_IsObject(response)) {
+        cJSON_Delete(response);
+        cJSON_AddStringToObject(*out, "error", "OpenBaud update helper unavailable");
+        return 503;
+    }
+    cJSON_Delete(*out);
+    *out = response;
+    return rc == 0 ? 0 : 409;
+}
+
 static void io_run(disk_job *job)
 {
     http_io *io = (http_io *)job;
@@ -1174,6 +1225,8 @@ static void io_run(disk_job *job)
         return;
     }
     switch (io->op) {
+    case IO_GATEWAY_UPDATE:
+        job->error = gateway_update(io->id, req, &io->result); break;
     case IO_AUTH: {
         job->error = change_access_token(io, req);
         cJSON *current = cJSON_GetObjectItemCaseSensitive(req, "currentToken");
@@ -1621,6 +1674,9 @@ static void route_get(client *c, int segn, char seg[5][URL_MAX], const char *qs)
         queue_io(c, IO_PLUGIN, NULL, request, sizeof(request) - 1, 0); return;
     }
     if (segn >= 2 && !strcmp(seg[0], "api")) {
+        if (segn == 3 && !strcmp(seg[1], "settings") && !strcmp(seg[2], "gateway-update")) {
+            queue_io(c, IO_GATEWAY_UPDATE, "status", NULL, 0, 0); return;
+        }
         if (segn == 3 && !strcmp(seg[1], "settings") && !strcmp(seg[2], "lanbridge")) {
             cJSON *o = lanbridge_snapshot(); lanbridge_refresh();
             respond_json(c, 200, o); cJSON_Delete(o); return;
@@ -1799,6 +1855,11 @@ static void route_post(client *c, int segn, char seg[5][URL_MAX])
         queue_io(c, segn == 3 ? IO_PLUGIN_MCP : IO_PLUGIN, NULL, body, blen, 0); return;
     }
     if (!strcmp(seg[1], "settings")) {
+        if (segn == 4 && !strcmp(seg[2], "gateway-update") &&
+            (!strcmp(seg[3], "check") || !strcmp(seg[3], "install"))) {
+            if (blen > 512) { respond_error(c, 413, "Request too large"); return; }
+            queue_io(c, IO_GATEWAY_UPDATE, seg[3], body, blen, 0); return;
+        }
         if (segn == 4 && !strcmp(seg[2], "model") && !strcmp(seg[3], "test")) {
             if (blen > 1024) { respond_error(c, 413, "测试请求过大"); return; }
             queue_io(c, IO_MODEL, "test", body, blen, 0); return;

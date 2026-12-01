@@ -1,0 +1,470 @@
+#!/usr/bin/python3
+"""OpenBaud gateway updater. Systemd runs the install outside gw-agent's cgroup."""
+import contextlib
+import errno
+import fcntl
+import gzip
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import uuid
+from pathlib import Path
+from urllib.parse import quote, urlsplit
+from urllib.request import (HTTPRedirectHandler, ProxyHandler, Request,
+                            build_opener)
+
+ROOT = Path("/var/lib/openbaud-update")
+BIN = Path("/usr/local/gw-agent/gw-agent")
+HELPER = "/usr/local/libexec/openbaud-update"
+UNIT = "gw-agent.service"
+API = "https://api.github.com/repos/OpenBaud/OpenBaud/releases"
+RELEASES = "https://github.com/OpenBaud/OpenBaud/releases"
+LIMIT = 64 * 1024 * 1024
+BUSY = {"checking", "downloading", "verifying", "restoring"}
+ALLOWED_HOSTS = {"api.github.com", "github.com", "release-assets.githubusercontent.com",
+                 "objects.githubusercontent.com", "github-releases.githubusercontent.com"}
+
+
+class UpdateError(Exception):
+    pass
+
+
+def version(tag):
+    if not isinstance(tag, str) or not re.fullmatch(r"v(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){2}", tag):
+        raise UpdateError("Invalid stable release version")
+    return tuple(map(int, tag[1:].split(".")))
+
+
+def sync_dir(path):
+    fd = os.open(str(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_atomic(dest, writer, mode=0o600):
+    with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            writer(f)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+            os.fsync(f.fileno())
+            os.replace(str(tmp), str(dest))
+            sync_dir(dest.parent)
+        finally:
+            if tmp.exists():
+                tmp.unlink()
+
+
+def read(name):
+    try:
+        return json.loads((ROOT / name).read_bytes())
+    except FileNotFoundError:
+        return {}
+
+
+def save(name, obj):
+    data = json.dumps(obj, ensure_ascii=False).encode()
+    write_atomic(ROOT / name, lambda f: f.write(data))
+
+
+def state(s, phase, **fields):
+    s.update(phase=phase, **fields)
+    save("state.json", s)
+
+
+@contextlib.contextmanager
+def lock(block=True):
+    ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (ROOT / "lock").open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+        yield
+
+
+class ReleaseRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        if parsed.scheme != "https" or parsed.netloc not in ALLOWED_HOSTS:
+            raise UpdateError("Unexpected release download host")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def release_proxy():
+    path = Path("/usr/local/gw-agent/recovery.json")
+    try:
+        p = json.loads(path.read_bytes()).get("proxy", {})
+    except FileNotFoundError:
+        return ProxyHandler()
+    if p.get("mode") == 1:
+        return ProxyHandler({})
+    if p.get("mode") != 2:
+        return ProxyHandler()
+    parts = urlsplit(p["server"])
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        raise UpdateError("Invalid gateway proxy configuration")
+    credentials = ""
+    if p.get("username"):
+        credentials = quote(p["username"], safe="") + ":" + quote(p.get("password",""), safe="") + "@"
+    os.environ["no_proxy"] = p.get("noProxy","")
+    return ProxyHandler({"https":parts.scheme + "://" + credentials + parts.netloc})
+
+
+def open_release(url):
+    return build_opener(release_proxy(), ReleaseRedirect()).open(Request(url, headers={
+        "User-Agent": "OpenBaud-Updater", "Accept-Encoding": "identity"}), timeout=20)
+
+
+def candidate(ref="latest"):
+    with open_release(API + "/" + ref) as r:
+        data = r.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise UpdateError("Release metadata exceeds the size limit")
+    meta = json.loads(data)
+    tag = meta["tag_name"]
+    version(tag)
+    if meta.get("draft") is not False or meta.get("prerelease") is not False:
+        raise UpdateError("A stable release is required")
+    name = "openbaud-" + tag[1:] + "-linux-arm64.tar.gz"
+    url = RELEASES + "/download/" + tag + "/" + name
+    assets = [a for a in meta["assets"] if a["name"] == name and a["state"] == "uploaded"]
+    if len(assets) != 1:
+        raise UpdateError("No matching Linux ARM64 package in this release")
+    a = assets[0]
+    if (a["browser_download_url"] != url or not re.fullmatch("sha256:[0-9a-f]{64}", a.get("digest") or "")
+            or type(a["size"]) is not int or not 0 < a["size"] <= LIMIT):
+        raise UpdateError("Release package metadata is invalid")
+    return {"tag": tag, "digest": a["digest"][7:], "size": a["size"], "url": url}
+
+
+def download(c, dest):
+    h = hashlib.sha256()
+    size = 0
+    deadline = time.monotonic() + 180
+    with open_release(c["url"]) as response, dest.open("wb") as out:
+        while True:
+            chunk = response.read(128 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > c["size"] or time.monotonic() > deadline:
+                raise UpdateError("Download exceeded the size or time limit")
+            out.write(chunk)
+            h.update(chunk)
+    if size != c["size"] or h.hexdigest() != c["digest"]:
+        raise UpdateError("Package SHA-256 or size does not match the release")
+
+
+def unpack(archive, dest, tag):
+    # Bound decompression even for members we do not install. Only copy one regular file.
+    with gzip.open(archive, "rb") as src, tempfile.TemporaryFile(dir=dest.parent) as uncompressed:
+        count = 0
+        while True:
+            chunk = src.read(256 * 1024)
+            if not chunk:
+                break
+            count += len(chunk)
+            if count > LIMIT * 2:
+                raise UpdateError("Expanded package exceeds the size limit")
+            uncompressed.write(chunk)
+        uncompressed.seek(0)
+        with tarfile.open(fileobj=uncompressed, mode="r:") as tar:
+            path = "openbaud-" + tag[1:] + "-linux-arm64/gw-agent"
+            found = False
+            for index, member in enumerate(tar):
+                if index >= 1024:
+                    raise UpdateError("Too many package members")
+                if member.name != path:
+                    continue
+                if found or not member.isfile() or not 64 <= member.size <= LIMIT:
+                    raise UpdateError("Invalid gateway executable in package")
+                with tar.extractfile(member) as inp, dest.open("xb") as out:
+                    shutil.copyfileobj(inp, out)
+                found = True
+            if not found:
+                raise UpdateError("Package is missing the gateway executable")
+    with dest.open("rb") as exe:
+        header = exe.read(20)
+    if header[:6] != b"\x7fELF\x02\x01" or int.from_bytes(header[18:20], "little") != 183:
+        raise UpdateError("Package is not a Linux ARM64 executable")
+    dest.chmod(0o755)
+    reported = subprocess.check_output([str(dest), "--version"], timeout=10, env={"PATH":"/usr/bin:/bin"})
+    if reported.decode().strip() != tag[1:]:
+        raise UpdateError("Gateway executable reports a different version")
+
+
+def systemctl(*args):
+    return subprocess.check_output(["/usr/bin/systemctl", *args], timeout=25, stderr=subprocess.DEVNULL).decode().strip()
+
+
+def verify_guard():
+    hooks = systemctl("show", "--property=ExecStartPre", "--value", UNIT)
+    if HELPER + " recover" not in hooks:
+        raise UpdateError("Enable the boot recovery hook before installing an update")
+
+
+def active_binary():
+    pid = int(systemctl("show", "--property=MainPID", "--value", UNIT))
+    if not pid or not os.path.samefile("/proc/%d/exe" % pid, BIN):
+        raise UpdateError("gw-agent.service is not running the managed executable")
+
+
+def gateway(port, endpoint):
+    token = os.environ.get("GW_TOKEN")
+    if not token:
+        raise UpdateError("The service access token is unavailable")
+    url = "http://127.0.0.1:%d/api/%s" % (port, endpoint)
+    # Never send the gateway credential through a proxy or follow redirects.
+    class NoRedirect(HTTPRedirectHandler):
+        def redirect_request(self, *args):
+            raise UpdateError("Unexpected local gateway redirect")
+    req = Request(url, headers={"X-GW-Token": token})
+    with build_opener(ProxyHandler({}), NoRedirect()).open(req, timeout=4) as r:
+        data = r.read(24 * 1024 * 1024 + 1)
+    if len(data) > 24 * 1024 * 1024:
+        raise UpdateError("Gateway status response is too large")
+    return json.loads(data)
+
+
+def running(port):
+    rows = gateway(port, "plugins")["runtime"]
+    if not isinstance(rows, list):
+        raise UpdateError("Cannot read collection instance status")
+    return {row["id"] for row in rows if row["phase"] == "running"}
+
+
+def healthy(port, tag, required):
+    deadline = time.monotonic() + 90
+    consecutive = 0
+    while time.monotonic() < deadline:
+        try:
+            active_binary()
+            status = gateway(port, "status")
+            if (status["app"] == "gw-agent" and status["version"] == tag[1:]
+                    and required.issubset(running(port))):
+                consecutive += 1
+                if consecutive >= 3:
+                    return
+            else:
+                consecutive = 0
+        except (OSError, ValueError, KeyError, UpdateError, subprocess.SubprocessError):
+            consecutive = 0
+        time.sleep(2)
+    raise UpdateError("Gateway or collection instances did not recover in time")
+
+
+def copy_binary(source, dest):
+    with source.open("rb") as inp:
+        write_atomic(dest, lambda out: shutil.copyfileobj(inp, out), 0o755)
+
+
+def clear_journal():
+    (ROOT / "transaction.json").unlink()
+    sync_dir(ROOT)
+
+
+def restore(s, restart):
+    tx = read("transaction.json")
+    if not tx:
+        return
+    # A crash after the durable success record must not undo a confirmed update.
+    if s.get("phase") == "installed" and s.get("job") == tx["job"]:
+        clear_journal()
+        return
+    state(s, "restoring")
+    copy_binary(ROOT / "previous", BIN)
+    if restart:
+        systemctl("reset-failed", UNIT)
+        systemctl("restart", UNIT)
+        healthy(tx["port"], tx["old"], set(tx["instances"]))
+    state(s, "rolledBack", detail=s.get("detail") or "Previous executable restored")
+    clear_journal()
+
+
+def install(s):
+    c = s["release"]
+    tag = c["tag"]
+    if candidate("tags/" + tag) != c:
+        raise UpdateError("The reviewed release changed; check again")
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        archive, exe = Path(tmp) / "release.tgz", Path(tmp) / "gw-agent"
+        download(c, archive)
+        unpack(archive, exe, tag)
+        active_binary()
+        verify_guard()
+        port = s["port"]
+        info = gateway(port, "status")
+        old = "v" + info["version"]
+        if (info["app"] != "gw-agent" or old != s["current"] or version(tag) <= version(old)):
+            raise UpdateError("Installed version changed; check again")
+        if info.get("conn", {}).get("state") in {"turn_running", "approval_pending"}:
+            raise UpdateError("Wait for the current gateway task to finish")
+        instances = sorted(running(port))
+        copy_binary(BIN, ROOT / "previous")
+        save("transaction.json", {"job":s["job"], "old":old, "instances":instances, "port":port})
+        state(s, "verifying")
+        copy_binary(exe, BIN)
+        systemctl("restart", UNIT)
+        healthy(port, tag, set(instances))
+        state(s, "installed", detail="")
+        clear_journal()
+
+def launch(job):
+    unit = "openbaud-update-" + job
+    subprocess.run(["/usr/bin/systemd-run", "--quiet", "--no-block", "--collect",
+                    "--unit=" + unit, "--property=Restart=on-failure",
+                    "--property=RestartSec=3", "--property=RuntimeMaxSec=10min",
+                    "--property=EnvironmentFile=-/etc/gw-agent/auth.env",
+                    HELPER, "worker", job], check=True, timeout=8)
+
+
+def enqueue(action, current, port, reviewed="", digest=""):
+    version(current)
+    if not 1 <= port <= 65535:
+        raise UpdateError("Invalid gateway port")
+    with lock(False):
+        s = read("state.json")
+        if read("transaction.json"):
+            raise UpdateError("Waiting for update recovery")
+        if s.get("phase") in BUSY:
+            # The worker takes this same lock before doing any work. A queued job
+            # can briefly have no PID, before systemd starts the transient unit.
+            if time.time() - s.get("queuedAt", 0) < 30 or systemctl(
+                    "show", "--property=ActiveState", "--value", "openbaud-update-" + s["job"]) in {"active","activating"}:
+                raise UpdateError("An update operation is already in progress")
+        if action == "install":
+            c = s.get("release", {})
+            if (s.get("phase") != "available" or current != s.get("current") or
+                    reviewed != c.get("tag") or digest != c.get("digest") or
+                    version(reviewed) <= version(current)):
+                raise UpdateError("Check the release again before installing")
+            active_binary()
+        else:
+            s = {}
+        job = uuid.uuid4().hex
+        state(s, "checking" if action == "check" else "downloading", job=job,
+              current=current, port=port, queuedAt=time.time(), detail="")
+        try:
+            launch(job)
+        except (OSError, subprocess.SubprocessError):
+            state(s, "failed", detail="Could not start the systemd update worker")
+            raise UpdateError(s["detail"])
+        return s
+
+
+def worker(job):
+    with lock():
+        s = read("state.json")
+        if s.get("job") != job:
+            return
+        if read("transaction.json"):
+            restore(s, True)
+            return
+        try:
+            if s["phase"] == "checking":
+                c = candidate()
+                phase = "available" if version(c["tag"]) > version(s["current"]) else "current"
+                state(s, phase, release=c)
+            elif s["phase"] == "downloading":
+                if platform.machine() not in ("aarch64","arm64"):
+                    raise UpdateError("The published package requires Linux ARM64")
+                install(s)
+        except Exception as exc:
+            # Do not write a proxy URL, authorization header or service environment into status.
+            detail = str(exc) if isinstance(exc, UpdateError) else type(exc).__name__
+            if read("transaction.json"):
+                s["detail"] = detail
+                restore(s, True)
+            else:
+                state(s, "failed", detail=detail)
+
+
+def recover():
+    try:
+        with lock(False):
+            s = read("state.json")
+            if read("transaction.json"):
+                restore(s, False)
+            elif s.get("phase") in BUSY:
+                state(s, "failed", detail="The update was interrupted; check again")
+    except BlockingIOError:
+        pass  # A live independent worker is supervising this service restart.
+
+
+
+def bootstrap(tag, port):
+    # The operator has selected the release by running its bootstrap script.
+    active_binary()
+    if platform.machine() not in ("aarch64", "arm64"):
+        raise UpdateError("Linux ARM64 is required")
+    with lock(False):
+        info = gateway(port, "status")
+        old = "v" + info["version"]
+        if info["app"] != "gw-agent" or version(old) > version(tag):
+            raise UpdateError("Refusing to downgrade or replace another application")
+        if old == tag:
+            print("Update support is enabled")
+            return
+        s = read("state.json")
+        if read("transaction.json") or s.get("phase") in BUSY:
+            raise UpdateError("An update operation is already in progress")
+        job = uuid.uuid4().hex
+        c = candidate("tags/" + tag)
+        if c["tag"] != tag:
+            raise UpdateError("Release tag mismatch")
+        s = {}
+        state(s, "downloading", job=job, current=old, port=port, release=c,
+              queuedAt=time.time(), detail="")
+        try:
+            launch(job)
+        except Exception:
+            state(s, "failed", detail="Could not start the systemd update worker")
+            raise
+    print("Updating to " + tag + ". Waiting for the gateway health check.", flush=True)
+    deadline = time.monotonic() + 540
+    while time.monotonic() < deadline:
+        result = read("state.json")
+        if result.get("job") != job or result.get("phase") not in BUSY:
+            if result.get("job") == job and result.get("phase") == "installed":
+                print("Update complete")
+                return
+            raise UpdateError("Update did not complete: " + result.get("detail", "check update status"))
+        time.sleep(2)
+    raise UpdateError("Timed out waiting for the update worker")
+
+
+def main(args):
+    os.umask(0o077)
+    if len(args) == 3 and args[0] == "bootstrap":
+        port = int(args[2]); version(args[1])
+        if not 1 <= port <= 65535:
+            raise UpdateError("Invalid gateway port")
+        bootstrap(args[1], port)
+    elif args == ["recover"]:
+        recover()
+    elif len(args) == 2 and args[0] == "worker" and re.fullmatch("[a-f0-9]{32}", args[1]):
+        worker(args[1])
+    elif len(args) in (3,5) and args[0] in ("check","install"):
+        print(json.dumps(enqueue(args[0], args[1], int(args[2]), *args[3:])))
+    else:
+        raise UpdateError("Unsupported updater command")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except BlockingIOError:
+        print(json.dumps({"error":"An update operation is already in progress"}))
+        sys.exit(2)
+    except (OSError, ValueError, KeyError, UpdateError, subprocess.SubprocessError) as exc:
+        print(json.dumps({"error":str(exc) if isinstance(exc, UpdateError) else type(exc).__name__}))
+        sys.exit(2)

@@ -1,0 +1,150 @@
+"""Run only on a fresh, disposable, native ARM64 CI VM with systemd as PID 1."""
+import hashlib
+import io
+import json
+import os
+import platform
+import shutil
+import subprocess
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError
+
+ROOT = Path(__file__).resolve().parents[1]
+GW = Path("/usr/local/gw-agent/gw-agent")
+DIR = Path("/var/lib/openbaud-ci")
+UNIT = Path("/etc/systemd/system/gw-agent.service")
+STATE = Path("/var/lib/openbaud-update/state.json")
+PORT = 18436
+TOKEN = "isolated-ci-gateway-test"
+TAG = "v0.3.1"
+OLD = "v0.3.0"
+OLD_HASH = "a29bef4b6b2567f03b64a9046b1a0ca871f85a8f0bfd1377d0ea62b3c3a9bc5b"
+HELPER = Path("/usr/local/libexec/openbaud-update")
+AUTH = Path("/etc/gw-agent/auth.env")
+
+
+def run(*args, **kwargs):
+    return subprocess.run(args, check=True, timeout=240, **kwargs)
+
+
+def api(path, body=None, key=TOKEN):
+    req = Request("http://127.0.0.1:%d/api/%s" % (PORT,path),
+                  headers={"X-GW-Token":key,"Content-Type":"application/json"},
+                  data=json.dumps(body).encode() if body is not None else None)
+    with urlopen(req, timeout=5) as r:
+        return json.load(r)
+
+
+def wait_for(fn, timeout):
+    deadline = time.monotonic()+timeout
+    while time.monotonic()<deadline:
+        try:
+            if fn(): return
+        except (OSError,ValueError):pass
+        time.sleep(1)
+    raise RuntimeError("Timed out waiting for service state")
+
+
+def executable(path, data):
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o755)
+
+
+def main():
+    if not (os.geteuid()==0 and os.getenv("OPENBAUD_EPHEMERAL_CI")=="yes" and
+            platform.machine()=="aarch64" and Path("/proc/1/comm").read_text().strip()=="systemd"):
+        raise RuntimeError("Requires the disposable ARM64 CI runner")
+    for p in (GW.parent, UNIT, DIR, STATE.parent, HELPER, AUTH):
+        if p.exists():raise RuntimeError("Fixture would overwrite "+str(p))
+    DIR.mkdir(mode=0o700)
+    AUTH.parent.mkdir(parents=True,exist_ok=True)
+    AUTH.write_text("GW_TOKEN="+TOKEN+"\n")
+    AUTH.chmod(0o600)
+    # Supply the focal ABI on this newer runner, just as on a target gateway.
+    abi=Path("/usr/local/lib/openbaud-ci")
+    abi.mkdir()
+    shutil.copy(ROOT/".build/libcrypto.so.1.1",abi)
+    Path("/etc/ld.so.conf.d/openbaud-ci.conf").write_text(str(abi)+"\n")
+    run("ldconfig")
+    asset="openbaud-0.3.0-linux-arm64"
+    with urlopen("https://github.com/OpenBaud/OpenBaud/releases/download/"+OLD+"/"+asset+".tar.gz",timeout=30) as r:
+        old=r.read(4*1024*1024)
+    assert hashlib.sha256(old).hexdigest()==OLD_HASH
+    with tarfile.open(fileobj=io.BytesIO(old)) as t:
+        executable(GW,t.extractfile(asset+"/gw-agent").read())
+    pkg=next((ROOT/".build/release").glob("*.tar.gz"))
+    shutil.copy(pkg,DIR/"candidate.tgz")
+    name=pkg.name[:-7]
+    with tarfile.open(pkg) as t:
+        for n in ("gw-agent","openbaud-update","openbaud-update.conf","enable-updates.sh"):
+            executable(DIR/n,t.extractfile(name+"/"+n).read())
+    (DIR/"openbaud-update").rename(DIR/"shipped-helper")
+    # Only GitHub delivery is simulated for the as-yet unpublished candidate.
+    # Queueing, download digest, extraction, task locking and service restarts use production code.
+    (DIR/"openbaud-update").write_text("""#!/usr/bin/python3
+import io,json,hashlib,runpy,sys
+from pathlib import Path
+root=Path('/var/lib/openbaud-ci')
+u=runpy.run_path(str(root/'shipped-helper'))
+g=u['main'].__globals__
+def fixture(url):
+    newer=(root/'next.tgz').exists()
+    pkg=root/('next.tgz' if newer else 'candidate.tgz')
+    if url.startswith(g['API']+'/'):
+        tag='v0.3.2' if newer else 'v0.3.1'; name='openbaud-'+tag[1:]+'-linux-arm64.tar.gz'
+        meta={'tag_name':tag,'draft':False,'prerelease':False,'assets':[{'name':name,'state':'uploaded','size':pkg.stat().st_size,'digest':'sha256:'+hashlib.sha256(pkg.read_bytes()).hexdigest(),'browser_download_url':g['RELEASES']+'/download/'+tag+'/'+name}]}
+        return io.BytesIO(json.dumps(meta).encode())
+    return pkg.open('rb')
+g['open_release']=fixture
+u['main'](sys.argv[1:])
+""")
+    (DIR/"openbaud-update").chmod(0o755)
+    # The first trial prevents just the new executable from starting. The same binary
+    # runs normally for the second trial. The old executable is always able to start.
+    launcher=DIR/"start"
+    executable(launcher,('''#!/bin/sh
+if test -f /var/lib/openbaud-ci/fail-new && test "$(/usr/local/gw-agent/gw-agent --version 2>/dev/null)" = 0.3.1; then exit 1; fi
+exec /usr/local/gw-agent/gw-agent --port 18436
+''').encode())
+    UNIT.write_text("[Service]\nType=simple\nWorkingDirectory=/usr/local/gw-agent\nEnvironmentFile=/etc/gw-agent/auth.env\nExecStart="+str(launcher)+"\nRestart=on-failure\nRestartSec=1\n")
+    run("systemctl","daemon-reload")
+    run("systemctl","start","gw-agent.service")
+    wait_for(lambda:api("status")["version"]=="0.3.0",30)
+    old_bin=GW.read_bytes()
+    (DIR/"fail-new").touch()
+    result=subprocess.run(["sh",str(DIR/"enable-updates.sh"),str(PORT)],timeout=210)
+    assert result.returncode!=0 and json.loads(STATE.read_text())["phase"]=="rolledBack"
+    assert GW.read_bytes()==old_bin and api("status")["version"]=="0.3.0"
+    print("PASS failed upgraded service restored the original ARM64 binary and HTTP endpoint",flush=True)
+    (DIR/"fail-new").unlink()
+    run("sh",str(DIR/"enable-updates.sh"),str(PORT))
+    assert api("status")["version"]=="0.3.1"
+    key="settings/gateway-update"
+    assert api(key)["phase"]=="installed"
+    try:api(key+"/install",{"tag":TAG,"digest":"0"*64},key="invalid")
+    except HTTPError as e:assert e.code==401
+    else:raise AssertionError("Management API accepted an invalid token")
+    assert api(key+"/check",{})["phase"]=="checking"
+    wait_for(lambda:api(key)["phase"]=="current",15)
+    print("PASS v0.3.0 bootstrap, native systemd restart, authenticated version check and no downgrade",flush=True)
+
+    shutil.copy(ROOT/".build/ci-next.tgz", DIR/"next.tgz")
+    api(key+"/check",{})
+    wait_for(lambda:api(key)["phase"]=="available",20)
+    c=api(key)["release"]
+    assert c["tag"]=="v0.3.2"
+    try:api(key+"/install",{"tag":c["tag"],"digest":"0"*64})
+    except HTTPError as e:assert e.code==409
+    else:raise AssertionError("Gateway installed a stale selection")
+    response=api(key+"/install",{"tag":c["tag"],"digest":c["digest"]})
+    assert response["phase"]=="downloading"
+    wait_for(lambda:api(key)["phase"]=="installed" and api("status")["version"]=="0.3.2",100)
+    print("PASS gateway HTTP check, confirmation pin, native one-click update to a test-only newer build",flush=True)
+
+if __name__=="__main__":
+    main()

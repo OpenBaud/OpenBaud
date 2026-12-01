@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=20261201-historytrust1")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.1-updater")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -2605,7 +2605,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "20261201-historytrust1"));
+    + "build " + (status.build || "0.3.1-updater"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2757,7 +2757,7 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=20261201-historytrust1")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.1-updater")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
@@ -3058,7 +3058,7 @@ $("#btn-plugins").onclick = async () => {
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=20261126-appflow1")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.1-updater")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();

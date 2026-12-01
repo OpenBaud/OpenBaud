@@ -1,4 +1,7 @@
 export default Object.freeze({
+  "。消息和附件已保留，可稍后重试。": ". Your message and attachments have been kept. You can try again later.",
+  "历史存储繁忙": "History storage is busy",
+  "回滚结果待核对，请刷新状态。": "The rollback result is unknown. Refresh the status to check.",
   "旧程序已还原，请检查网关服务状态。": "The previous executable was restored. Check the gateway service.",
   "OpenBaud 在线升级": "OpenBaud updates",
   "查看版本说明": "Release notes",

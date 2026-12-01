@@ -215,6 +215,7 @@ export function init(ctx) {
         }
       }
       status.classList.toggle("sr-only", !loading && !failure && !!files.length);
+      status.classList.toggle("lib-error", !!failure);
       uiText(status, () => loading ? tr("正在加载资料…") : failure ? tr("资料加载失败：") + tr(failure) : files.length ? tr("已显示 ") + files.length + tr(" 份资料") : type !== "all" || search.value.trim() ? tr("没有找到匹配的资料。") : tr("暂无资料，上传文件后即可在这里重复使用。"));
       more.hidden = !cursor; more.disabled = loading;
     }
@@ -235,7 +236,7 @@ export function init(ctx) {
         } while (filter !== "all" && cursor && files.length - before < 50);
       } catch (error) {
         if (serial === revision && auth === epoch && error.name !== "AbortError") {
-          failure = error.message; options.error?.(() => tr(error.message));
+          failure = error.message;
         }
       } finally {
         if (serial === revision && auth === epoch) {loading = false; refresh.disabled = false; render();}
@@ -247,7 +248,7 @@ export function init(ctx) {
   const catalog = collection(page, {toolsHost:headerActions, storage:renderStorage, error:value => note(value, true)});
   async function ensureStyles() {
     if (!styles) {
-      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=20261127-librarybatch1";
+      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=0.3.2-20261201";
       styles = new Promise((resolve, reject) => {
         const done = failed => {clearTimeout(timer); sheet.onload = sheet.onerror = null; if (failed) {sheet.remove(); styles = null; reject(new Error(tr("资料库加载失败")));} else resolve();};
         const timer = setTimeout(() => done(true), 15000); sheet.onload = () => done(false); sheet.onerror = () => done(true); document.head.append(sheet);

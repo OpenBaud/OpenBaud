@@ -1,6 +1,6 @@
 /* Gateway app cards in conversations (docs/96 §1): the real app.js and app_cards.js; only transport mocked. */
 const assert=require('node:assert/strict');
-const {harness,response,settle}=require('./test_frontend.cjs');
+const {harness,response,settle,deferred}=require('./test_frontend.cjs');
 const clone=v=>JSON.parse(JSON.stringify(v));
 const ID='a'.repeat(32),OTHER='b'.repeat(32);
 const items=[{type:'user_message',input:[{text:'build a dashboard'}],turnId:'turn-1'},{type:'agent_message',text:'deployed it',turnId:'turn-1'},
@@ -82,6 +82,44 @@ test('undo asks once more, rolls back to the version saved before the turn and s
     assert.deepEqual(state.actions.find(a=>a.action==='rollback'),{action:'rollback',id:ID,seq:2});
     const changed=[...h.w.document.querySelectorAll('.gac-card')][1];
     assert.equal(changed.querySelector('.gac-badge').textContent,'已撤销');assert.equal(undo(),undefined);
+  }finally{h.close();}
+});
+test('a successful undo stays committed when the receipt read fails and a stale card arrives late',async()=>{
+  const h=await harness();try{
+    const state=backend(h);await open(h);
+    const receipt='GET /api/apps/turn-cards/a',original=h.routes.get(receipt),old=deferred(),before=clone(state.list);
+    h.routes.set(receipt,()=>old.promise);h.emit('app_cards',{threadId:'a'});
+    h.routes.set(receipt,()=>response({error:'receipt unavailable'},503));
+    const card=()=>h.$('.gac-card[data-turn-id="turn-2"]');
+    const button=label=>[...card().querySelectorAll('button')].find(b=>b.textContent===label);
+    button('撤销这次修改').click();button('确认撤销').click();await settle();
+    assert.equal(state.actions.filter(r=>r.action==='rollback').length,1);
+    assert.match(card().textContent,/已撤销/);assert.match(card().textContent,/receipt unavailable/);
+    assert.equal(button('确认撤销'),undefined);
+    button('刷新状态').click();await settle();
+    h.routes.set(receipt,original);button('刷新状态').click();await settle();
+    before[1].state='stopped';old.resolve(response({cards:before}));await settle();
+    assert.equal(card().querySelector('.gac-badge').textContent,'已撤销');
+    assert.equal(button('撤销这次修改'),undefined);
+    assert.equal(state.actions.filter(r=>r.action==='rollback').length,1);
+  }finally{h.close();}
+});
+test('an unknown rollback result requires a fresh receipt and confirmation before a new attempt',async()=>{
+  const h=await harness();try{
+    const state=backend(h);await open(h);
+    const post='POST /api/apps', original=h.routes.get(post);let attempts=0;
+    h.routes.set(post,opts=>{
+      if(JSON.parse(opts.body).action==='rollback'&&++attempts===1)return response({error:'timeout'},504);
+      return original(opts);
+    });
+    const button=label=>[...h.w.document.querySelectorAll('.gac-button')].find(b=>b.textContent===label);
+    button('撤销这次修改').click();button('确认撤销').click();await settle();
+    assert.equal(button('撤销这次修改'),undefined);assert.ok(button('刷新状态'));
+    state.list[1].state='stopped';h.emit('app_cards',{threadId:'a'});await settle();
+    button('刷新状态').click();await settle();
+    button('撤销这次修改').click();assert.equal(attempts,1);
+    button('确认撤销').click();await settle();assert.equal(attempts,2);
+    assert.ok(h.$('.gac-badge'));
   }finally{h.close();}
 });
 test('a failed undo says why and lets the user try again',async()=>{

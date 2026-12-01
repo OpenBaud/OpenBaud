@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=0.3.1-updater")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.2-20261201")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -519,7 +519,7 @@ function openAppReference(ref, trigger = null, linkHash = "") {
     await apps.show(ref.id, {from:trigger && threadId ? {threadId, trigger} : null, linkHash});
   })().catch(error => {
     if (current())
-      taskNotice(store.curThreadId, () => tr("应用页加载失败"), () => tr(error.message));
+      navigationFailure("应用页加载失败", error);
   });
 }
 function openHistoryReference(ref) {
@@ -527,8 +527,8 @@ function openHistoryReference(ref) {
 }
 /* Plugin devices join the same references (composer "+" -> 插件); together at most 4 per message. */
 function openDeviceReference(ref) {
-  void (async () => {store.closeLibrary?.(); store.closeHistory?.(); await (await loadPlugins())(); store.showPluginInstance?.(ref.instanceId);})()
-    .catch(error => taskNotice(store.curThreadId, () => tr("插件加载失败"), () => tr(error.message)));
+  void (async () => {store.closeLibrary?.(); store.closeHistory?.(); await (await loadPlugins())(); await store.showPluginInstance?.(ref.instanceId);})()
+    .catch(error => navigationFailure("插件加载失败", error));
 }
 function addHistoryReference(ref, leave = false) {
   const list = currentResources();
@@ -1875,13 +1875,19 @@ async function doSend(options) {
   } catch (error) {
     if (epoch !== store.authEpoch) return;
     store.outgoingThreadId = null;
-    if (store.turn?.threadId === threadId) {
+    const rejected = error.detail?.turnRejected === true;
+    if (!rejected && store.turn?.threadId === threadId) {
       delete view.pluginSubmission;
       for (const file of files) releaseDraftFile(file);
       taskNotice(threadId, () => (tr("发送响应未确认")), () => (tr("任务已开始，正在同步结果，请勿重复发送。连接恢复后会继续显示回复。")), true);
       return;
     }
-    if (optimistic) { cleanupMedia(optimistic); optimistic.parentElement.remove(); }
+    if (rejected && view) {
+      // A broadcast turn in this thread may have been started by another tab.
+      if (store.turn?.threadId === threadId) store.turn.local = false;
+      view.dirty = true;
+    }
+    if (optimistic) { cleanupMedia(optimistic); optimistic.parentElement?.remove(); }
     store.draft.set(threadId || origin, text);
     store.files.delete(origin);
     if (files.length) store.files.set(threadId || origin, files);
@@ -1892,7 +1898,8 @@ async function doSend(options) {
       autosize();
     }
     renderAttachments();
-    taskNotice(threadId || origin, () => (tr("消息未能发送")), () => (tr(error.message) + tr("。消息和附件已保留在当前会话，请确认没有已开始的任务后重试。")));
+    taskNotice(threadId || origin, () => tr("消息未能发送"), () => tr(error.message) +
+      tr(rejected ? "。消息和附件已保留，可稍后重试。" : "。消息和附件已保留在当前会话，请确认没有已开始的任务后重试。"));
     renderThreads();
   } finally {
     if (epoch !== store.authEpoch) for (const file of files) releaseDraftFile(file);
@@ -2306,6 +2313,14 @@ if (typeof ResizeObserver === "function") {
   conversationResize.observe(elms.conv, { box: "border-box" });
 }
 let toastTimer;
+function navigationFailure(title, error) {
+  if (elms.tokenGate.open) return;
+  if (elms.main.matches(".plugins-open,.library-open,.history-open,.apps-open")) {
+    toast(() => tr(title) + "：" + tr(error.message));
+  } else {
+    taskNotice(store.curThreadId, () => tr(title), () => tr(error.message));
+  }
+}
 function toast(text) {
   const node = $("#toast");
   uiText(node, text);
@@ -2605,7 +2620,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "0.3.1-updater"));
+    + "build " + (status.build || "0.3.2-20261201"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2727,8 +2742,8 @@ async function continueCardConversation(view,{id,requestId,message}) {
   }
 }
 async function loadCards() {
-  if(!cardsModule)cardsModule=import("/cards.js?v=20261126-appflow1").then(module=>{
-    const cards=module.init({el,api,store,elms,tr,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
+  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.2-20261201").then(module=>{
+    const cards=module.init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
       const epoch=store.authEpoch;
       const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id})});
       if(epoch!==store.authEpoch||store.views.get(view.id)!==view||!host.isConnected)return;
@@ -2757,7 +2772,7 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.1-updater")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.2-20261201")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
@@ -2785,7 +2800,7 @@ async function refreshPluginTaskView() {
   finally{view.pluginTaskRequest=false;}
 }
 async function loadLibrary() {
-  if (!libraryModule) libraryModule = import("/library.js?v=20261127-librarybatch1")
+  if (!libraryModule) libraryModule = import("/library.js?v=0.3.2-20261201")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile,
       validFileId, uploadRequestId, openThread:selectThread, openAppCreation,
       openTask:async id => {await (await loadPlugins())(); store.showPluginTask?.(id);}}));
@@ -2796,14 +2811,14 @@ async function pickLibrary(options) {return (await loadLibrary()).pick(options);
  * Entering pushes a browser entry; leaving through other pages drops the hash. */
 let historyModule;
 async function loadHistoryPages() {
-  if (!historyModule) historyModule = import("/history.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"20261126-appflow1",
+  if (!historyModule) historyModule = import("/history.js?v=0.3.2-20261201")
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.2-20261201",
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
   return historyModule;
 }
 async function historyTask(task) {
   try {return await task(await loadHistoryPages());}
-  catch (error) {historyModule = null; taskNotice(store.curThreadId, () => tr("历史数据加载失败"), () => tr(error.message));}
+  catch (error) {historyModule = null; navigationFailure("历史数据加载失败", error);}
 }
 async function routeHash() {
   /* #/apps/<id>: one gateway app in the viewer (docs/96 §2) */
@@ -2843,7 +2858,7 @@ async function resolveAppThread(app) {
 }
 async function loadApps() {
   if (!appsModule) appsModule = import("/apps.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"20261126-appflow1",
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.2-20261201",
       create: {start:startAppCreation, canStart:canStartAppCreation, files:appCreationFiles, addLibrary:addAppCreationLibraryFiles,
         addFiles:files => {
           if (!store.uploadLimits?.chunkBytes) return [tr("附件上传暂不可用")];
@@ -2907,27 +2922,27 @@ async function startAppCreation(goal, references, onCreated) {
 async function openAppCreation(source) {
   const epoch = store.authEpoch;
   try {const apps = await loadApps(); if (epoch === store.authEpoch) await apps.openCreate(source);}
-  catch (error) {if (epoch === store.authEpoch) taskNotice(store.curThreadId, () => tr("应用页加载失败"), () => tr(error.message));}
+  catch (error) {if (epoch === store.authEpoch) navigationFailure("应用页加载失败", error);}
 }
 /* Cards of gateway apps that Codex deployed or changed in this conversation (docs/96 §1). The module loads
  * only for conversations that have some; 403/404 (apps off, limited roles) leave the conversation as it is. */
 let appCardsModule;
 function loadAppCards() {
-  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=20261126-appflow1")
-    .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
+  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.2-20261201")
+    .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", refresh:readAppCards, openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
     .catch(error => {appCardsModule = null; throw error;});
   return appCardsModule;
 }
-async function refreshAppCards(view) {
+async function readAppCards(view) {
   if (!view?.id || !/^[A-Za-z0-9_-]{1,79}$/.test(view.id)) return;
-  const epoch = store.authEpoch;
-  try {
-    const data = await api("/api/apps/turn-cards/" + view.id, {timeoutMs:30000});
-    if (epoch !== store.authEpoch || store.views.get(view.id) !== view) return;
-    const cards = Array.isArray(data.cards) ? data.cards : [];
-    if (cards.length || view.appCardMap) await (await loadAppCards()).render(view, cards);
-  } catch {}
+  const epoch = store.authEpoch, revision = (view.appCardsRevision || 0) + 1;
+  view.appCardsRevision = revision;
+  const data = await api("/api/apps/turn-cards/" + view.id, {timeoutMs:30000});
+  if (epoch !== store.authEpoch || store.views.get(view.id) !== view || view.appCardsRevision !== revision) return false;
+  const cards = Array.isArray(data.cards) ? data.cards : [];
+  if (cards.length || view.appCardMap) return (await loadAppCards()).render(view, cards, revision);
 }
+const refreshAppCards = view => readAppCards(view).catch(() => {});
 store.setAppsCount = count => {
   const host = $("#btn-apps"); let badge = host.querySelector(".apps-count");
   if (!count) {badge?.remove(); host.removeAttribute("data-unregistered"); return;}
@@ -2945,7 +2960,7 @@ function refreshAppsCount() {
 $("#btn-apps").onclick = async () => {
   const control = $("#btn-apps"); control.disabled = true;
   try {await (await loadApps()).open();}
-  catch (error) {if (!$("#apps-page")) appsModule = null; taskNotice(store.curThreadId, () => tr("应用页加载失败"), () => tr(error.message));}
+  catch (error) {if (!$("#apps-page")) appsModule = null; navigationFailure("应用页加载失败", error);}
   finally {control.disabled = false;}
 };
 $("#btn-history").onclick = async () => {
@@ -2957,7 +2972,7 @@ $("#btn-library").onclick = async () => {
   const control = $("#btn-library"); control.disabled = true;
   store.closeHistory?.();
   try {await (await loadLibrary()).open();}
-  catch (error) {if (!$("#library-page")) libraryModule = null; taskNotice(store.curThreadId, () => tr("资料库加载失败"), () => tr(error.message));}
+  catch (error) {if (!$("#library-page")) libraryModule = null; navigationFailure("资料库加载失败", error);}
   finally {control.disabled = false;}
 };
 function canRestorePluginGoal(task) {
@@ -3053,12 +3068,12 @@ $("#btn-plugins").onclick = async () => {
     await (await loadPlugins())();
   } catch (error) {
     if (!$("#plugins-page")) pluginsModule = null;
-    taskNotice(store.curThreadId, () => tr("插件加载失败"), () => tr(error.message));
+    navigationFailure("插件加载失败", error);
   } finally { button.disabled = false; }
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=0.3.1-updater")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.2-20261201")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();
@@ -3227,6 +3242,7 @@ window.addEventListener("storage", (event) => {
     logout();
 });
 let searchTimer, searchController, searchRevision = 0, searchCursor = null, searchMatches = null;
+let searchPending = false, searchError = null;
 function renderSearch() {
   const query = elms.searchModalInput.value.trim().toLowerCase(),
     fragment = document.createDocumentFragment();
@@ -3244,12 +3260,19 @@ function renderSearch() {
     };
     fragment.append(button);
   }
-  if (!threads.length)
+  if (!threads.length && !searchPending && !searchError)
     fragment.append(
       el("p", "search-empty", () => (query ? tr("没有匹配的会话") : tr("暂无会话"))),
     );
-  if (query && searchMatches === null) fragment.append(el("p", "search-empty", () => (tr("正在搜索全部会话…"))));
-  if (searchCursor) {
+  if (searchPending) fragment.append(el("p", "search-empty", () => (tr("正在搜索全部会话…"))));
+  if (searchError) {
+    const message = el("p", "search-empty");
+    const retry = el("button", "text-btn", () => tr("重试"));
+    retry.onclick = () => searchThreads(searchRevision, query, !!searchCursor);
+    const reason = searchError;
+    message.append(el("span", "", () => tr("搜索失败：") + tr(reason) + " "), retry);
+    fragment.append(message);
+  } else if (searchCursor && !searchPending) {
     const more = el("button", "text-btn", () => (tr("加载更多结果")));
     more.onclick = () => { more.disabled = true; searchThreads(searchRevision, query, true); };
     fragment.append(more);
@@ -3258,6 +3281,7 @@ function renderSearch() {
 }
 async function searchThreads(revision, query, more = false) {
   const cursor = more ? searchCursor : null;
+  searchPending = true; searchError = null; renderSearch();
   searchController = new AbortController();
   try {
     const data = await api("/api/threads?search=" + encodeURIComponent(query)
@@ -3266,19 +3290,17 @@ async function searchThreads(revision, query, more = false) {
     const page = (Array.isArray(data.threads) ? data.threads : []).filter(t => t && typeof t.id === "string");
     searchMatches = more ? [...new Map([...searchMatches, ...page].map(t => [t.id, t])).values()] : page;
     searchCursor = data.nextCursor && data.nextCursor !== cursor ? data.nextCursor : null;
-    renderSearch();
+    searchPending = false; renderSearch();
   } catch (error) {
     if (revision !== searchRevision || !elms.searchDialog.open) return;
-    const message = el("p", "search-empty", () => (tr("搜索失败：") + tr(error.message) + " ")), retry = el("button", "text-btn", () => (tr("重试")));
-    retry.onclick = () => { message.remove(); searchThreads(revision, query, more); };
-    message.append(retry); elms.searchResults.append(message);
+    searchPending = false; searchError = error.message; renderSearch();
   }
 }
 function queueSearch() {
   clearTimeout(searchTimer); searchController?.abort(); searchRevision++;
-  searchMatches = null; searchCursor = null;
-  renderSearch();
   const query = elms.searchModalInput.value.trim().toLowerCase();
+  searchMatches = null; searchCursor = null; searchError = null; searchPending = !!query;
+  renderSearch();
   if (query) { const revision = searchRevision; searchTimer = setTimeout(() => searchThreads(revision, query), 200); }
 }
 $("#btn-search-toggle").onclick = () => {

@@ -6,7 +6,7 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**当前版本**　[v0.3.1 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.1) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
+**当前版本**　[v0.3.2 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.2) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
 
 ## 演示视频
 
@@ -20,12 +20,12 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 预编译包面向支持 ARMv8 Crypto Extensions 的 AArch64 Linux 网关，依赖 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0` 和 `libz.so.1`。使用其他库版本的系统可以从源码构建。
 
-1. 从发布页下载 `openbaud-0.3.1-linux-arm64.tar.gz` 和 `SHA256SUMS`，放在同一目录。在网关上运行：
+1. 从发布页下载 `openbaud-0.3.2-linux-arm64.tar.gz` 和 `SHA256SUMS`，放在同一目录。在网关上运行：
 
    ```sh
    sha256sum -c SHA256SUMS
-   tar -xzf openbaud-0.3.1-linux-arm64.tar.gz
-   cd openbaud-0.3.1-linux-arm64
+   tar -xzf openbaud-0.3.2-linux-arm64.tar.gz
+   cd openbaud-0.3.2-linux-arm64
    ```
 
 2. 在网关的 Bash 终端输入自选的控制台口令并启动程序。运行账号需要能写入网关状态目录，默认位于 `/usr/local/gw-agent`。
@@ -42,13 +42,15 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 ### 一键升级网关
 
-已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.1 程序包，在解压目录运行一次：
+已启用一键升级的 v0.3.1 网关，可以直接在「设备维护」中检查并安装 v0.3.2。
+
+已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.2 程序包，在解压目录运行一次：
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.1。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
+脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.2。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
 
 以后在 **设置 → 设备维护 → OpenBaud 在线升级** 点击 **检查网关更新**。发现新版本时可先查看版本说明，再点击 **确认升级网关**。下载时采集继续运行，切换程序时服务会短暂重启。网关核对程序包 SHA-256、架构和版本，重启后验证控制台以及升级前运行的采集实例。验证失败时自动恢复旧程序。升级事务中途断电时，下次启动会先恢复未确认的程序切换。在线升级更新网关主程序和内嵌 Web 界面，SDK、已安装的插件及设备配置保存在原处。
 

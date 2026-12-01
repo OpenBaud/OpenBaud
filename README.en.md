@@ -6,7 +6,7 @@ OpenBaud is an IoT system for edge gateways. Give the AI agent an instrument’s
 
 The gateway communicates with devices, stores readings, and runs applications locally. The agent uses a DeepSeek model and Codex to configure devices and build apps.
 
-**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.1 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.1).
+**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.2 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.2).
 
 ## Video demos
 
@@ -20,12 +20,12 @@ The gateway communicates with devices, stores readings, and runs applications lo
 
 The prebuilt program targets AArch64 Linux gateways with ARMv8 Crypto Extensions. It requires glibc 2.29 or later, `libcrypto.so.1.1`, `libcurl.so.4`, `libsystemd.so.0`, and `libz.so.1`. If your system uses different library versions, build from source.
 
-1. Download `openbaud-0.3.1-linux-arm64.tar.gz` and `SHA256SUMS` from the release page. In the directory containing both files, run the following on your gateway.
+1. Download `openbaud-0.3.2-linux-arm64.tar.gz` and `SHA256SUMS` from the release page. In the directory containing both files, run the following on your gateway.
 
    ```sh
    sha256sum -c SHA256SUMS
-   tar -xzf openbaud-0.3.1-linux-arm64.tar.gz
-   cd openbaud-0.3.1-linux-arm64
+   tar -xzf openbaud-0.3.2-linux-arm64.tar.gz
+   cd openbaud-0.3.2-linux-arm64
    ```
 
 2. In Bash, choose a console access token and start the program. The service account needs write access to the gateway state directory, which defaults to `/usr/local/gw-agent`.
@@ -42,13 +42,15 @@ The prebuilt program targets AArch64 Linux gateways with ARMv8 Crypto Extensions
 
 ### One-click gateway updates
 
-If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.1 archive and run the following once from the extracted directory.
+If updates are already enabled on v0.3.1, check for updates in **Device maintenance** and install v0.3.2 directly.
+
+If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.2 archive and run the following once from the extracted directory.
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.1. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
+The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.2. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
 
 For subsequent releases, open **Settings → Device maintenance → OpenBaud updates** and choose **Check for gateway updates**. Review the release notes and select **Install gateway update**. Collection continues during download and pauses briefly for the service restart. The updater verifies the package digest, architecture and executable version, then checks the console and previously running collection instances. Failed health checks restore the previous executable. After a power interruption, the boot guard restores an unconfirmed switch before starting the service. Online updates replace the gateway program and embedded UI. The SDK, installed plugins and device configuration stay in their existing locations.
 

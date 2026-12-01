@@ -262,16 +262,17 @@ export function init(ctx) {
       const ready = status?.state === "ready", query = search.value.trim();
       const waiting = firstUntil > Date.now() && ready && !items.some(d => okTime(d.lastObservedMs));
       notices(alerts, [...(options.notice ? [{text:options.notice}] : []), ...(waiting ? [{text:"历史数据已启用。设备下一次采集后，读数会出现在这里。"}] : []), ...storeNotices()]);
-      box.hidden = refresh.hidden = !ready && !!status; bar.hidden = !ready;
+      const inactive = !!status && !ready && !failure && !loading;
+      box.hidden = !ready && !!status; refresh.hidden = inactive; bar.hidden = !ready;
       head.hidden = !ready || !items.length; rows.replaceChildren(...items.map(row));
       empty.hidden = true;
-      if (status && !ready) {disabledPanel(empty, () => {firstUntil = Date.now() + 60000; load();}); empty.hidden = false;}
+      if (inactive) {disabledPanel(empty, () => {firstUntil = Date.now() + 60000; load();}); empty.hidden = false;}
       else if (ready && !loading && !failure && !items.length && !query) {
         const panel = el("div", "pl-empty hi-empty"), glyph = el("span", "pl-glyph pl-glyph-large"); glyph.append(icon("history"));
         panel.append(glyph, text("h2", "", "暂无历史数据"), text("p", "pl-muted", "在插件页为设备勾选“记录历史”后，它的读数会记录在这里；新添加的设备默认不记录，设备卸载后历史仍可查看。"));
         empty.replaceChildren(panel); empty.hidden = false;
       }
-      line.hidden = !!status && !ready;
+      line.hidden = inactive;
       line.classList.toggle("sr-only", !loading && !failure && !!items.length);
       uiText(line, () => loading ? tr("正在加载历史数据…") : failure ? tr("历史数据加载失败：") + tr(failure)
         : items.length ? tr("已显示 ") + items.length + " / " + total + tr(" 份历史数据") : query ? tr("没有找到匹配的设备或点位。") : "");

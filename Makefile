@@ -35,15 +35,17 @@ all: gw-agent
 gw-agent: $(OBJ) $(WAMR)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-src/web_assets.c: web/markdown-it.min.js web/index.html web/app.js web/setup.js web/lanbridge.js web/speech.js web/language.en.js web/style.css web/style.darkteal.css web/plugins.js web/plugins.css web/library.js web/library.css web/cards.js web/cards.css web/history.js web/history.css web/apps.js web/apps.css web/app_cards.js web/app_cards.css web/tp1608-preview.jpg tools/gen_web_assets.sh src/web_assets.h
-	sh tools/gen_web_assets.sh $@ markdown-it.min.js:web/markdown-it.min.js index.html:web/index.html app.js:web/app.js setup.js:web/setup.js lanbridge.js:web/lanbridge.js speech.js:web/speech.js language.en.js:web/language.en.js style.css:web/style.css style.darkteal.css:web/style.darkteal.css plugins.js:web/plugins.js plugins.css:web/plugins.css library.js:web/library.js library.css:web/library.css cards.js:web/cards.js cards.css:web/cards.css history.js:web/history.js history.css:web/history.css apps.js:web/apps.js apps.css:web/apps.css app_cards.js:web/app_cards.js app_cards.css:web/app_cards.css tp1608-preview.jpg:web/tp1608-preview.jpg
+WEB_ASSETS := $(shell cat web/assets.list)
+src/web_assets.c: web/assets.list $(addprefix web/,$(WEB_ASSETS)) tools/gen_web_assets.sh src/web_assets.h
+	sh tools/gen_web_assets.sh $@ $(foreach name,$(WEB_ASSETS),$(name):web/$(name))
 
 %.o: %.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) -MMD -MP -c -o $@ $<
 
 $(PROTOCOL_SRC:.c=.o): override CFLAGS += $(PROTOCOL_ARCH_FLAGS)
 
-$(WAMR): tools/wamr/CMakeLists.txt vendor/wamr/SOURCE.json
+WAMR_INPUTS := $(shell find vendor/wamr -type f)
+$(WAMR): tools/wamr/CMakeLists.txt $(WAMR_INPUTS)
 	cmake -S tools/wamr -B .build/wamr -DCMAKE_BUILD_TYPE=Release
 	cmake --build .build/wamr --parallel 2
 

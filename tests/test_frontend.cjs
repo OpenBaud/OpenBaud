@@ -1095,6 +1095,37 @@ test("send failures persist with their draft; cross-thread failure navigation is
     h.close();
   }
 });
+test("an explicit rejection restores the draft when another tab starts a turn in the same thread", async () => {
+  const h = await harness();
+  try {
+    h.t.selectThread("a"); await settle();
+    uploadRoutes(h);
+    h.t.addFiles([new h.w.File(["notes"], "notes.txt")]); await settle();
+    const reference = {kind:"device", instanceId:"meter", name:"Meter"};
+    h.t.store.resources.set("a", [reference]);
+    const draft = "Keep these calibration notes", reply = deferred();
+    h.$("#input").value = draft;
+    h.routes.set("POST /api/threads/a/turns", () => reply.promise);
+    const send = h.t.doSend();
+    h.emit("turn_started", {threadId:"a", turnId:"other-tab"});
+    reply.resolve(response({error:"agent 未就绪", turnRejected:true}, 409));
+    await send;
+    assert.equal(h.$("#input").value, draft);
+    assert.equal(h.t.store.draft.get("a"), draft);
+    assert.equal(h.t.currentFiles()[0].name, "notes.txt");
+    assert.equal(h.t.store.resources.get("a")[0].instanceId, "meter");
+    assert.equal(h.t.store.turn.id, "other-tab");
+    assert.equal(h.t.store.turn.local, false);
+    assert.ok(!h.$("#thread-content").textContent.includes(draft));
+    assert.match(h.$("#task-notice-text").textContent, /消息和附件已保留/);
+    h.emit("turn_completed", {threadId:"a", turnId:"other-tab", status:"completed"});
+    await settle(); h.t.selectThread("b"); h.t.selectThread("a"); await settle();
+    assert.equal(h.$("#input").value, draft);
+    assert.equal(h.t.currentFiles()[0].state, "ready");
+    assert.equal(h.calls.filter(call=>call.key==="POST /api/threads/a/turns").length, 1);
+  } finally {h.close();}
+});
+
 test("stop request uncertainty clears only when the task ends", async () => {
   const h = await harness();
   try {
@@ -4515,6 +4546,40 @@ test("Model-wide MQTT rules: one report and one control cover a model's devices,
   assert.deepEqual([sent.model,sent.instanceId,sent.point,sent.topic,sent.devicePaths],['meter',undefined,'setpoint','plant/${gateway}/set',{registration:'dtu',unit:'slave'}]);
  }finally{h.close();}
 });
+test("dial-in filters discard stale lists and batch previews, including during search debounce",async()=>{
+ const h=await harness();try{
+   const data=pluginData([dialinPackage()]);data.instances=dialinDevices(2);
+   const preview=deferred(), oldList=deferred(), posts=[];
+   const row=name=>({id:name,name,unitId:1,registration:name,state:"online"});
+   const page=names=>response({rows:names.map(row),total:names.length,counts:{all:2,online:1}});
+   let holdList=false;
+   h.routes.set("POST /api/plugins",opts=>{
+     const req=JSON.parse(opts.body);posts.push(req);
+     if(req.action==="instances.query")return holdList&&!req.state?oldList.promise:page(req.state?["online-meter"]:["online-meter","offline-meter"]);
+     if(req.action==="dialin.status")return response({ports:[]});
+     if(req.action==="instances.history"&&req.dryRun)return !req.q?preview.promise:response({selected:1,changing:1});
+     if(req.action==="instances.history")return response({selected:1,changed:1});
+     return response({});
+   });
+   await openPluginFixture(h,data);h.$(".pl-row").click();await settle();
+   const bar=h.$(".pl-dialin-bar"), filter=bar.querySelector("select"), search=bar.querySelector("input");
+   const button=(parent,title)=>[...parent.querySelectorAll("button")].find(b=>b.textContent===title);
+   const change=value=>{filter.value=value;filter.dispatchEvent(new h.w.Event("change"));};
+   button(bar,"停止记录").click();
+   holdList=true;change("");change("online");await settle();
+   oldList.resolve(page(["online-meter","offline-meter"]));preview.resolve(response({selected:2,changing:2}));await settle();
+   assert.equal(h.$("dialog.pl-confirm"),null);
+   assert.deepEqual([...h.w.document.querySelectorAll(".pl-dialin-row .pl-link")].map(n=>n.textContent),["online-meter"]);
+   assert.equal(h.$(".pl-dialin-status").textContent,"第 1–1 台，共 1 台");
+   search.value="meter";search.dispatchEvent(new h.w.Event("input"));
+   button(bar,"停止记录").click();await settle();
+   const dialog=h.$("dialog.pl-confirm");
+   assert.match(dialog.querySelector(".pl-muted").textContent,/“meter” · 在线/);
+   button(dialog,"确认停止").click();await settle();
+   assert.deepEqual(posts.filter(r=>r.action==="instances.history"&&!r.dryRun),
+     [{action:"instances.history",plugin:"meter",q:"meter",state:"online",enabled:false}]);
+ }finally{h.close();}
+});
 test("Model history: the filtered devices of a model switch history together after a look at what it costs",async()=>{
  const h=await harness();try{
   const data=pluginData([dialinPackage()]);data.instances=dialinDevices(120);const posted=[];
@@ -6446,6 +6511,45 @@ test('gateway apps in conversations: attach from the composer, edit in a new con
     h.$('#btn-attach').disabled=false;h.$('#attach-app').click();await settle();await settle();
     const again=h.w.document.querySelector('dialog.ga-dialog');assert.equal(again.querySelector('.ga-pick-item').disabled,true,'already attached');
   }finally{h.close();}
+});
+
+test("a failed conversation search replaces its pending state and retries the same query", async () => {
+  const h = await harness();
+  try {
+    const pending = deferred(), route = "GET /api/threads?search=missing";
+    h.routes.set(route, () => pending.promise);
+    h.$("#btn-search-toggle").click();
+    h.$("#search-modal-input").value = "missing";
+    h.t.queueSearch();
+    const results = h.$("#search-results");
+    assert.match(results.textContent, /正在搜索/);
+    assert.doesNotMatch(results.textContent, /没有匹配/);
+    pending.resolve(response({error:"连接中断"}, 503));
+    await new Promise(resolve => setTimeout(resolve, 230)); await settle();
+    assert.match(results.textContent, /搜索失败/);
+    assert.doesNotMatch(results.textContent, /正在搜索|没有匹配/);
+    h.routes.set(route, () => response({threads:[]}));
+    results.querySelector("button").click(); await settle();
+    assert.match(results.textContent, /没有匹配/);
+    assert.doesNotMatch(results.textContent, /正在搜索|搜索失败/);
+  } finally { h.close(); }
+});
+
+test("the library reports a failed list read once and clears it when the list recovers", async () => {
+  const h = await harness();
+  try {
+    const file = libraryFile("b", "restored.txt");
+    libraryFixture(h, [file]);
+    h.routes.set("GET /api/library?search=", () => response({error:"Temporary library error"}, 503));
+    h.$("#btn-library").click(); await loadLibraryStyles(h);
+    const scope = h.$("#library-page");
+    assert.equal(scope.querySelector(".lib-feedback").hidden, true);
+    assert.match(scope.querySelector(".lib-list-status").textContent, /Temporary library error/);
+    h.routes.set("POST /api/library", () => response({files:[file],storage:{},workspaces:{}}));
+    scope.querySelector('[aria-label="刷新资料"]').click(); await settle();
+    assert.match(scope.querySelector(".lib-list").textContent, /restored.txt/);
+    assert.doesNotMatch(scope.textContent, /Temporary library error/);
+  } finally { h.close(); }
 });
 
 if(require.main===module)(async () => {

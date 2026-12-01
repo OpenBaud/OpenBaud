@@ -130,6 +130,14 @@ exec /usr/local/gw-agent/gw-agent --port 18436
     (DIR/"fail-new").unlink()
     run("sh",str(DIR/"enable-updates.sh"),str(PORT))
     assert api("status")["version"]==version
+    # Check the actual post-restart HTTP output, including the field UI fixes.
+    assets=(ROOT/"web/assets.list").read_text().split()
+    assert assets and len(assets)==len(set(assets))
+    for name in assets:
+        route="/" if name=="index.html" else "/"+name
+        with urlopen("http://127.0.0.1:%d%s" % (PORT,route),timeout=5) as r:
+            assert r.read()==(ROOT/"web"/name).read_bytes(),name
+    print("PASS all %d embedded web assets match the tagged source after upgrade" % len(assets),flush=True)
     key="settings/gateway-update"
     assert api(key)["phase"]=="installed"
     try:api(key+"/install",{"tag":"v"+version,"digest":"0"*64},key="invalid")
@@ -139,18 +147,41 @@ exec /usr/local/gw-agent/gw-agent --port 18436
     wait_for(lambda:api(key)["phase"]=="current",15)
     print("PASS v0.3.0 bootstrap, native systemd restart, authenticated version check and no downgrade",flush=True)
 
+    # Verify the published one-click client against the candidate as well as
+    # the original v0.3.0 bootstrap. This VM has no access to a field gateway.
+    prev="openbaud-0.3.1-linux-arm64"
+    release_url="https://github.com/OpenBaud/OpenBaud/releases/download/v0.3.1/"+prev+".tar.gz"
+    with urlopen(release_url,timeout=30) as response:
+        previous=response.read(4*1024*1024)
+    assert hashlib.sha256(previous).hexdigest()=="2334d0f1c9f8178d82905ede7e7a2d1d158abf618ccbc37766f431d366a02f9e"
+    run("systemctl","stop","gw-agent.service")
+    original_helper=(DIR/"shipped-helper").read_bytes()
+    with tarfile.open(fileobj=io.BytesIO(previous)) as t:
+        executable(GW,t.extractfile(prev+"/gw-agent").read())
+        executable(DIR/"shipped-helper",t.extractfile(prev+"/openbaud-update").read())
+    run("systemctl","start","gw-agent.service")
+    wait_for(lambda:api("status")["version"]=="0.3.1",30)
+    confirm_release(key, version)
+    print("PASS published v0.3.1 one-click upgrade to the release candidate",flush=True)
+
+    executable(DIR/"shipped-helper",original_helper)
     shutil.copy(ROOT/".build/ci-next.tgz", DIR/"next.tgz")
+    confirm_release(key, next_version)
+    print("PASS candidate one-click upgrade to a test-only newer version",flush=True)
+
+
+def confirm_release(key, expected_version):
     api(key+"/check",{})
     wait_for(lambda:api(key)["phase"]=="available",20)
     c=api(key)["release"]
-    assert c["tag"]=="v"+next_version
+    assert c["tag"]=="v"+expected_version
     try:api(key+"/install",{"tag":c["tag"],"digest":"0"*64})
     except HTTPError as e:assert e.code==409
     else:raise AssertionError("Gateway installed a stale selection")
     response=api(key+"/install",{"tag":c["tag"],"digest":c["digest"]})
     assert response["phase"]=="downloading"
-    wait_for(lambda:api(key)["phase"]=="installed" and api("status")["version"]==next_version,100)
-    print("PASS gateway HTTP check, confirmation pin, native one-click update to a test-only newer build",flush=True)
+    wait_for(lambda:api(key)["phase"]=="installed" and api("status")["version"]==expected_version,100)
+
 
 if __name__=="__main__":
     main()

@@ -109,6 +109,7 @@
 .pl-empty p { font-size:14px;margin:0 auto 16px;max-width:430px }
 .pl-empty .pl-button { background:var(--hover) }
 .pl-feedback { max-width:920px;margin:12px auto;padding:12px 16px;border-radius:12px;background:var(--hover);font-size:14px;overflow-wrap:anywhere }
+.pl-page-feedback { position:sticky;top:0;z-index:2;max-width:none;max-height:35vh;overflow:auto;background:linear-gradient(var(--hover),var(--hover)),var(--surface) }
 .pl-feedback:empty { display:none }
 .pl-error { color:var(--danger) }
 .plugin-task-view { max-width:768px;margin:20px auto 0 }

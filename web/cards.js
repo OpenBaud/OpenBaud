@@ -1,6 +1,6 @@
 /* Declarative cards. All text is inert; action routes and controls are owned
  * by the application. Draft inputs never become a device command on refresh. */
-export function init({el,api,store,elms,tr,uiAttr,uiLocale,mountService,continueConversation,openHistory}) {
+export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,continueConversation,openHistory}) {
   const types=new Set(["text","table","metrics","trend","history","service","write","form","editor","actions"]);
   let current=null,timer=null,epoch=0,styles;
   const label=(tag,cls,text)=>el(tag,cls,()=>tr(text));
@@ -90,28 +90,57 @@ export function init({el,api,store,elms,tr,uiAttr,uiLocale,mountService,continue
   function renderHistory(record,block,host){
     const grid=el("div","gc-trends"),warn=el("p","gc-warning"),foot=el("div","gc-history-foot"),note=el("p","gc-muted"),nodes=new Map();
     const open=button("在历史数据中打开",()=>openHistory?.({kind:"detail",id:block.datasetId,series:block.seriesIds,view:"split",...(block.range?{range:block.range}:{from:block.fromMs,to:block.toMs})}));
-    warn.hidden=true;foot.append(note,open);host.append(grid,warn,foot);let timer=null,serial=0,loaded=false;
+    warn.hidden=true;foot.append(note,open);host.append(grid,warn,foot);
+    let timer=null,loading=false,loaded=false;
     async function load(){
-      clearTimeout(timer);timer=null;if(!host.isConnected||!alive(record))return;
-      const to=block.range?Date.now():block.toMs,from=block.range?to-HISTORY_SPANS[block.range]:block.fromMs,mine=++serial;
+      clearTimeout(timer);timer=null;
+      if(loading||!host.isConnected||!alive(record))return;
+      loading=true;
+      const to=block.range?Date.now():block.toMs,from=block.range?to-HISTORY_SPANS[block.range]:block.fromMs;
       try{
         const data=await api("/api/history/query",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({schemaVersion:1,datasetId:block.datasetId,seriesIds:block.seriesIds,fromMs:Math.floor(from),toMs:Math.ceil(to),viewportWidth:320,resolution:"auto"})});
-        if(mine!==serial||!host.isConnected)return;loaded=true;warn.hidden=true;let partial=false,gaps=false,expired=false;
+        if(!host.isConnected||!alive(record))return;
+        const failed=[],damaged=[];
+        let partial=false,gaps=false,expired=false;
         for(const s of data.series||[]){
           let n=nodes.get(s.seriesId);
           if(!n){const item=el("div","gc-reading"),name=el("div","gc-point-name",s.name||s.key),value=el("div","gc-value"),state=el("div","gc-muted"),graph=el("div","gc-plot"),axis=el("div","gc-axis");item.append(name,value,state,graph,axis);grid.append(item);n={value,state,graph,axis};nodes.set(s.seriesId,n);}
+          if(s.status==="busy"||s.status==="error"){
+            failed.push(s.name||s.key||s.seriesId);
+            n.value.textContent="—";n.axis.textContent="";n.graph.replaceChildren();
+            uiText(n.state,s.status==="busy"?"历史存储繁忙":"读取失败");
+            continue;
+          }
+          if(s.status==="partially_unreadable")damaged.push(s.name||s.key||s.seriesId);
           const r=historyPlot(n.graph,{...s,columns:data.columns},from,to),unit=s.unit?" "+s.unit:"",show=v=>s.type==="bool"?tr(v?"开启":"关闭"):format(Math.round(v*1000)/1000)+unit;
-          n.value.textContent=r?show(r.last.last):"—";n.state.textContent=r?tr(r.last.level==="raw"?"原始读数":"汇总")+" · "+when(r.last.lastT,true):tr("所选时段没有有效读数");
+          n.value.textContent=r?show(r.last.last):"—";
+          uiText(n.state,r?()=>tr(r.last.level==="raw"?"原始读数":"汇总")+" · "+when(r.last.lastT,true):s.status==="partially_unreadable"?"读取失败":"所选时段没有有效读数");
           n.axis.textContent=when(from)+" — "+when(to)+(r?" · "+show(r.lo)+" – "+show(r.hi):"");
           partial||=!!r?.partial;gaps||=!!r?.gaps;expired||=!!s.limitedByRetention;
         }
+        loaded=!failed.length;
+        warn.hidden=!failed.length&&!damaged.length;
+        uiText(warn,()=>[
+          failed.length?tr("部分点位暂时无法读取：")+failed.join(tr("、")):"",
+          damaged.length?damaged.join(tr("、"))+" · "+tr("部分历史数据块已损坏，相关时段无法读取。"):""
+        ].filter(Boolean).join(" "));
         const parts=[block.range?tr("随最新数据更新"):tr("固定时段")];if(gaps)parts.push(tr("灰色竖条表示缺测或读取失败"));if(partial)parts.push(tr("虚线表示该时段数据不完整"));if(expired)parts.push(tr("部分数据已过期"));
         note.textContent=parts.join(" · ");
-      }catch(e){if(mine===serial&&host.isConnected){warn.textContent=e.code==="series_not_found"||e.code==="dataset_not_found"?tr("历史资料已删除或点位不存在。"):e.code==="disabled"||e.code==="unavailable"?tr("历史数据未启用或暂不可用。"):tr("历史读取失败：")+tr(e.message);warn.hidden=false;}}
-      finally{if(mine===serial&&block.range&&host.isConnected)timer=setTimeout(load,block.range==="1h"?15000:60000);}
+      }catch(e){
+        if(host.isConnected&&alive(record)){
+          const missing=e.code==="series_not_found"||e.code==="dataset_not_found";
+          if(missing)loaded=true;
+          uiText(warn,()=>missing?tr("历史资料已删除或点位不存在。"):e.code==="disabled"||e.code==="unavailable"?tr("历史数据未启用或暂不可用。"):tr("历史读取失败：")+tr(e.message));
+          warn.hidden=false;
+        }
+      }
+      finally{
+        loading=false;
+        if((block.range||!loaded)&&host.isConnected&&alive(record))timer=setTimeout(load,block.range==="1h"?15000:60000);
+      }
     }
     let queued=false;   /* updates also run before the card is attached; load once it is */
-    record.updates.push(()=>{if(queued||timer||!(block.range||!loaded))return;queued=true;queueMicrotask(()=>{queued=false;if(!timer&&host.isConnected)void load();});});
+    record.updates.push(()=>{if(queued||loading||timer||!(block.range||!loaded))return;queued=true;queueMicrotask(()=>{queued=false;if(!timer&&host.isConnected)void load();});});
   }
   function receipt(op){
     const labels={dispatching:"正在提交，结果待确认",queued:"已排队，等待设备应答",pending_response:"等待设备应答",acknowledged:"设备已确认，读回值以实际采集为准",rejected:"设备拒绝写入",not_sent:"未发送写命令",uncertain:"结果不确定，请核对设备；不会自动重发"};

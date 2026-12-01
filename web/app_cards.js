@@ -2,9 +2,10 @@
  * changed its registration or changed its files. app.js fetches the cards (POST /api/apps turn-cards) and loads
  * this module only when a conversation has some. Each card shows the app's state now, opens the app or its page,
  * and the latest change can be undone (rollback to the version saved before that turn). */
-export function init({el, icon, api, store, tr, uiAttr, version, openApp}) {
+export function init({el, icon, api, store, tr, uiAttr, version, openApp, refresh}) {
   const post = body => api("/api/apps", {method:"POST", headers:{"Content-Type":"application/json", "X-GW-Setup":"1"}, body:JSON.stringify(body), timeoutMs:60000});
   const text = (tag, cls, value) => el(tag, cls, () => tr(value));
+  const lockedUndoCards = new WeakSet();
   let styles = null;
   function ensureStyles() {
     if (!styles) {
@@ -33,7 +34,8 @@ export function init({el, icon, api, store, tr, uiAttr, version, openApp}) {
   function card(view, c) {
     const root = el("article", "gac-card"), head = el("div", "gac-head"), body = el("div", "gac-body"), error = el("p", "gac-error");
     error.hidden = true; error.setAttribute("role", "status");
-    const note = text("p", "gac-meta", "撤销会回到这一轮之前的版本；当前状态先另存为新版本，可以在应用页恢复。"); note.hidden = true;
+    const undoHint = "撤销会回到这一轮之前的版本；当前状态先另存为新版本，可以在应用页恢复。";
+    const note = el("p", "gac-meta"); note.hidden = true;
     root.dataset.turnId = c.turnId;
     head.append(icon("apps"), text("span", "gac-kind", titles[c.kind] || titles.turn));
     if (c.undone) head.append(text("span", "gac-badge", "已撤销"));
@@ -51,12 +53,34 @@ export function init({el, icon, api, store, tr, uiAttr, version, openApp}) {
       const open = button("打开应用", () => openApp(c.appId, open));
       actions.append(open);
       if (c.canUndo && !c.undone) {
-        const undo = button("撤销这次修改", async () => {
-          if (!undo.dataset.confirm) {undo.dataset.confirm = "1"; undo.replaceChildren(text("span", "", "确认撤销")); note.hidden = false; return;}
+        const undo = button("撤销这次修改", confirmUndo);
+        let confirmed = false, completed = false;
+        function showError(e) {error.replaceChildren(el("span", "", () => tr(e.message))); error.hidden = false;}
+        function resetUndo() {
+          lockedUndoCards.delete(root); confirmed = false; note.hidden = true;
+          undo.onclick = confirmUndo; undo.replaceChildren(text("span", "", "撤销这次修改"));
+        }
+        async function refreshReceipt() {
           undo.disabled = true; error.hidden = true;
-          try {await post({action:"rollback", id:c.appId, seq:c.seq}); await refresh(view);}
-          catch (e) {error.replaceChildren(el("span", "", () => tr(e.message))); error.hidden = false; undo.disabled = false;}
-        });
+          if (!completed) lockedUndoCards.delete(root);
+          try {if (await refresh(view) && !completed) resetUndo();}
+          catch (e) {showError(e);}
+          finally {undo.disabled = false;}
+        }
+        async function confirmUndo() {
+          if (!confirmed) {confirmed = true; undo.replaceChildren(text("span", "", "确认撤销")); note.replaceChildren(text("span", "", undoHint)); note.hidden = false; return;}
+          undo.disabled = true; error.hidden = true; lockedUndoCards.add(root);
+          try {
+            await post({action:"rollback", id:c.appId, seq:c.seq});
+            completed = true;
+          } catch (e) {
+            showError(e);
+            if (e.status >= 400 && e.status < 500 && e.status !== 408) {resetUndo(); undo.disabled = false; return;}
+          }
+          note.replaceChildren(text("span", "", completed ? "已撤销" : "回滚结果待核对，请刷新状态。"));
+          undo.replaceChildren(text("span", "", "刷新状态")); undo.onclick = refreshReceipt; undo.disabled = false;
+          if (completed) await refreshReceipt();
+        }
         actions.append(undo);
       }
       root.append(actions, note);
@@ -97,21 +121,19 @@ export function init({el, icon, api, store, tr, uiAttr, version, openApp}) {
     for (const host of view.node.querySelectorAll(":scope > .app-turn-cards")) if (!used.has(host)) host.remove();
   }
   /* Cards are rebuilt only when their data changed, so a pending "确认撤销" survives unrelated refreshes. */
-  async function render(view, cards) {
+  async function render(view, cards, revision) {
     if (cards.length) await ensureStyles();
-    if (store.views.get(view.id) !== view) return;
+    if (store.views.get(view.id) !== view || revision !== view.appCardsRevision) return false;
     const old = view.appCardMap || new Map(), next = new Map();
     for (const c of cards) {
       const key = c.appId + ":" + c.turnId, sig = JSON.stringify(c), had = old.get(key);
-      next.set(key, had && had.sig === sig ? had : {sig, node:card(view, c)});
+      const locked = had && lockedUndoCards.has(had.node) && had.seq === c.seq && c.canUndo && !c.undone && !c.deleted;
+      next.set(key, had && (had.sig === sig || locked) ? had : {sig, seq:c.seq, node:card(view, c)});
     }
     for (const [key, item] of old) if (!next.has(key)) item.node.remove();
     view.appCardMap = next; view.appCardNodes = [...next.values()].map(item => item.node);
     place(view);
+    return true;
   }
-  async function refresh(view) {
-    const data = await api("/api/apps/turn-cards/" + view.id, {timeoutMs:30000});
-    if (store.views.get(view.id) === view) await render(view, data.cards || []);
-  }
-  return {render, place, refresh};
+  return {render, place};
 }

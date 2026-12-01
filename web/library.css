@@ -53,7 +53,7 @@
 .lib-row-actions{flex-shrink:0;display:flex;align-items:center;gap:8px}
 .lib-row-actions>.lib-icon-button{color:var(--dim);opacity:0}
 .lib-row:hover .lib-row-actions>.lib-icon-button,.lib-row:focus-within .lib-row-actions>.lib-icon-button{opacity:1}
-.lib-list-status{margin-block:16px;margin-inline:auto;font-size:12px;min-height:20px}
+.lib-list-status{overflow-wrap:anywhere;margin-block:16px;margin-inline:auto;font-size:12px;min-height:20px}
 .lib-row-actions input{width:20px;height:20px;accent-color:var(--text);cursor:pointer}
 .lib-dialog{box-sizing:border-box;width:min(768px,92vw);max-height:calc(100dvh - 32px);border:0;border-radius:16px;padding:20px;background:var(--bg);color:var(--text);box-shadow:0 4px 8px -2px #0000001a;overflow:auto}
 [data-theme="dark"] .lib-dialog{background:var(--surface)}

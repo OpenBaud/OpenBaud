@@ -155,7 +155,7 @@ export function init(ctx) {
   const addMenu = menu("添加插件", "plus", [["创建插件", showCreate, "new"], ["导入插件", showImport, "file"]], true);
   addMenu.id = "pl-add";
   toolbar.append(crumbs);
-  const feedback = el("p", "pl-feedback"); feedback.setAttribute("role", "status"); feedback.hidden = true;
+  const feedback = el("div", "pl-feedback pl-page-feedback"); feedback.setAttribute("role", "status"); feedback.hidden = true;
   const catalog = el("div", "pl-catalog");
   const header = el("div", "pl-header"), heading = label("h1", "", "插件");
   header.append(heading, addMenu);
@@ -199,7 +199,7 @@ export function init(ctx) {
   panel.append(filters, columns, list, empty, results); catalog.append(header, controls, panel);
   const editor = el("section", "pl-editor"); editor.hidden = true;
   const draftCache = el("div"); draftCache.hidden = true;
-  page.append(feedback, catalog, editor, draftCache);
+  page.append(catalog, editor, draftCache);
   const mobileHeader = matchMedia("(max-width: 767px)");
   function positionCatalogHeader() {
     const host = mobileHeader.matches ? toolbar : catalog;
@@ -213,7 +213,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=20261124-plugin-directory1";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.2-20261201";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -225,7 +225,9 @@ export function init(ctx) {
     });
     return styled;
   }
-  function note(text, bad = false) {
+  let refreshErrorVisible = false;
+  function note(text, bad = false, refreshError = false) {
+    refreshErrorVisible = refreshError;
     uiText(feedback, typeof text === "function" ? text : () => tr(text)); feedback.hidden = !text; feedback.classList.toggle("pl-error", bad);
   }
   async function run(control, work) {
@@ -276,6 +278,7 @@ export function init(ctx) {
   }
   function switchTab(key, restore = false) {
     closeMenu(); selected = key; view = {kind:"catalog"}; note("");
+    catalog.insertBefore(feedback, controls);
     editor.hidden = true; catalog.hidden = header.hidden = false; crumbs.hidden = true;
     filterToggle.hidden = key !== "installed";
     filters.hidden = filterToggle.hidden || filterToggle.getAttribute("aria-expanded") !== "true";
@@ -297,7 +300,7 @@ export function init(ctx) {
       : view.parentId === parent?.id ? view.parentPanel : undefined;
     view = {...nextView, parentId:parent?.id, parentPanel}; runtimeNodes.clear(); signature = ""; note("");
     if (createDraft && editor.contains(createDraft)) draftCache.append(createDraft);
-    editor.replaceChildren(); editor.className = "pl-editor"; editor.hidden = false;
+    editor.replaceChildren(feedback); editor.className = "pl-editor"; editor.hidden = false;
     catalog.hidden = header.hidden = true; crumbs.hidden = false;
     crumbs.replaceChildren(button(selected === "installed" ? "插件" : "创建任务", () => switchTab(selected, true)), icon("chevron"));
     if (parent) {crumbs.append(button(parent.name || parent.id, () => showPackage(parent.id, parentPanel)), icon("chevron"));}
@@ -727,16 +730,21 @@ export function init(ctx) {
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=20261127-librarybatch1";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.2-20261201";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });
     return libraryStyled;
   }
   /* Composer "+" -> 插件: one device or service per pick; ones already attached are shown as added. */
-  function pickDevice(taken=[],options={}) {
-    return new Promise(async resolve=>{
-      try{await Promise.all([ensureStyles(),libraryStyles()]);await refresh();}catch(error){resolve(null);return;}
+  function pickerError(error) {
+    note(error.message, true);
+    return null;
+  }
+  async function pickDevice(taken=[],options={}) {
+    await Promise.all([ensureStyles(), libraryStyles()]);
+    await refresh();
+    return new Promise(resolve=>{
       const focus=document.activeElement,dialog=el("dialog","lib-dialog lib-picker pl-pick"),heading=label("h2","",options.title||"选择插件设备");
       heading.id="plugin-pick-title";dialog.setAttribute("aria-labelledby",heading.id);
       const finish=value=>{dialog.close();dialog.remove();if(focus?.isConnected)focus.focus();resolve(value);};
@@ -1841,9 +1849,10 @@ export function init(ctx) {
     return {instanceId:pick.id,name:pick.name||pick.id,id:pick.id,registration:reg.startsWith("hex:")?reg.slice(4).replace(/\s+/g,"").toUpperCase():reg,unit:pick.config?.unitId??0};
   }
   const deviceTopic=(topic,device)=>topic.replaceAll("${gateway}",data.gateway||"gateway").replace(/\$\{(device|deviceId|registration|unit)\}/g,(m,k)=>String(k==="device"?device.name:k==="deviceId"?device.id:device[k]));
-  function pickModel(options={}){   // one model, with how many devices it has
-    return new Promise(async resolve=>{
-      try{await Promise.all([ensureStyles(),libraryStyles()]);await refresh();}catch{resolve(null);return;}
+  async function pickModel(options={}){   // one model, with how many devices it has
+    await Promise.all([ensureStyles(), libraryStyles()]);
+    await refresh();
+    return new Promise(resolve=>{
       const focus=document.activeElement,dialog=el("dialog","lib-dialog lib-picker pl-pick pl-pick-model"),heading=label("h2","",options.title||"选择型号");
       heading.id="plugin-model-title";dialog.setAttribute("aria-labelledby",heading.id);
       const finish=value=>{dialog.close();dialog.remove();if(focus?.isConnected)focus.focus();resolve(value);};
@@ -1962,7 +1971,7 @@ export function init(ctx) {
     for(const report of list)add(report,null);
     group.append(button("添加上报",async()=>{
       const ref=await pickDevice([],{report:true,title:"选择要上报的设备",hint:"选择一台采集设备，它的点位会按你写的消息模板发到平台；一台设备一条消息。",
-        filter:x=>x.instance.id!==context.instanceId&&deviceRef(x.instance,x.pkg).pointCount>0});
+        filter:x=>x.instance.id!==context.instanceId&&deviceRef(x.instance,x.pkg).pointCount>0}).catch(pickerError);
       if(!ref)return;
       let points=[];try{points=(await request({action:"variables",instanceId:ref.instanceId,limit:128}))?.points||[];}catch(error){note(error.message,true);return;}
       const instance=(data.instances||[]).find(i=>i.id===ref.instanceId),pkg=data.plugins.find(p=>p.id===instance?.plugin);
@@ -1971,7 +1980,7 @@ export function init(ctx) {
       add({key:k,name:instance?.name||ref.name,instanceId:ref.instanceId,topic:"gateway/${gateway}/"+k,qos:1,interval:60},points);
       group.dispatchEvent(new Event("input",{bubbles:true}));
     }),button("按型号添加上报",async()=>{
-      const id=await pickModel({title:"选择要上报的型号",hint:"这个型号的全部设备各发一条消息，主题里用 ${registration}/${unit} 区分设备；设备增减时自动跟随。",filter:p=>(p.points||[]).length>0});
+      const id=await pickModel({title:"选择要上报的型号",hint:"这个型号的全部设备各发一条消息，主题里用 ${registration}/${unit} 区分设备；设备增减时自动跟随。",filter:p=>(p.points||[]).length>0}).catch(pickerError);
       if(!id)return;
       const pkg=modelPkg(id),base=(String(id).replace(/[^a-zA-Z0-9]+/g,"_").replace(/^_+|_+$/g,"")||"model").slice(0,40);let k=base;
       for(let i=2;rows.some(r=>r.key()===k);i++)k=base+"_"+i;
@@ -2089,7 +2098,7 @@ export function init(ctx) {
     for(const rule of list)add(rule,null);
     group.append(button("添加控制",async()=>{
       const ref=await pickDevice([],{report:true,title:"选择要控制的设备",hint:"只列出有开放写入点位的设备。加入后，平台可以通过命令写这个点位。",
-        filter:x=>x.instance.id!==context.instanceId&&(x.pkg.points||[]).some(p=>p.writable)});
+        filter:x=>x.instance.id!==context.instanceId&&(x.pkg.points||[]).some(p=>p.writable)}).catch(pickerError);
       if(!ref)return;
       let points=[];try{points=(await request({action:"variables",instanceId:ref.instanceId,limit:128}))?.points||[];}catch(error){note(error.message,true);return;}
       const writable=points.filter(p=>p.writable);if(!writable.length){note("这台设备没有开放写入的点位",true);return;}
@@ -2100,7 +2109,7 @@ export function init(ctx) {
         replyTopic:"gateway/${gateway}/"+base+"/reply",replyQos:1,replyTemplate:'{"id": "${id}", "point": "${point}", "result": "${result}", "reason": "${reason}", "value": ${value}, "readback": ${readback}, "time": "${time}"}'},points);
       group.dispatchEvent(new Event("input",{bubbles:true}));
     }),button("按型号添加控制",async()=>{
-      const id=await pickModel({title:"选择要控制的型号",hint:"只列出有开放写入点位的型号。平台在主题里用注册包和站号指明设备，一条规则覆盖整个型号。",filter:p=>(p.points||[]).some(x=>x.writable)});
+      const id=await pickModel({title:"选择要控制的型号",hint:"只列出有开放写入点位的型号。平台在主题里用注册包和站号指明设备，一条规则覆盖整个型号。",filter:p=>(p.points||[]).some(x=>x.writable)}).catch(pickerError);
       if(!id)return;
       const pkg=modelPkg(id),p=(pkg?.points||[]).find(x=>x.writable),base=(String(id).replace(/[^a-zA-Z0-9]+/g,"_").replace(/^_+|_+$/g,"")||"model").slice(0,32);
       let k=base+"_"+p.key;for(let i=2;rows.some(r=>r.key()===k);i++)k=base+"_"+p.key+"_"+i;
@@ -2304,15 +2313,29 @@ export function init(ctx) {
     const filter=select(states.map(([v,t])=>[v,t]),dialinQuery.state);
     search.maxLength=120;search.value=dialinQuery.q;uiAttr(search,"placeholder","搜索名称、注册包或站号");uiAttr(search,"aria-label","搜索名称、注册包或站号");uiAttr(filter,"aria-label","按状态筛选");
     const tools=el("div","pl-actions");tools.append(button("批量导入",()=>showDialinImport(pkg)),button("导出 CSV",()=>exportDialin(pkg)),
-      button("记录历史",()=>historyBatch(pkg,true)),button("停止记录",()=>historyBatch(pkg,false)));
+      button("记录历史",()=>previewHistory(true)),button("停止记录",()=>previewHistory(false)));
     find.append(icon("search"),search);bar.append(find,filter,tools);
     const table=el("table","pl-channel-table pl-dialin-table"),status=el("p","pl-muted pl-dialin-status"),pager=el("div","pl-actions pl-dialin-pager");status.setAttribute("role","status");
     box.append(ports,bar,table,status,pager);root.append(box);
-    let typing=null,waiting=null,last=0;
-    async function load(){
+    let typing=null,waiting=null,last=0,listRevision=0,previewRevision=0,loading=false;
+    function previewHistory(on){
+      const revision=++previewRevision;
+      const scope={action:"instances.history",plugin:pkg.id,q:dialinQuery.q,state:dialinQuery.state,enabled:on};
+      return historyBatch(pkg,scope,()=>revision===previewRevision&&box.isConnected&&!page.hidden&&!editor.hidden);
+    }
+    async function load(quiet=false){
+      if(!box.isConnected||(quiet&&loading))return;
+      const revision=++listRevision, {q,state,offset}=dialinQuery;
+      loading=true;
       last=Date.now();
-      const [page,stats]=await Promise.all([request({action:"instances.query",plugin:pkg.id,q:dialinQuery.q,state:dialinQuery.state,offset:dialinQuery.offset,limit:50}),request({action:"dialin.status"})]);
-      if(!box.isConnected)return;
+      let page,stats;
+      try{
+        [page,stats]=await Promise.all([request({action:"instances.query",plugin:pkg.id,q,state,offset,limit:50}),request({action:"dialin.status"})]);
+      }catch(error){
+        if(!quiet&&box.isConnected&&revision===listRevision)note(error.message,true);
+        return;
+      }finally{if(revision===listRevision)loading=false;}
+      if(!box.isConnected||revision!==listRevision)return;
       const used=new Set(data.instances.filter(i=>i.plugin===pkg.id).map(i=>i.config?.channels?.device?.port));
       ports.replaceChildren(...(stats.ports||[]).filter(p=>used.has(p.port)).map(portCard));
       states.forEach(([,t,k],i)=>uiText(filter.options[i],()=>tr(t)+" · "+(page.counts?.[k]??0)));
@@ -2325,10 +2348,10 @@ export function init(ctx) {
         tr_.append(name,state,el("td","",String(r.unitId)),el("td","pl-code",r.registration),el("td","",r.lastDataMs?new Date(r.lastDataMs).toLocaleString(uiLocale()):"—"));
         return tr_;});
       table.replaceChildren(head,...rows);table.hidden=!rows.length;
-      const from=dialinQuery.offset+1,to=dialinQuery.offset+rows.length;
+      const from=offset+1,to=offset+rows.length;
       uiText(status,()=>rows.length?fill("第 {from}–{to} 台，共 {total} 台",{from,to,total:page.total}):tr("没有匹配的设备"));
-      const prev=button("上一页",()=>{dialinQuery.offset=Math.max(0,dialinQuery.offset-50);void load();}),next=button("下一页",()=>{dialinQuery.offset+=50;void load();});
-      prev.disabled=dialinQuery.offset===0;next.disabled=to>=page.total;pager.replaceChildren(prev,next);pager.hidden=page.total<=50;
+      const prev=button("上一页",()=>{dialinQuery.offset=Math.max(0,offset-50);void load();}),next=button("下一页",()=>{dialinQuery.offset=offset+50;void load();});
+      prev.disabled=offset===0;next.disabled=to>=page.total;pager.replaceChildren(prev,next);pager.hidden=page.total<=50;
     }
     function portCard(p){
       const card=el("div","pl-dialin-port"),line=el("p","");
@@ -2349,18 +2372,24 @@ export function init(ctx) {
       }
       return card;
     }
-    search.oninput=()=>{clearTimeout(typing);typing=setTimeout(()=>{dialinQuery.q=search.value.trim();dialinQuery.offset=0;void load().catch(e=>note(e.message,true));},250);};
-    filter.onchange=()=>{dialinQuery.state=filter.value;dialinQuery.offset=0;void load().catch(e=>note(e.message,true));};
-    const soon=()=>{if(waiting)return;waiting=setTimeout(()=>{waiting=null;if(box.isConnected)void load().catch(()=>{});},Math.max(0,3000-(Date.now()-last)));};
-    dialinView={box,load,soon};void load().catch(e=>note(e.message,true));
+    function changeFilter(){
+      clearTimeout(typing);++previewRevision;++listRevision;
+      dialinQuery.q=search.value.trim();dialinQuery.state=filter.value;dialinQuery.offset=0;
+      pager.hidden=true;
+    }
+    search.oninput=()=>{changeFilter();typing=setTimeout(()=>void load(),250);};
+    filter.onchange=()=>{changeFilter();void load();};
+    const soon=()=>{if(waiting)return;waiting=setTimeout(()=>{waiting=null;void load(true);},Math.max(0,3000-(Date.now()-last)));};
+    dialinView={box,soon};void load();
   }
   const days=d=>d>=2?fill("{n} 天",{n:Math.round(d)}):fill("{n} 小时",{n:Math.max(1,Math.round(d*24))});
-  async function historyBatch(pkg,on){   // the devices the table shows now (search and state), after a look at the cost
-    const scope={action:"instances.history",plugin:pkg.id,q:dialinQuery.q,state:dialinQuery.state,enabled:on};
-    let plan;try{plan=await request({...scope,dryRun:true});}catch(error){note(error.message,true);return;}
+  async function historyBatch(pkg,scope,isCurrent){
+    const {enabled:on,q}=scope;
+    let plan;try{plan=await request({...scope,dryRun:true});}catch(error){if(isCurrent())note(error.message,true);return;}
+    if(!isCurrent())return;
     const dialog=el("dialog","pl-confirm"),title=label("h2","",on?"记录这些设备的历史":"停止记录这些设备的历史");title.id="pl-history-title";dialog.setAttribute("aria-labelledby",title.id);
-    const e=plan.estimate||{},lines=[],state={online:"在线",offline:"离线",never:"从未连入",disabled:"已停用"}[dialinQuery.state];
-    lines.push(dialinQuery.q||state?fill("范围：当前筛选出的设备（{what}），共 {n} 台。",{what:[dialinQuery.q?"“"+dialinQuery.q+"”":"",state?tr(state):""].filter(Boolean).join(" · "),n:plan.selected}):fill("范围：这个型号的全部 {n} 台设备。",{n:plan.selected}));
+    const e=plan.estimate||{},lines=[],state={online:"在线",offline:"离线",never:"从未连入",disabled:"已停用"}[scope.state];
+    lines.push(q||state?fill("范围：当前筛选出的设备（{what}），共 {n} 台。",{what:[q?"“"+q+"”":"",state?tr(state):""].filter(Boolean).join(" · "),n:plan.selected}):fill("范围：这个型号的全部 {n} 台设备。",{n:plan.selected}));
     const n=plan.changing,skip=plan.selected-plan.changing;
     lines.push(!n?tr(on?"这些设备都已经在记录历史。":"这些设备都没有在记录历史。"):on?fill(skip?"将为 {n} 台设备打开记录历史；另外 {skip} 台已经在记录。":"将为 {n} 台设备打开记录历史。",{n,skip})
       :fill(skip?"将为 {n} 台设备停止记录历史，另外 {skip} 台本来就没有记录；已保存的历史保留。":"将为 {n} 台设备停止记录历史；已保存的历史保留。",{n,skip}));
@@ -2373,6 +2402,7 @@ export function init(ctx) {
     const controls=el("div","pl-actions");let busy=false;
     const dismiss=()=>{if(!busy){dialog.close();dialog.remove();}};
     const cancel=button("取消",dismiss),confirm=button(on?"确认打开":"确认停止",async()=>{
+      if(page.hidden||view.kind!=="package"||view.id!==pkg.id||view.panel!=="devices"||dialinQuery.q!==scope.q||dialinQuery.state!==scope.state){dismiss();return;}
       busy=true;cancel.disabled=confirm.disabled=true;
       try{const done=await request(scope);busy=false;dismiss();await refresh(true);note(()=>fill(on?"已为 {n} 台设备打开记录历史":"已为 {n} 台设备停止记录历史",{n:done.changed}));}
       catch(failure){error.textContent=failure.message;error.hidden=false;}finally{busy=false;cancel.disabled=confirm.disabled=false;}
@@ -2654,6 +2684,7 @@ export function init(ctx) {
       }
       const firstSnapshot = !catalogLoaded;
       data = {...emptyData(), ...next}; catalogLoaded = true; render(firstSnapshot);
+      if (refreshErrorVisible) note("");
       if(large){const full=new Set(wanted);queueRuntime(runtimeWanted().filter(id=>!full.has(id)));}
     }).finally(() => {
       if (loading === pending) loading = null;
@@ -2686,7 +2717,7 @@ export function init(ctx) {
   document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!page.hidden&&largeFleet())store.refreshPlugins();});
   store.refreshPlugins = () => {
     if ((page.hidden&&![...taskCards.keys()].some(host=>host.isConnected)) || document.hidden || refreshTimer) return;
-    refreshTimer = setTimeout(() => {refreshTimer = null; refresh().catch(error => {if(!page.hidden)note(error.message, true);});}, 400);
+    refreshTimer = setTimeout(() => {refreshTimer = null; refresh().catch(error => {if(!page.hidden)note(error.message, true, true);});}, 400);
   };
   store.forgetPluginThread = id => {
     const detach=task=>{
@@ -2720,7 +2751,7 @@ export function init(ctx) {
     $("#btn-plugins").setAttribute("aria-current", "page"); closeSidebarMobile(); note("");
     try {
       await refresh();
-    } catch (error) {note(error.message, true);}
+    } catch (error) {note(error.message, true, true);}
     page.focus({preventScroll:true});
   };
 }

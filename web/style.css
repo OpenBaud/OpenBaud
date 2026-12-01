@@ -1137,7 +1137,8 @@ dialog h2 {
 }
 .language-select { max-width: 100%; min-height: 38px; border: 1px solid var(--border); border-radius: 8px; padding: 8px 32px 8px 12px; background: var(--surface); color: var(--text); font: inherit; }
 .language-select:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
-#language-result:empty { display: none; }
+#language-result:empty, #setup-feedback:empty { display: none; }
+#settings-dialog > #setup-feedback { flex: none; margin: 0; padding: 10px 20px; background: var(--hover); color: var(--text); }
 .settings-note {
   margin: 16px 0;
   color: var(--dim);
@@ -1357,6 +1358,7 @@ dialog h2 {
   font-size: 11px;
 }
 .toast {
+  overflow-wrap: anywhere;
   position: fixed;
   z-index: 100;
   bottom: max(130px, env(safe-area-inset-bottom));

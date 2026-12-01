@@ -11,6 +11,7 @@
 }
 .ga-muted{color:var(--dim);font-size:13px;line-height:20px;margin:0}
 .ga-feedback{padding:10px 12px;background:var(--hover);border-radius:10px;font-size:14px;line-height:1.6;overflow-wrap:anywhere;margin:0 0 16px}
+.apps-page>.ga-feedback{margin-inline:auto}
 .ga-error{color:var(--text)}
 .ga-warning{color:var(--text);background:var(--hover);border-radius:10px;padding:8px 12px;font-size:13px;line-height:20px;margin:0}
 .ga-list-head,.ga-list-label,.ga-list-actions{display:flex;align-items:center;gap:8px}

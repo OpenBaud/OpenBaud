@@ -31,6 +31,31 @@ test('history renders real readings, segmented numeric SVG trends and inert text
     assert.equal(h.w.document.querySelectorAll('link[href^="/cards.css"]').length,1);assert.equal(h.$('.conversation-cards').hidden,false);
   }finally{h.close();}
 });
+test('history queries share an in-flight read and keep per-point failures distinct from empty periods',async()=>{
+  const h=await harness();try{
+    const ids=['1','2','3','4'].map(c=>c.repeat(32)),card=fixture(['metrics']),pending=[];
+    card.spec.blocks.push({id:'archive',type:'history',datasetId:'d'.repeat(32),seriesIds:ids,range:'1h'});
+    backend(h,[card]);h.routes.set('POST /api/history/query',()=>{const d=deferred();pending.push(d);return d.promise;});
+    await open(h);h.emit('cards_changed',{});await settle();h.emit('cards_changed',{});await settle();
+    assert.equal(pending.length,1);
+    const columns=['startMs','widthMs','level','count','firstMs','first','minMs','min','maxMs','max','lastMs','last'];
+    const t=Date.now()-1000,bucket=[t,1,'raw',1,t,17,t,17,t,17,t,17];
+    const series=(index,status,buckets=[])=>({seriesId:ids[index],name:'Meter '+index,type:'int16',status,buckets});
+    const wTimeout=h.w.setTimeout.bind(h.w);let next;
+    h.w.setTimeout=(fn,ms,...args)=>{if(ms===15000){next=fn;return 123456;}return wTimeout(fn,ms,...args);};
+    pending[0].resolve(response({columns,series:[series(0,'busy'),series(1,'error'),series(2,'ok'),series(3,'partially_unreadable',[bucket])]}));
+    await settle();
+    const block=h.$('[data-block-id="archive"]'),rows=[...block.querySelectorAll('.gc-reading')],warn=block.querySelector('.gc-warning');
+    const label=i=>rows[i].querySelector('.gc-muted').textContent;
+    assert.equal(label(0),'历史存储繁忙');assert.equal(label(1),'读取失败');assert.equal(label(2),'所选时段没有有效读数');
+    assert.equal(rows[3].querySelector('.gc-value').textContent,'17');
+    assert.equal(warn.hidden,false);assert.match(warn.textContent,/Meter 0、Meter 1/);assert.match(warn.textContent,/Meter 3.*已损坏/);
+    assert.equal(typeof next,'function');next();await settle();assert.equal(pending.length,2);
+    pending[1].resolve(response({columns,series:ids.map((id,i)=>series(i,'ok',[bucket]))}));await settle();
+    assert.equal(warn.hidden,true);assert.match(label(0),/原始读数/);
+    assert.ok(rows.every(row=>row.querySelector('.gc-value').textContent==='17'));
+  }finally{h.close();}
+});
 test('each card sits under the reply of the turn that published it; cards without a known turn stay at the end',async()=>{
   const h=await harness();try{
     const one={...fixture(['metrics']),id:'1'.repeat(32),key:'first',turnId:'turn-1'},two={...fixture(['metrics']),id:'2'.repeat(32),key:'second',turnId:'turn-2'},old={...fixture(['metrics']),id:'3'.repeat(32),key:'old'};

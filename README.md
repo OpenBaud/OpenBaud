@@ -8,9 +8,11 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 ## 演示视频
 
-- [在边缘计算网关上使用智能体与 Codex](https://www.bilibili.com/video/BV1gYWq6UEHv/)（4 分 27 秒）
-- [Codex 与网关插件：Modbus、PLC 和 MQTT](https://www.bilibili.com/video/BV1LDy6ziErJ/)（1 分 42 秒）
-- [用 AI 编程智能体在 Linux 命令行部署应用、分析数据](https://www.bilibili.com/video/BV1xE1MzwECW/)（2 分钟）
+| 点击封面到 B 站播放 | 演示内容 |
+| --- | --- |
+| [<img src="https://i0.hdslb.com/bfs/archive/c21a0235eb417425f8edeea2ec9b4f5c3b866b1f.jpg@480w_270h_1c.jpg" width="240" alt="播放：在边缘计算网关上使用智能体与 Codex">](https://www.bilibili.com/video/BV1gYWq6UEHv/) | [在边缘计算网关上使用智能体与 Codex](https://www.bilibili.com/video/BV1gYWq6UEHv/)<br>4 分 27 秒 |
+| [<img src="https://i2.hdslb.com/bfs/archive/b2787c232ecfff16ab6c066d5f16b95c6a1f80b8.jpg@480w_270h_1c.jpg" width="240" alt="播放：Codex 与网关插件：Modbus、PLC 和 MQTT">](https://www.bilibili.com/video/BV1LDy6ziErJ/) | [Codex 与网关插件：Modbus、PLC 和 MQTT](https://www.bilibili.com/video/BV1LDy6ziErJ/)<br>1 分 42 秒 |
+| [<img src="https://i2.hdslb.com/bfs/archive/417898037607611c29cdd6b3c7291694b5060cb8.jpg@480w_270h_1c.jpg" width="240" alt="播放：用 AI 编程智能体在 Linux 命令行部署应用、分析数据">](https://www.bilibili.com/video/BV1xE1MzwECW/) | [用 AI 编程智能体在 Linux 命令行部署应用、分析数据](https://www.bilibili.com/video/BV1xE1MzwECW/)<br>2 分钟 |
 
 ## 示例：从温度寄存器到趋势图
 

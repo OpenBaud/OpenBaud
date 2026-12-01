@@ -4,7 +4,13 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**公开仓库状态** 当前提供项目介绍和许可证。网关源码和安装包尚未发布。下面的操作适用于已经部署 OpenBaud 的网关。
+**公开仓库状态** 当前提供项目介绍、演示视频和许可证。网关源码和安装包尚未发布。下面的操作适用于已经部署 OpenBaud 的网关。
+
+## 演示视频
+
+- [在边缘计算网关上使用智能体与 Codex](https://www.bilibili.com/video/BV1gYWq6UEHv/)（4 分 27 秒）
+- [Codex 与网关插件：Modbus、PLC 和 MQTT](https://www.bilibili.com/video/BV1LDy6ziErJ/)（1 分 42 秒）
+- [用 AI 编程智能体在 Linux 命令行部署应用、分析数据](https://www.bilibili.com/video/BV1xE1MzwECW/)（2 分钟）
 
 ## 示例：从温度寄存器到趋势图
 

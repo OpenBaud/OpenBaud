@@ -1,0 +1,159 @@
+/* Device history (docs/91 §10.3). Page, header, controls, status and dialogs reuse the
+ * library, plugin and card rules; only history-specific layout and chart marks live here. */
+.history-open #conv,.history-open .thread-heading,.history-open .conversation-actions{display:none}
+.history-open #topbar{flex-shrink:0}
+@media(min-width:768px){.history-open>#topbar{display:none}}
+.hi-page .lib-tab[aria-pressed="true"],.hi-pick .lib-tab[aria-pressed="true"]{background:var(--hover);color:var(--text)}
+.hi-status{display:inline-flex;align-items:center;gap:4px}
+.hi-attention{color:var(--text)}
+.hi-alert{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.5;stroke-linecap:round;flex-shrink:0}
+.hi-notices{display:grid;gap:8px;margin:0 0 16px}
+.hi-notice{display:flex;align-items:flex-start;gap:8px;margin:0;padding:10px 12px;border-radius:10px;background:var(--hover);color:var(--text);font-size:14px;line-height:22px;overflow-wrap:anywhere}
+.hi-notice .hi-alert{margin-top:4px}
+.hi-empty .pl-glyph{margin:0 auto}
+
+/* List */
+.history-page{container:history-list / inline-size}
+/* Keep the history columns even when library.css is loaded later. */
+.hi-table-head,.lib-row.hi-row{display:grid;grid-template-columns:32px minmax(0,1fr) 56px 150px 152px 140px 36px;align-items:center;column-gap:12px}
+.hi-table-head{font-size:14px;line-height:20px;color:var(--dim);min-height:40px;border-bottom:1px solid color-mix(in srgb,var(--text) 6%,transparent)}
+.hi-head-name{grid-column:1 / span 2}
+.hi-cell{font-size:14px;line-height:20px;color:var(--dim);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hi-row .lib-file-icon svg{width:18px;height:18px}
+.hi-row .lib-file-description{display:none}
+.hi-col-state{min-width:0}
+.hi-row .hi-status{max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.hi-go svg{width:16px;height:16px}
+
+/* Detail */
+.hi-crumbs{margin:0 0 4px}
+.hi-crumbs .pl-button{margin-left:-8px}
+.hi-hero{margin-bottom:24px}
+.hi-hero h1{font-size:20px;font-weight:500;line-height:1.35;margin:18px 0 8px;overflow-wrap:anywhere}
+.hi-hero>.hi-summary{margin:0 0 12px}
+.hi-pills{display:flex;flex-wrap:wrap;gap:8px}
+.hi-detail>.pl-section-title:first-of-type{margin-top:8px}
+.hi-readings{grid-template-columns:repeat(auto-fill,minmax(168px,1fr))}
+.hi-readings .gc-muted{font-size:12px}
+.hi-controls{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px 16px;margin:0 0 16px}
+.hi-range-row,.hi-view-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.hi-range{font-size:14px;line-height:22px;color:var(--dim);font-variant-numeric:tabular-nums}
+.hi-picker-button svg{width:14px;height:14px;transform:rotate(90deg)}
+.hi-menu{left:0;right:auto;min-width:240px;max-width:min(360px,calc(100vw - 32px));max-height:min(420px,60vh);overflow:auto}
+.hi-menu-item{display:flex;align-items:center;gap:10px;padding:8px 12px;border-radius:10px;font-size:14px;line-height:20px;cursor:pointer;overflow-wrap:anywhere}
+.hi-menu-item:hover,.hi-menu-item:focus-within{background:var(--hover)}
+.hi-menu-item input{width:16px;height:16px;margin:0;accent-color:var(--text);flex-shrink:0}
+.hi-menu-heading{margin:8px 12px 4px;font-size:12px;line-height:18px;color:var(--dim)}
+.hi-status-line{margin-block:8px}
+
+/* Charts: thin 2px lines in --accent or a colour slot; grey only for gaps and envelopes. */
+.hi-charts{display:grid;gap:12px;min-width:0}
+.hi-chart{margin:0;min-width:0}
+.hi-chart-head{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 8px;min-height:20px;margin:0 0 4px;font-size:13px;line-height:20px}
+.hi-chart-name{color:var(--text);overflow-wrap:anywhere}
+.hi-chart-unit{color:var(--dim)}
+.hi-legend{display:flex;flex-wrap:wrap;gap:4px 16px;min-width:0}
+.hi-legend-item{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow-wrap:anywhere;color:var(--text)}
+.hi-swatch{display:inline-block;width:14px;height:0;border-top:2px solid var(--swatch);border-radius:1px;flex-shrink:0}
+.hi-plot{position:relative;touch-action:pan-y;cursor:crosshair;border-radius:8px}
+.hi-plot:focus{outline:none}
+.hi-plot:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
+.hi-svg{display:block;width:100%;height:auto;overflow:visible;user-select:none;-webkit-user-select:none;fill:none;stroke:none;flex:none}
+.hi-svg text{stroke:none}
+.hi-empty-plot{font-size:13px;fill:var(--dim)}
+.hi-grid{stroke:color-mix(in srgb,var(--text) 6%,transparent);stroke-width:1;shape-rendering:crispEdges}
+.hi-baseline{stroke:color-mix(in srgb,var(--text) 15%,transparent);stroke-width:1;shape-rendering:crispEdges}
+.hi-tick{font-size:11px;fill:var(--dim);font-variant-numeric:tabular-nums}
+.hi-gap{fill:color-mix(in srgb,var(--text) 6%,transparent)}
+.hi-envelope{fill:color-mix(in srgb,var(--text) 12%,transparent);stroke:none}
+.hi-envelope-own{fill:color-mix(in srgb,var(--line) 10%,transparent)}
+.hi-dashed{stroke-dasharray:4 4;stroke-linecap:butt}
+.hi-cross{stroke:var(--dim);stroke-width:1;shape-rendering:crispEdges;pointer-events:none}
+.hi-dot{stroke:var(--bg);stroke-width:2;pointer-events:none}
+.hi-brush{fill:color-mix(in srgb,var(--text) 10%,transparent);pointer-events:none}
+.hi-end-mark{stroke-width:2;stroke-linecap:round}
+.hi-end-label{font-size:11px;fill:var(--text)}
+.hi-tip{position:absolute;top:8px;z-index:3;box-sizing:border-box;min-width:200px;max-width:min(320px,100%);padding:10px 12px;border:1px solid var(--border);border-radius:12px;background:var(--surface);box-shadow:var(--shadow);font-size:12px;line-height:18px;pointer-events:none}
+.hi-tip-time{margin:0 0 6px;color:var(--dim);font-variant-numeric:tabular-nums}
+.hi-tip-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:0 12px;padding:3px 0}
+.hi-tip-name{display:flex;align-items:center;gap:6px;min-width:0;color:var(--text);overflow-wrap:anywhere}
+.hi-tip-value{color:var(--text);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
+.hi-tip-sub{grid-column:1 / -1;color:var(--dim);font-variant-numeric:tabular-nums}
+.hi-legend-note{margin:8px 0 0;font-size:12px;line-height:18px;color:var(--dim)}
+
+/* Folded sections: summary line as the plugin device row's "recent data". */
+.hi-section{margin-top:24px}
+.hi-section-body{padding-top:12px;color:var(--text)}
+.hi-table{font-variant-numeric:tabular-nums}
+.hi-table-time{white-space:nowrap;color:var(--dim)}
+.hi-pager{display:flex;align-items:center;gap:8px;margin-top:8px}
+.hi-prev svg{transform:rotate(180deg)}
+.hi-subtitle{font-size:14px;font-weight:500;margin:16px 0 8px}
+.hi-events{margin:0 0 12px;padding-left:18px;font-size:13px;line-height:22px;overflow-wrap:anywhere}
+.hi-diag{margin-bottom:16px}
+
+/* Export dialog: storage-dialog width, plugin form fields. */
+.hi-export-body{padding-top:16px;min-height:0;overflow:auto;overscroll-behavior:contain}
+.hi-export-range{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px}
+.hi-export-range .pl-field{margin:0 0 12px}
+.hi-export-points{margin:0 0 12px;padding:4px;border:1px solid var(--border);border-radius:12px;max-height:200px;overflow:auto}
+.hi-export-points legend{padding:0 6px;font-size:14px;color:var(--dim)}
+.hi-export-progress{display:grid;gap:10px;margin:12px 0 0}
+.hi-export-progress progress{width:100%;height:8px;accent-color:var(--text);border-radius:999px;overflow:hidden}
+.hi-export-progress progress::-webkit-progress-bar{background:color-mix(in srgb,var(--text) 12%,transparent)}
+.hi-export-progress progress::-webkit-progress-value{background:var(--text);border-radius:999px}
+.hi-export-progress>.lib-button{justify-self:start}
+.hi-export-line{margin:0;font-size:14px;line-height:22px;overflow-wrap:anywhere}
+.hi-export-actions{display:flex;gap:8px;flex-wrap:wrap}
+.hi-export .hi-notice{flex-wrap:wrap;align-items:center}
+.hi-export .hi-notice .lib-button{margin-left:auto}
+.hi-export-recent{margin-top:4px}
+.hi-export-item{display:grid;grid-template-columns:minmax(0,1fr) auto auto;align-items:center;gap:4px;padding:4px 0;border-top:1px solid var(--border)}
+
+/* Reference picker: library picker dimensions. */
+.hi-pick .lib-dialog-header{gap:8px;justify-content:flex-start}
+.hi-pick .lib-dialog-header h2{flex:1;min-width:0}
+.hi-pick>.lib-dialog-header>.hi-back{position:static;margin-left:-8px}
+.hi-back svg{transform:rotate(180deg)}
+.hi-pick-presets{padding:0 20px;flex-shrink:0}
+.hi-pick-row{width:100%;grid-template-columns:32px minmax(0,1fr) 20px;text-align:left;background:none;color:var(--text);font:inherit;cursor:pointer}
+.hi-pick-row>svg{width:16px;height:16px;color:var(--dim)}
+.hi-pick .lib-file-title{cursor:inherit}
+.history-ref>svg,.history-file>svg{color:var(--dim)}
+
+@container history-list (max-width:810px){
+  .hi-table-head,.lib-row.hi-row{grid-template-columns:32px minmax(0,1fr) 128px 152px 36px}
+  .hi-col-raw,.hi-col-points{display:none}
+}
+@container history-list (max-width:560px){
+  .hi-table-head{display:none}
+  .lib-row.hi-row{grid-template-columns:32px minmax(0,1fr) 36px}
+  .hi-row>.hi-cell,.hi-row>.hi-col-state{display:none}
+  .hi-row .lib-file-description{display:block}
+  .hi-row .lib-row-actions>.lib-icon-button{opacity:1}
+}
+@media(max-width:640px){
+  .hi-storage-button{grid-column:3;grid-row:1}
+  .hi-controls{gap:8px}
+  .hi-range-row{flex-wrap:nowrap;overflow-x:auto;max-width:100%}
+  .hi-tick{font-size:10px}
+  .hi-tip{min-width:0}
+  .hi-export-range{grid-template-columns:minmax(0,1fr)}
+}
+@media(max-width:600px){.hi-readings{grid-template-columns:minmax(0,1fr)}}
+/* Storage view: labels keep their width, long values wrap (docs/91 §10.1). */
+.hi-storage .lib-storage-numbers{grid-template-columns:max-content minmax(0,1fr)}
+/* Enabling on the page and the quota choice (docs/91 §10.1). */
+.hi-empty .pl-button.pl-primary{background:var(--accent);color:var(--on-accent)}
+.hi-empty-reason{font-size:13px}
+.hi-quota-body{padding-top:16px;min-height:0;overflow:auto;overscroll-behavior:contain}
+.hi-quota-options{display:grid;gap:8px;margin:0 0 12px;padding:0;border:0;min-width:0}
+.hi-quota-options legend{padding:0 0 8px;font-size:14px;color:var(--dim)}
+.hi-quota-option{display:flex;align-items:flex-start;gap:12px;padding:12px 16px;border:1px solid var(--border);border-radius:12px;cursor:pointer}
+.hi-quota-option:has(input:checked){border-color:var(--text)}
+.hi-quota-option input{width:16px;height:16px;margin:2px 0 0;accent-color:var(--text);flex-shrink:0}
+.hi-quota-text{display:grid;gap:2px;min-width:0;font-size:14px;line-height:20px}
+.hi-quota-text .lib-muted{font-size:13px;overflow-wrap:anywhere}
+.hi-quota-size{color:var(--text);font-variant-numeric:tabular-nums}
+.hi-quota-text .hi-nowrap{white-space:nowrap}
+.hi-quota .hi-notice{margin:0 0 12px}

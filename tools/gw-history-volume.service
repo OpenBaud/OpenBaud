@@ -1,0 +1,17 @@
+[Unit]
+Description=GW-Agent device history volume (loop ext4, docs/91 9.2)
+# Default dependencies as for gw-agent itself: local-fs.target is not reached on
+# every board (vendor mounts fail), so it is only an ordering hint here.
+After=local-fs.target
+Before=gw-agent.service
+ConditionPathExists=/var/lib/gw-history/volume.img
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/gw-history-volume start
+ExecStop=/usr/local/sbin/gw-history-volume stop
+TimeoutSec=120
+
+[Install]
+WantedBy=multi-user.target

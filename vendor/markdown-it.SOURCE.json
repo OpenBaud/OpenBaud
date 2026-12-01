@@ -1,0 +1,8 @@
+{
+  "name": "markdown-it",
+  "version": "15.0.2",
+  "source": "https://registry.npmjs.org/markdown-it/-/markdown-it-15.0.2.tgz",
+  "sha256": "14a6db5a99c26971d48810f38575a1f472a042ff47ccbb9807ef404cf81c1f3a",
+  "license": "MIT",
+  "modification": "Removed sourceMappingURL comment only"
+}

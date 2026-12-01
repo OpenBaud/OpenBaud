@@ -1,0 +1,4 @@
+{"cases":[
+ {"name":"D1 connected+timer","config":{"channels":{"device":{}},"stationId":1,"pollSeconds":10},"steps":[{"event":"connected","channel":1},{"event":"timer"}],"expected":[]},
+ {"name":"D2 sent+timer0","config":{"channels":{"device":{}},"stationId":1,"pollSeconds":10},"steps":[{"event":"connected","channel":1},{"event":"sent","channel":1},{"event":"timer","channel":0}],"expected":[]}
+]}

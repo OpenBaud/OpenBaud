@@ -1,0 +1,25 @@
+/* Gateway app cards in conversations (docs/96 §1). Same scale as the file cards: 16px corners, a 1px border,
+ * 14px names and 12–13px details. No red: states are told apart by words. */
+.app-turn-cards{display:grid;gap:12px;margin:4px 0 24px;min-width:0}
+.gac-card{display:flex;flex-direction:column;gap:8px;max-width:560px;min-width:0;box-sizing:border-box;padding:12px 14px;border:1px solid var(--border);border-radius:16px;background:var(--surface,var(--bg));color:var(--text)}
+.gac-head{display:flex;align-items:center;gap:8px;min-width:0;color:var(--dim);font-size:13px;line-height:20px}
+.gac-head svg{width:18px;height:18px;flex-shrink:0}
+.gac-kind{min-width:0;overflow-wrap:anywhere}
+.gac-badge{display:inline-flex;align-items:center;padding:0 8px;border-radius:999px;background:var(--hover);color:var(--text);font-size:12px;line-height:20px;white-space:nowrap}
+.gac-body{display:flex;flex-direction:column;gap:2px;min-width:0}
+.gac-name{align-self:flex-start;max-width:100%;padding:0;border:0;background:none;color:var(--text);font:inherit;font-size:14px;line-height:20px;font-weight:500;text-align:left;overflow-wrap:anywhere}
+.gac-name-link{cursor:pointer;padding:6px 0;margin:-6px 0}
+.gac-name-link:hover{text-decoration:underline;text-underline-offset:3px}
+.gac-meta{margin:0;color:var(--dim);font-size:13px;line-height:20px;overflow-wrap:anywhere}
+.gac-files{color:var(--dim);font-size:13px;line-height:20px}
+.gac-files summary{cursor:pointer;width:fit-content}
+.gac-files p{margin:4px 0 0}
+.gac-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;line-height:18px;overflow-wrap:anywhere}
+.gac-actions{display:flex;flex-wrap:wrap;gap:8px}
+.gac-button{display:inline-flex;align-items:center;justify-content:center;min-height:32px;padding:5px 12px;box-sizing:border-box;border:1px solid var(--border);border-radius:999px;background:transparent;color:var(--text);font:inherit;font-size:13px;line-height:20px;cursor:pointer;text-align:center}
+.gac-button:hover{background:var(--hover)}
+.gac-button:disabled{opacity:.4;cursor:default}
+.gac-button:focus-visible,.gac-name-link:focus-visible,.gac-files summary:focus-visible{outline:2px solid var(--strong);outline-offset:2px}
+.gac-error{margin:0;color:var(--text);font-size:13px;line-height:20px;overflow-wrap:anywhere}
+.gac-error::before{content:"";display:inline-block;width:6px;height:6px;margin-right:6px;border-radius:50%;background:currentColor;vertical-align:middle}
+@media (max-width:600px){.gac-button{min-height:36px}}

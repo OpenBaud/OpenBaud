@@ -1,0 +1,5 @@
+{"cases":[
+  {"name":"split valid frame","config":{"channels":{"device":{}}},"steps":[{"event":"connected","channel":1},{"event":"data","channel":1,"hex":"aa"},{"event":"data","channel":1,"hex":"2a80"},{"event":"call","tool":"has_data","arguments":{}}],"expected":[{"op":"send","channel":1,"hex":"550154"},{"op":"publish","value":{"value":42}},{"op":"reply","value":{"hasData":true}}]},
+  {"name":"bad checksum and noise do not publish","config":{"channels":{"device":{}}},"steps":[{"event":"data","channel":1,"hex":"0011aa2a00"},{"event":"call","tool":"has_data","arguments":{}}],"expected":[{"op":"reply","value":{"hasData":false}}]},
+  {"name":"coalesced frames","config":{"channels":{"device":{}}},"steps":[{"event":"data","channel":1,"hex":"aa2a80aaff55"}],"expected":[{"op":"publish","value":{"value":42}},{"op":"publish","value":{"value":255}}]}
+]}

@@ -1,0 +1,20 @@
+[Unit]
+Description=GW-Agent: web console + integrated RNDIS/WAN/LED managers
+Wants=NetworkManager.service
+After=NetworkManager.service rndis_manager.service led-manager.service led_manager.service ModemManager.service
+Conflicts=rndis_manager.service led-manager.service led_manager.service ModemManager.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/gw-agent/gw-agent --port 8080 --manage-hardware
+ExecReload=/bin/kill -HUP $MAINPID
+WorkingDirectory=/usr/local/gw-agent
+Environment=CODEX_HOME=/root/.codex
+EnvironmentFile=/etc/gw-agent/auth.env
+# 注意:不设 WatchdogSec/硬件看门狗 —— 新程序接管看门狗是后续里程碑,
+# 开发期喂狗 = 一个 bug 引发整机重启。
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

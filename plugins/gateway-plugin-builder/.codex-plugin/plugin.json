@@ -1,0 +1,19 @@
+{
+  "name": "gateway-plugin-builder",
+  "version": "1.14.0",
+  "description": "Build, test, install and manage custom C communication plugins and device instances on this gateway.",
+  "author": {
+    "name": "Gateway Agent"
+  },
+  "skills": "./skills/",
+  "interface": {
+    "displayName": "Gateway Plugin Builder",
+    "shortDescription": "Create a gateway plugin from a device goal.",
+    "longDescription": "Turn device goals and protocol documents into independently installable C plugins, with durable creation tasks, deterministic tests and local lifecycle management.",
+    "developerName": "Gateway Agent",
+    "category": "Productivity",
+    "capabilities": [],
+    "defaultPrompt": "Help me connect a device by creating or configuring a gateway communication plugin."
+  },
+  "mcpServers": "./.mcp.json"
+}

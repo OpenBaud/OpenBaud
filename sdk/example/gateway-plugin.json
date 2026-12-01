@@ -1,0 +1,14 @@
+{
+  "id":"custom-frame-example","name":"Custom frame example","description":"Three-byte custom protocol example with bounded frame parsing.",
+  "version":"1.0.0","sdkVersion":1,"module":"module.wasm",
+  "configSchema":{"type":"object","additionalProperties":false,"required":["channels"],"properties":{
+    "channels":{"type":"object","title":"Connections","additionalProperties":false,"required":["device"],"properties":{
+      "device":{"type":"object","title":"Device","additionalProperties":false,"required":["transport","host","port"],"properties":{
+        "transport":{"type":"string","title":"Transport","enum":["tcp","udp"],"default":"tcp"},
+        "host":{"type":"string","title":"IPv4 address","minLength":7,"maxLength":15},
+        "port":{"type":"integer","title":"Port","minimum":1,"maximum":65535}
+      }}
+    }}
+  }},
+  "tools":[{"name":"has_data","description":"Whether a valid sample has been decoded.","inputSchema":{"type":"object","additionalProperties":false}}]
+}

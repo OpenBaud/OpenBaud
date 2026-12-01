@@ -1,0 +1,5 @@
+{
+  "name": "tp1608-modbus",
+  "version": "1.0.1",
+  "description": "Read 8-channel data from TP1608P/TP1708P acquisition boards over Modbus RTU."
+}

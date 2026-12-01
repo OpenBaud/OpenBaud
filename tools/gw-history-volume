@@ -1,0 +1,36 @@
+#!/bin/sh
+# Device history volume (docs/91 §9.2): a preallocated ext4 image on the root
+# partition, attached as a loop device with direct I/O and mounted noatime,lazytime:
+# timestamps stay in memory, so a WAL sync rewrites data pages only and no
+# file-system journal commit follows each sync (docs/91 §9.3). A file-system error turns the
+# volume read-only; gw-agent then reports a storage fault and keeps latest readings only.
+# gw-agent checks the mounted file system's UUID before writing; when this
+# volume is missing it pauses history instead of writing to the root partition.
+#   gw-history-volume start|stop|status
+set -eu
+IMAGE=/var/lib/gw-history/volume.img
+MOUNT=/var/lib/gw-history/mnt
+
+attached() { losetup -j "$IMAGE" -O NAME -n | head -n 1; }
+
+case "${1:-}" in
+start)
+	[ -f "$IMAGE" ] || { echo "missing $IMAGE" >&2; exit 1; }
+	mountpoint -q "$MOUNT" && exit 0
+	dev=$(attached)
+	[ -n "$dev" ] || dev=$(losetup --find --show --direct-io=on "$IMAGE")
+	fsck.ext4 -p "$dev" || [ $? -le 1 ]
+	mount -t ext4 -o noatime,lazytime,errors=remount-ro,nodev,nosuid,noexec "$dev" "$MOUNT"
+	;;
+stop)
+	if mountpoint -q "$MOUNT"; then umount "$MOUNT"; fi
+	dev=$(attached)
+	[ -z "$dev" ] || losetup -d "$dev"
+	;;
+status)
+	mountpoint "$MOUNT" && losetup -l -O NAME,BACK-FILE,DIO,LOG-SEC "$(attached)"
+	;;
+*)
+	echo "usage: $0 start|stop|status" >&2; exit 2
+	;;
+esac

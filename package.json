@@ -1,0 +1,13 @@
+{
+  "name": "gw-agent-web-tests",
+  "private": true,
+  "scripts": {
+    "test": "node tests/test_language.cjs && node tests/test_frontend.cjs && node tests/test_cards_ui.cjs && node tests/test_frontend_performance.cjs",
+    "check": "node --check web/app.js && node --check web/setup.js && node --check web/speech.js && node --check web/language.en.js && node --check web/plugins.js && node --check web/lanbridge.js && node --check web/library.js && node --check web/cards.js",
+    "bench": "node tests/bench_frontend.cjs"
+  },
+  "devDependencies": {
+    "acorn": "8.15.0",
+    "jsdom": "26.1.0"
+  }
+}

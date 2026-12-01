@@ -1,0 +1,9 @@
+# Same three-column format as /etc/led_manager.conf. Reload: systemctl reload gw-agent
+# The profile column is retained for compatibility. DHCP/Wi-Fi stays with NetworkManager.
+# Only IPv4 literal probe targets are accepted. Tunnel/bridge interfaces are rejected.
+target 223.5.5.5
+eth0  winif-conf-eth0 100
+eth1  winif-conf-eth1 200
+wlan0 wlan0-client   300
+usb1  usb1-dhcp      400
+usb0  usb0-dhcp      500

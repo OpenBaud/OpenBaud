@@ -1,0 +1,8 @@
+{
+  "project": "WAMR",
+  "version": "2.4.5",
+  "commit": "25bd7eb63e828e4bd242cc9b38d260b4b31c6605",
+  "url": "https://codeload.github.com/wasm-micro-runtime/wasm-micro-runtime/tar.gz/25bd7eb63e828e4bd242cc9b38d260b4b31c6605",
+  "archiveSha256": "4ea552d9d979f3c3d5f9e298a1594150820d2b76e8328ad68779578edea7a873",
+  "files": 567
+}

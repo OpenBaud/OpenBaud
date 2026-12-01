@@ -1,0 +1,109 @@
+{
+  "id": "tp1608-modbus",
+  "name": "TP1608/TP1708 采集卡",
+  "description": "通过 Modbus RTU 读取 TP1608P/TP1708P 采集卡 8 个通道的实时浮点数据（03 功能码，寄存器 0x0000-0x000F），按配置的采样周期轮询。",
+  "version": "1.0.1",
+  "sdkVersion": 1,
+  "module": "module.wasm",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+      "channels"
+    ],
+    "properties": {
+      "channels": {
+        "type": "object",
+        "title": "连接",
+        "additionalProperties": false,
+        "required": [
+          "device"
+        ],
+        "properties": {
+          "device": {
+            "type": "object",
+            "title": "采集卡串口",
+            "additionalProperties": false,
+            "required": [
+              "transport",
+              "path"
+            ],
+            "properties": {
+              "transport": {
+                "type": "string",
+                "title": "传输方式",
+                "enum": [
+                  "serial"
+                ],
+                "default": "serial"
+              },
+              "path": {
+                "type": "string",
+                "title": "COM 端口",
+                "format": "serial-port",
+                "default": "COM1"
+              },
+              "baud": {
+                "type": "integer",
+                "title": "波特率",
+                "minimum": 1200,
+                "maximum": 115200,
+                "default": 9600
+              },
+              "bits": {
+                "type": "integer",
+                "title": "数据位",
+                "minimum": 7,
+                "maximum": 8,
+                "default": 8
+              },
+              "parity": {
+                "type": "string",
+                "title": "校验位",
+                "enum": [
+                  "none",
+                  "even",
+                  "odd"
+                ],
+                "default": "none"
+              },
+              "stopBits": {
+                "type": "integer",
+                "title": "停止位",
+                "minimum": 1,
+                "maximum": 2,
+                "default": 1
+              }
+            }
+          }
+        }
+      },
+      "stationId": {
+        "type": "integer",
+        "title": "设备地址(站号)",
+        "description": "采集卡 Modbus 从站地址，出厂默认 1。",
+        "minimum": 1,
+        "maximum": 255,
+        "default": 1
+      },
+      "pollSeconds": {
+        "type": "number",
+        "title": "采样周期(秒)",
+        "description": "每隔多少秒读取一次 8 个通道。",
+        "minimum": 0.1,
+        "maximum": 3600,
+        "default": 10
+      }
+    }
+  },
+  "tools": [
+    {
+      "name": "read_channels",
+      "description": "返回最近一次成功采集的 8 通道数值。",
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false
+      }
+    }
+  ]
+}

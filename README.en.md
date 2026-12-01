@@ -6,7 +6,7 @@ OpenBaud is an IoT system for edge gateways. Give the AI agent an instrument’s
 
 The gateway communicates with devices, stores readings, and runs applications locally. The agent uses a DeepSeek model and Codex to configure devices and build apps.
 
-**Project status.** This repository contains the project overview, demos, and license. The gateway source code and installation packages have not been published yet. The walkthrough below assumes you already have a gateway running OpenBaud.
+**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.0 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.0).
 
 ## Video demos
 
@@ -15,6 +15,30 @@ The gateway communicates with devices, stores readings, and runs applications lo
 | [<img src="https://i.ytimg.com/vi/VWOKTll29BY/hqdefault.jpg" width="240" alt="Watch the edge gateway and Codex demo">](https://youtu.be/VWOKTll29BY) | [Using an AI agent and Codex on an edge gateway](https://youtu.be/VWOKTll29BY)<br>4 min 27 sec |
 | [<img src="https://i.ytimg.com/vi/VK8ETOROw8Y/hqdefault.jpg" width="240" alt="Watch the gateway plugin demo">](https://youtu.be/VK8ETOROw8Y) | [Gateway plugins with Codex, Modbus, PLCs, and MQTT](https://youtu.be/VK8ETOROw8Y)<br>1 min 41 sec |
 | [<img src="https://i.ytimg.com/vi/RBms6LguyRY/hqdefault.jpg" width="240" alt="Watch the Linux command-line demo">](https://youtu.be/RBms6LguyRY) | [Deploying apps, analyzing data, and building interactive cards from the Linux command line](https://youtu.be/RBms6LguyRY)<br>2 min |
+
+## Download and run
+
+The prebuilt program targets AArch64 Linux gateways with ARMv8 Crypto Extensions. It requires glibc 2.29 or later, `libcrypto.so.1.1`, `libcurl.so.4`, `libsystemd.so.0`, and `libz.so.1`. If your system uses different library versions, build from source.
+
+1. Download `openbaud-0.3.0-linux-arm64.tar.gz` and `SHA256SUMS` from the release page. In the directory containing both files, run the following on your gateway.
+
+   ```sh
+   sha256sum -c SHA256SUMS
+   tar -xzf openbaud-0.3.0-linux-arm64.tar.gz
+   cd openbaud-0.3.0-linux-arm64
+   ```
+
+2. In Bash, choose a console access token and start the program. The service account needs write access to the gateway state directory, which defaults to `/usr/local/gw-agent`.
+
+   ```bash
+   read -rsp 'Gateway access token: ' GW_TOKEN && echo
+   export GW_TOKEN
+   ./gw-agent --port 8080
+   ```
+
+3. From a trusted LAN, open `http://<gateway-ip>:8080` and sign in with that token. The web interface is embedded. AI chat also requires a configured Codex installation and model provider. See `RUNNING.txt` in the archive for the plugin and SDK locations.
+
+**Build from source.** On Linux, install a C11 compiler, GNU Make, CMake 3.16 or later, the OpenSSL and zlib development files, and the curl and systemd runtime libraries. Run `make -j2` in the repository root to produce `gw-agent`.
 
 ## From a temperature register to a trend chart
 

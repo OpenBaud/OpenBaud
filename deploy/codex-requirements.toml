@@ -1,0 +1,5 @@
+# Installed as /etc/codex/requirements.toml (docs/05, docs/91 §9.3).
+# Codex remote control needs a ChatGPT login, which the gateway never uses (API-key login).
+# Left allowed, codex app-server retries it every second and logs each attempt to
+# ~/.codex/logs_2.sqlite: about 1.5 GiB of eMMC writes a day for a few MB of INFO lines.
+allow_remote_control = false

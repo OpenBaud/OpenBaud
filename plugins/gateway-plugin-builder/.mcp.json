@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "gateway": {
+      "type": "http",
+      "url": "http://127.0.0.1:8080/api/plugins/mcp",
+      "http_headers": {"X-GW-Setup":"1"},
+      "env_http_headers": {"X-GW-Token":"GW_TOKEN"}
+    }
+  }
+}

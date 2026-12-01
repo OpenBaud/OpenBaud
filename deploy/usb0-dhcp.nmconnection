@@ -1,0 +1,12 @@
+[connection]
+id=usb0-dhcp
+type=ethernet
+interface-name=usb0
+autoconnect=true
+
+[ipv4]
+method=auto
+route-metric=500
+
+[ipv6]
+method=disabled

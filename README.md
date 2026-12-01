@@ -6,7 +6,7 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**公开仓库状态** 当前提供项目介绍、演示视频和许可证。网关源码和安装包尚未发布。下面的操作适用于已经部署 OpenBaud 的网关。
+**当前版本**　[v0.3.0 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.0) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
 
 ## 演示视频
 
@@ -15,6 +15,30 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 | [<img src="https://i0.hdslb.com/bfs/archive/c21a0235eb417425f8edeea2ec9b4f5c3b866b1f.jpg@480w_270h_1c.jpg" width="240" alt="播放：在边缘计算网关上使用智能体与 Codex">](https://www.bilibili.com/video/BV1gYWq6UEHv/) | [在边缘计算网关上使用智能体与 Codex](https://www.bilibili.com/video/BV1gYWq6UEHv/)<br>4 分 27 秒 |
 | [<img src="https://i2.hdslb.com/bfs/archive/b2787c232ecfff16ab6c066d5f16b95c6a1f80b8.jpg@480w_270h_1c.jpg" width="240" alt="播放：Codex 与网关插件：Modbus、PLC 和 MQTT">](https://www.bilibili.com/video/BV1LDy6ziErJ/) | [Codex 与网关插件：Modbus、PLC 和 MQTT](https://www.bilibili.com/video/BV1LDy6ziErJ/)<br>1 分 42 秒 |
 | [<img src="https://i2.hdslb.com/bfs/archive/417898037607611c29cdd6b3c7291694b5060cb8.jpg@480w_270h_1c.jpg" width="240" alt="播放：用 AI 编程智能体在 Linux 命令行部署应用、分析数据">](https://www.bilibili.com/video/BV1xE1MzwECW/) | [用 AI 编程智能体在 Linux 命令行部署应用、分析数据](https://www.bilibili.com/video/BV1xE1MzwECW/)<br>2 分钟 |
+
+## 下载和运行
+
+预编译包面向支持 ARMv8 Crypto Extensions 的 AArch64 Linux 网关，依赖 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0` 和 `libz.so.1`。使用其他库版本的系统可以从源码构建。
+
+1. 从发布页下载 `openbaud-0.3.0-linux-arm64.tar.gz` 和 `SHA256SUMS`，放在同一目录。在网关上运行：
+
+   ```sh
+   sha256sum -c SHA256SUMS
+   tar -xzf openbaud-0.3.0-linux-arm64.tar.gz
+   cd openbaud-0.3.0-linux-arm64
+   ```
+
+2. 在网关的 Bash 终端输入自选的控制台口令并启动程序。运行账号需要能写入网关状态目录，默认位于 `/usr/local/gw-agent`。
+
+   ```bash
+   read -rsp 'Gateway access token: ' GW_TOKEN && echo
+   export GW_TOKEN
+   ./gw-agent --port 8080
+   ```
+
+3. 在可信局域网中打开 `http://<网关IP>:8080`，使用刚输入的口令登录。Web 界面已内嵌。AI 对话还需要配置 Codex 和模型服务。包内的 `RUNNING.txt` 说明了插件和 SDK 的位置。
+
+**从源码构建**　在 Linux 上准备 C11 编译器、GNU Make、CMake 3.16+、OpenSSL 和 zlib 开发文件，以及 curl 和 systemd 运行库。在本仓库根目录执行 `make -j2` 即可生成 `gw-agent`。
 
 ## 示例：从温度寄存器到趋势图
 

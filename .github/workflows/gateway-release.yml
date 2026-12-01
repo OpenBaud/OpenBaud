@@ -29,12 +29,15 @@ jobs:
             cp -L /usr/lib/aarch64-linux-gnu/libcrypto.so.1.1 .build/libcrypto.so.1.1
             mkdir -p /tmp/next
             cp -a Makefile src web tools vendor /tmp/next/
-            sed -i "/^#define GW_VERSION /s/0.3.1/0.3.2/" /tmp/next/src/gw.h
+            current=$(./gw-agent --version)
+            next="${current%.*}.$((${current##*.} + 1))"
+            sed -i "/^#define GW_VERSION /s/$current/$next/" /tmp/next/src/gw.h
             make -C /tmp/next -j3 gw-agent PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
-            test "$(/tmp/next/gw-agent --version)" = 0.3.2
-            mkdir /tmp/next/openbaud-0.3.2-linux-arm64
-            cp /tmp/next/gw-agent /tmp/next/openbaud-0.3.2-linux-arm64/
-            tar -czf .build/ci-next.tgz -C /tmp/next openbaud-0.3.2-linux-arm64
+            test "$(/tmp/next/gw-agent --version)" = "$next"
+            name="openbaud-$next-linux-arm64"
+            mkdir "/tmp/next/$name"
+            cp /tmp/next/gw-agent "/tmp/next/$name/"
+            tar -czf .build/ci-next.tgz -C /tmp/next "$name"
           '
       - name: Exercise restart and rollback under systemd
         run: sudo env OPENBAUD_EPHEMERAL_CI=yes python3 tests/gateway_update_systemd.py

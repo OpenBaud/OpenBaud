@@ -20,7 +20,6 @@ UNIT = Path("/etc/systemd/system/gw-agent.service")
 STATE = Path("/var/lib/openbaud-update/state.json")
 PORT = 18436
 TOKEN = "isolated-ci-gateway-test"
-TAG = "v0.3.1"
 OLD = "v0.3.0"
 OLD_HASH = "a29bef4b6b2567f03b64a9046b1a0ca871f85a8f0bfd1377d0ea62b3c3a9bc5b"
 HELPER = Path("/usr/local/libexec/openbaud-update")
@@ -79,6 +78,10 @@ def main():
         executable(GW,t.extractfile(asset+"/gw-agent").read())
     pkg=next((ROOT/".build/release").glob("*.tar.gz"))
     shutil.copy(pkg,DIR/"candidate.tgz")
+    version = pkg.name[len("openbaud-"):-len("-linux-arm64.tar.gz")]
+    major, minor, patch = map(int, version.split("."))
+    next_version = "%d.%d.%d" % (major, minor, patch + 1)
+    (DIR/"candidate-version").write_text(version)
     name=pkg.name[:-7]
     with tarfile.open(pkg) as t:
         for n in ("gw-agent","openbaud-update","openbaud-update.conf","enable-updates.sh"):
@@ -96,7 +99,10 @@ def fixture(url):
     newer=(root/'next.tgz').exists()
     pkg=root/('next.tgz' if newer else 'candidate.tgz')
     if url.startswith(g['API']+'/'):
-        tag='v0.3.2' if newer else 'v0.3.1'; name='openbaud-'+tag[1:]+'-linux-arm64.tar.gz'
+        v=(root/'candidate-version').read_text()
+        if newer:
+            a,b,c=map(int,v.split('.'));v='%d.%d.%d' % (a,b,c+1)
+        tag='v'+v;name='openbaud-'+v+'-linux-arm64.tar.gz'
         meta={'tag_name':tag,'draft':False,'prerelease':False,'assets':[{'name':name,'state':'uploaded','size':pkg.stat().st_size,'digest':'sha256:'+hashlib.sha256(pkg.read_bytes()).hexdigest(),'browser_download_url':g['RELEASES']+'/download/'+tag+'/'+name}]}
         return io.BytesIO(json.dumps(meta).encode())
     return pkg.open('rb')
@@ -108,7 +114,7 @@ sys.exit(u['cli'](sys.argv[1:]))
     # runs normally for the second trial. The old executable is always able to start.
     launcher=DIR/"start"
     executable(launcher,('''#!/bin/sh
-if test -f /var/lib/openbaud-ci/fail-new && test "$(/usr/local/gw-agent/gw-agent --version 2>/dev/null)" = 0.3.1; then exit 1; fi
+if test -f /var/lib/openbaud-ci/fail-new && test "$(/usr/local/gw-agent/gw-agent --version 2>/dev/null)" = "$(cat /var/lib/openbaud-ci/candidate-version)"; then exit 1; fi
 exec /usr/local/gw-agent/gw-agent --port 18436
 ''').encode())
     UNIT.write_text("[Service]\nType=simple\nWorkingDirectory=/usr/local/gw-agent\nEnvironmentFile=/etc/gw-agent/auth.env\nExecStart="+str(launcher)+"\nRestart=on-failure\nRestartSec=1\n")
@@ -123,10 +129,10 @@ exec /usr/local/gw-agent/gw-agent --port 18436
     print("PASS failed upgraded service restored the original ARM64 binary and HTTP endpoint",flush=True)
     (DIR/"fail-new").unlink()
     run("sh",str(DIR/"enable-updates.sh"),str(PORT))
-    assert api("status")["version"]=="0.3.1"
+    assert api("status")["version"]==version
     key="settings/gateway-update"
     assert api(key)["phase"]=="installed"
-    try:api(key+"/install",{"tag":TAG,"digest":"0"*64},key="invalid")
+    try:api(key+"/install",{"tag":"v"+version,"digest":"0"*64},key="invalid")
     except HTTPError as e:assert e.code==401
     else:raise AssertionError("Management API accepted an invalid token")
     assert api(key+"/check",{})["phase"]=="checking"
@@ -137,13 +143,13 @@ exec /usr/local/gw-agent/gw-agent --port 18436
     api(key+"/check",{})
     wait_for(lambda:api(key)["phase"]=="available",20)
     c=api(key)["release"]
-    assert c["tag"]=="v0.3.2"
+    assert c["tag"]=="v"+next_version
     try:api(key+"/install",{"tag":c["tag"],"digest":"0"*64})
     except HTTPError as e:assert e.code==409
     else:raise AssertionError("Gateway installed a stale selection")
     response=api(key+"/install",{"tag":c["tag"],"digest":c["digest"]})
     assert response["phase"]=="downloading"
-    wait_for(lambda:api(key)["phase"]=="installed" and api("status")["version"]=="0.3.2",100)
+    wait_for(lambda:api(key)["phase"]=="installed" and api("status")["version"]==next_version,100)
     print("PASS gateway HTTP check, confirmation pin, native one-click update to a test-only newer build",flush=True)
 
 if __name__=="__main__":

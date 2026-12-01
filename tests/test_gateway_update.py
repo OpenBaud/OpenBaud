@@ -100,6 +100,17 @@ class GatewayUpdateTest(unittest.TestCase):
         self.globals["gateway"]=lambda *args: {"runtime":[{"id":"a","phase":"running"},{"id":"b","phase":"failed"}]}
         self.assertEqual(self.u["running"](8080),{"a"})
 
+    def test_health_requires_original_instances_and_stable_process(self):
+        probe = self.u["healthy"]
+        self.globals["gateway"] = lambda *args: {"app":"gw-agent", "version":"0.3.2"}
+        pid = iter([5,5,6,6,6,6])
+        self.globals["active_binary"] = lambda: next(pid)
+        readings = iter([{"sensor"}]*3 + [set()] + [{"sensor"}]*2)
+        self.globals["running"] = lambda port: next(readings)
+        with patch("time.sleep"), patch("time.monotonic", side_effect=[0,0,1,2,3,4,5,95]):
+            with self.assertRaises(self.u["UpdateError"]):
+                probe(8080,"v0.3.2",{"sensor"})
+
     def test_interrupted_check_can_be_retried(self):
         self.u["recover"]()
         self.assertEqual(self.u["read"]("state.json")["phase"],"failed")

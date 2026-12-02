@@ -12,7 +12,7 @@ MODBUS_SRC = src/protocol/proto_value.c src/protocol/proto_modbus.c src/protocol
 # The protocol owner hands accepted observations to device history (docs/91 §8).
 HISTORY_SRC = src/history.c src/history_store.c
 
-SRC = src/main.c src/gw.c src/codex_conn.c src/settings.c src/permissions.c src/recovery.c src/platform_setup.c src/installer.c src/net_setup.c src/httpd.c src/disk.c src/uploads.c src/telemetry.c src/modem.c src/netman.c src/led.c src/device.c src/managers.c src/rndis.c src/wan.c src/web_assets.c vendor/cJSON.c vendor/tomlc17/tomlc17.c
+SRC = src/main.c src/gw.c src/codex_conn.c src/settings.c src/permissions.c src/recovery.c src/platform_setup.c src/installer.c src/net_setup.c src/httpd.c src/api_keys.c src/disk.c src/uploads.c src/telemetry.c src/modem.c src/netman.c src/led.c src/device.c src/managers.c src/rndis.c src/wan.c src/web_assets.c vendor/cJSON.c vendor/tomlc17/tomlc17.c
 PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
 SRC += $(PLUGIN_SRC)
 SRC += $(PROTOCOL_SRC)
@@ -60,7 +60,7 @@ clean:
 	rm -f tests/device_fixture tests/slow_fs.so tests/drop_route_ack.so tests/test_power tests/button_fixture
 	rm -f tests/installer_child tests/platform_fixture
 	rm -f tests/test_catalog_budget tests/test_resource_limits tests/test_plugin_spool tests/test_dialin tests/bench_mqtt_spool_seed
-	rm -f tests/plugin_runtime_fixture tests/plugin_*.wasm
+	rm -f tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_*.wasm
 	rm -f tests/test_serial_ports
 	rm -f tests/test_permissions
 	rm -f tests/test_history_store tests/test_history_owner tests/history_review_seed
@@ -72,8 +72,8 @@ clean:
 tests/test_codex: tests/test_codex.c src/codex_conn.c src/uploads.h src/gw.h src/gw.o src/uploads.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/disk.o $(HISTORY_SRC:.c=.o) vendor/tomlc17/tomlc17.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codex.c src/gw.o src/uploads.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/disk.o $(HISTORY_SRC:.c=.o) vendor/tomlc17/tomlc17.o $(LDLIBS)
 
-tests/httpd_fixture: tests/httpd_fixture.c src/gw.h src/httpd.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=plugin_runtime_snapshot -o $@ tests/httpd_fixture.c src/httpd.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o $(PLUGIN_OBJ) src/lanbridge.o src/lanbridge_config.o src/net_guard.o src/lanbridge_kernel.o src/lanbridge_bus.o src/model_probe.o src/buttons.o $(LDLIBS)
+tests/httpd_fixture: tests/httpd_fixture.c src/gw.h src/httpd.o src/api_keys.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=plugin_runtime_snapshot -o $@ tests/httpd_fixture.c src/httpd.o src/api_keys.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o $(PLUGIN_OBJ) src/lanbridge.o src/lanbridge_config.o src/net_guard.o src/lanbridge_kernel.o src/lanbridge_bus.o src/model_probe.o src/buttons.o $(LDLIBS)
 
 tests/event_fixture: tests/event_fixture.c $(filter-out src/main.o,$(OBJ)) src/gw.h
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/event_fixture.c $(filter-out src/main.o,$(OBJ)) $(LDLIBS)
@@ -126,6 +126,7 @@ test: gw-agent tests/test_codex tests/test_permissions tests/httpd_fixture tests
 	./tests/test_power
 	./tests/test_led
 	python3 tests/test_http.py
+	python3 tests/test_third_party_keys.py
 	python3 tests/test_plugin_thread.py
 	python3 tests/test_plugin_conversations.py
 	python3 tests/test_plugin_task_delete.py
@@ -158,13 +159,16 @@ test-recovery: tests/event_fixture tests/installer_child tests/platform_fixture
 tests/plugin_runtime_fixture: tests/plugin_runtime_fixture.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/plugin_runtime_fixture.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR) -lz -lm -ldl
 
+tests/test_modbus_acquisition: tests/test_modbus_acquisition.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=dialin_attach,--wrap=dialin_detach,--wrap=dialin_write,--wrap=dialin_cancel,--wrap=clock_gettime -o $@ $^ -lz -lm -ldl
+
 tests/plugin_%.wasm: tests/plugin_%.c sdk/gw_plugin.h
 	clang --target=wasm32 -fuse-ld=/usr/bin/wasm-ld-10 -nostdlib -ffreestanding -O2 -Isdk -Wl,--no-entry -Wl,--allow-undefined -Wl,--initial-memory=131072 -Wl,--max-memory=524288 -Wl,-z,stack-size=32768 $< -o $@
 
 tests/test_serial_ports: tests/test_serial_ports.c src/serial_ports.o src/gw.o vendor/cJSON.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $^
 
-test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/plugin_runtime_fixture tests/plugin_echo.wasm tests/plugin_trap.wasm tests/plugin_oob.wasm tests/plugin_constructor.wasm
+test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_echo.wasm tests/plugin_trap.wasm tests/plugin_oob.wasm tests/plugin_constructor.wasm
 	./tests/test_serial_ports
 	python3 tests/test_plugin_context.py
 	python3 tests/test_plugin_setup.py
@@ -174,6 +178,7 @@ test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/plugin_
 	python3 tests/test_card_controls.py
 	python3 tests/test_plugin_runtime.py
 	python3 tests/test_plugin_native.py
+	./tests/test_modbus_acquisition
 	python3 tests/test_plugin_modbus_write.py
 	python3 tests/test_plugins.py
 	python3 tests/test_plugin_creation.py --json .build/plugin-creation.json
@@ -223,7 +228,7 @@ test-lanbridge-adopt: tests/test_lanbridge_config tests/httpd_fixture
 LB_SAN_SRC = src/lanbridge.c src/lanbridge_config.c src/lanbridge_kernel.c src/lanbridge_bus.c src/device.c vendor/cJSON.c
 LB_SAN_OBJ = $(patsubst %.c,.build/lanbridge-sanitize/%.o,$(LB_SAN_SRC))
 LB_SAN_FLAGS = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
-LB_HTTP_OBJ = $(PLUGIN_OBJ) src/httpd.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o src/lanbridge.o src/lanbridge_config.o src/net_guard.o src/lanbridge_kernel.o src/lanbridge_bus.o src/model_probe.o src/buttons.o
+LB_HTTP_OBJ = $(PLUGIN_OBJ) src/httpd.o src/api_keys.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o src/lanbridge.o src/lanbridge_config.o src/net_guard.o src/lanbridge_kernel.o src/lanbridge_bus.o src/model_probe.o src/buttons.o
 
 # Exercise card storage/dispatch ownership under sanitizers with the actual
 # HTTP fixture and independent loopback peers, without field device access.
@@ -333,10 +338,11 @@ tests/test_plugin_work: tests/test_plugin_work.c src/plugin_work.c $(PROTOCOL_SR
 tests/test_plugin_spool: tests/test_plugin_spool.c src/plugin_spool.c src/plugin_spool.h
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_plugin_spool.c src/plugin_spool.c -lz
 
-test-plugin-mqtt: tests/plugin_runtime_fixture tests/test_plugin_work tests/test_plugin_spool
+test-plugin-mqtt: tests/plugin_runtime_fixture tests/test_plugin_work tests/test_plugin_spool tools/mqtt_broker_probe tests/bench_mqtt_spool_seed
 	./tests/test_plugin_work
 	./tests/test_plugin_spool
 	python3 tests/test_plugin_mqtt.py
+	python3 tests/test_mqtt_recovery.py
 	python3 tests/test_plugin_mqtt_will.py
 	python3 tests/test_plugin_mqtt_drain.py
 
@@ -494,21 +500,23 @@ test-rtu-sanitize: tests/test_proto_rtu.san tests/plugin_runtime_fixture.san
 
 .PHONY: test-rtu test-rtu-sanitize
 
-tests/test_proto_mc: tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_mc.h src/protocol/proto_value.c
+tests/test_proto_mc: tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_mc.h src/protocol/proto_value.c src/protocol/proto_write.h
 	$(CC) -O2 -g -std=c11 -Wall -Wextra -Werror -Isrc/protocol -o $@ tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_value.c -lm
 
-tests/test_proto_mc.san: tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_mc.h src/protocol/proto_value.c
+tests/test_proto_mc.san: tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_mc.h src/protocol/proto_value.c src/protocol/proto_write.h
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -Isrc/protocol -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_value.c -lm
 
 test-mc: tests/test_proto_mc tests/test_mc_adapter tests/plugin_runtime_fixture
 	./tests/test_proto_mc
 	./tests/test_mc_adapter
 	python3 tests/test_plugin_mc.py
+	python3 tests/test_plc_quality.py mc
 
 test-mc-sanitize: tests/test_proto_mc.san tests/test_mc_adapter.san tests/plugin_runtime_fixture.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/test_proto_mc.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/test_mc_adapter.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plugin_mc.py --fixture tests/plugin_runtime_fixture.san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plc_quality.py mc --fixture tests/plugin_runtime_fixture.san
 
 .PHONY: test-mc test-mc-sanitize
 
@@ -534,15 +542,21 @@ test-s7: tests/test_proto_s7 tests/test_s7_adapter tests/plugin_runtime_fixture
 	./tests/test_proto_s7
 	./tests/test_s7_adapter
 	python3 tests/test_plugin_s7.py
+	python3 tests/test_plc_quality.py s7
 
 test-s7-sanitize: tests/test_proto_s7.san tests/test_s7_adapter.san tests/plugin_runtime_fixture.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/test_proto_s7.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/test_s7_adapter.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plugin_s7.py --fixture tests/plugin_runtime_fixture.san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plc_quality.py s7 --fixture tests/plugin_runtime_fixture.san
 
 .PHONY: test-s7 test-s7-sanitize
 
 # Pure C OPC UA core and independent stdio peers; external stacks are test-only.
+.PHONY: test-ua-regressions
+test-ua-regressions: tests/plugin_runtime_fixture
+	python3 tests/test_plugin_ua_regressions.py
+
 UA_CORE_SRC = $(UA_SRC) $(PROTOCOL_SRC)
 tools/ua_service_probe: tools/ua_service_probe.c $(UA_CORE_SRC) $(wildcard src/protocol/*.h)
 	$(CC) $(PROTOCOL_FLAGS) $(PROTOCOL_ARCH_FLAGS) -Isrc -o $@ $< $(UA_CORE_SRC) -lm

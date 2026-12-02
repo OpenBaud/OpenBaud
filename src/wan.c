@@ -147,15 +147,26 @@ static uint16_t checksum(const void *data,size_t size)
     while(sum>>16)sum=(sum&65535)+(sum>>16);
     return htons((uint16_t)~sum);
 }
-static int gateway_for(const wan_route *routes,int count,unsigned iface)
+static int gateway_for(const wan_route *routes, int count, const wan_entry *entry)
 {
-    if(!iface)return -1;
-    int best=-1;
-    for(int i=0;i<count;i++)if(routes[i].iface==iface) {
-        if(best<0 || (routes[best].source==GW_ROUTE_PROTOCOL && routes[i].source!=GW_ROUTE_PROTOCOL) ||
-           (routes[best].source==routes[i].source && routes[i].metric<routes[best].metric))best=i;
+    int native = -1, owned = -1;
+    if (!entry->index) return -1;
+    for (int i = 0; i < count; i++) {
+        if (routes[i].iface != entry->index) continue;
+        int *best = routes[i].source == GW_ROUTE_PROTOCOL ? &owned : &native;
+        if (*best < 0 || routes[i].metric < routes[*best].metric) *best = i;
     }
-    return best;
+    if (native < 0) return owned;
+    if (owned < 0 || routes[owned].gateway == routes[native].gateway) return native;
+    /* A new DHCP lease replaces the old next hop. A lower-priority static
+     * gateway added after we took ownership remains a standby. */
+    if (routes[native].source != RTPROT_DHCP && routes[native].metric > entry->metric) {
+        for (int i = 0; i < count; i++)
+            if (routes[i].iface == entry->index && routes[i].source != GW_ROUTE_PROTOCOL &&
+                routes[i].gateway != routes[native].gateway) return native;
+        return owned;
+    }
+    return native;
 }
 static void publish(void)
 {
@@ -209,22 +220,58 @@ static int plan_routes(void)
     int count = net.count;
     memcpy(routes, net.routes, (size_t)count * sizeof(*routes));
     unsigned metric[WAN_MAX] = {0};
+    int selected[WAN_MAX];
+    unsigned char preserve[ROUTE_MAX + WAN_MAX] = {0};
+    for (int i = 0; i < net.config.count; i++) {
+        selected[i] = gateway_for(routes, count, &net.config.entries[i]);
+        if (selected[i] < 0) continue;
+        const wan_route *primary = &routes[selected[i]];
+        int multiple = 0;
+        for (int j = 0; j < count; j++)
+            if (routes[j].iface == primary->iface && routes[j].source != GW_ROUTE_PROTOCOL &&
+                routes[j].gateway != primary->gateway) multiple = 1;
+        /* Keep the original metrics, protocol and next hops together, so a
+         * later reconcile or process restart can still identify the primary. */
+        if (multiple)
+            for (int j = 0; j < count; j++)
+                if (routes[j].iface == primary->iface && routes[j].source != GW_ROUTE_PROTOCOL) preserve[j] = 1;
+    }
     metric[net.best] = net.config.entries[net.best].metric - 10;
+    for (int j = 0; j < count; j++) {
+        if (!preserve[j]) continue;
+        const wan_route *winner = &net.routes[selected[net.best]];
+        if (routes[j].iface == winner->iface && routes[j].gateway == winner->gateway) continue;
+        if (routes[j].metric <= metric[net.best]) {
+            if (!routes[j].metric) return -1;
+            metric[net.best] = routes[j].metric - 1;
+        }
+    }
     for (int i=0; i<net.config.count; i++) if (i != net.best) {
         metric[i] = net.config.entries[i].metric + 1000;
         if (metric[i] <= metric[net.best]) metric[i] = metric[net.best] + 1000 + (unsigned)i;
-        for (int j=0; j<i; j++) if (metric[j] == metric[i]) { metric[i]++; j=-1; }
+        /* A standby metric may already belong to an independent next hop. */
+        for (;;) {
+            int used = 0;
+            for (int j = 0; j < i; j++) used |= metric[j] == metric[i];
+            for (int j = 0; j < count; j++)
+                if (preserve[j] && routes[j].metric == metric[i] &&
+                    (selected[i] < 0 || routes[j].iface != net.routes[selected[i]].iface ||
+                     routes[j].gateway != net.routes[selected[i]].gateway)) used = 1;
+            if (!used) break;
+            metric[i]++;
+        }
     }
     net.change_count = net.change_index = 0;
     for (int pass=0; pass<net.config.count; pass++) {
         int i = pass==0 ? net.best : pass<=net.best ? pass-1 : pass;
-        int old_route = gateway_for(routes, count, net.config.entries[i].index);
+        int old_route = selected[i];
         if (old_route < 0) continue;
-        wan_route desired = routes[old_route];
+        wan_route desired = net.routes[old_route];
         desired.metric = metric[i]; desired.source = GW_ROUTE_PROTOCOL;
         /* Move a collision aside only for a configured interface or an old route we own. */
         for (int j=0; j<count; j++) if (routes[j].iface && routes[j].metric==desired.metric &&
             (routes[j].iface!=desired.iface || routes[j].gateway!=desired.gateway)) {
+            if (preserve[j]) return -1;
             wan_route staged = routes[j];
             staged.metric = 2000000; staged.source = GW_ROUTE_PROTOCOL;
             for (int k=0; k<count; k++)
@@ -236,7 +283,7 @@ static int plan_routes(void)
         for (int j=0; j<count; j++) if (routes[j].iface==desired.iface &&
             routes[j].metric==desired.metric && routes[j].gateway==desired.gateway) exists=1;
         if (!exists && append_change(&desired, 0)) return -1;
-        for (int j=0; j<count; j++) if (routes[j].iface==desired.iface &&
+        for (int j=0; j<count; j++) if (!preserve[j] && routes[j].iface==desired.iface &&
             !(routes[j].metric==desired.metric && routes[j].gateway==desired.gateway)) {
             if (append_change(&routes[j], 1)) return -1;
             routes[j].iface = 0;
@@ -281,7 +328,7 @@ static void next_probe(void)
     close_probe();
     for (; net.candidate < net.config.count; net.candidate++) {
         wan_entry *entry = &net.config.entries[net.candidate];
-        if (gateway_for(net.routes, net.count, entry->index) < 0) continue;
+        if (gateway_for(net.routes, net.count, entry) < 0) continue;
         int fd = socket(AF_INET, SOCK_RAW|SOCK_NONBLOCK|SOCK_CLOEXEC, IPPROTO_ICMP);
         if (fd < 0) continue;
         net.packet = (probe_packet){.h={.type=ICMP_ECHO}};
@@ -308,7 +355,7 @@ static void dump_complete(void)
     net.status.route = net.count > 0;
     if (net.phase == WAN_SCAN) { net.candidate=0; next_probe(); return; }
     /* DHCP may have changed while probes were pending: verify the gateway. */
-    int winner = gateway_for(net.routes, net.count, net.config.entries[net.best].index);
+    int winner = gateway_for(net.routes, net.count, &net.config.entries[net.best]);
     if (winner < 0 || net.routes[winner].gateway != net.gateway || plan_routes()) {
         finish_cycle(1); return;
     }
@@ -379,7 +426,7 @@ static void probe_readable(void)
             reply.un.echo.id!=net.packet.h.un.echo.id || reply.un.echo.sequence!=net.packet.h.un.echo.sequence ||
             memcmp(buffer+skip+sizeof(reply), &net.packet.nonce, sizeof(net.packet.nonce))) continue;
         net.best = net.candidate;
-        int route = gateway_for(net.routes, net.count, net.config.entries[net.best].index);
+        int route = gateway_for(net.routes, net.count, &net.config.entries[net.best]);
         net.gateway = net.routes[route].gateway;
         close_probe();
         if (begin_dump(WAN_VERIFY)) finish_cycle(1);

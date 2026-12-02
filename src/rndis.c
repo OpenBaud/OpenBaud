@@ -18,7 +18,7 @@ static modem_state published;
 static atomic_int active;
 static int singleton = -1;
 static struct {
-    int fd, power, state, resume, config_valid, auth, apn_explicit;
+    int fd, power, state, resume, config_valid, auth, have_apn_file;
     long long deadline;
     long long dial_retry_at;
     unsigned dial_failed;
@@ -56,9 +56,12 @@ static int config_string(char *out, const char *value)
 static int load_config(void)
 {
     r.apn[0] = r.user[0] = r.password[0] = 0;
-    r.auth = -1; r.apn_explicit = 0;
+    r.auth = -1; r.have_apn_file = 0;
     FILE *f = fopen(device_path("GW_RNDIS_CONFIG", "/etc/rndis_config.ini"), "re");
     if (!f) return errno == ENOENT ? 0 : -1;
+    /* Recovery restores absent/legacy automatic settings as an empty file.
+     * An existing file is authoritative even when the APN is empty. */
+    r.have_apn_file = 1;
     char line[256]; int error = 0;
     while (fgets(line, sizeof(line), f)) {
         if (!strchr(line, '\n') && !feof(f)) { error = -1; break; }
@@ -67,7 +70,7 @@ static int load_config(void)
         else if (!strncmp(line, "PASS=", 5)) error = config_string(r.password, line + 5);
         else if (!strncmp(line, "AUTH=", 5)) {
             if (line[5] < '0' || line[5] > '3' || (line[6] && line[6] != '\r' && line[6] != '\n')) error = -1;
-            else { r.auth = line[5] - '0'; r.apn_explicit = 1; }
+            else r.auth = line[5] - '0';
         }
         if (error) break;
     }
@@ -238,7 +241,7 @@ static void completed(int ok)
         close_port(); r.status.available = 0;
         snprintf(r.status.registration, sizeof(r.status.registration), "DISCONNECTED");
         delay(AT, 15000); snprintf(r.status.phase, sizeof(r.status.phase), "usb_reboot"); publish(); break;
-    case DEACT: command(r.apn[0] || r.apn_explicit ? APN : ACT); break;
+    case DEACT: command(r.have_apn_file ? APN : ACT); break;
     case APN: command(ACT); break;
     case ACT: command(DIAL_ONE); break;
     case DIAL_ONE: command(DIAL_AUTO); break;

@@ -957,6 +957,102 @@ $("#ntp-form").onsubmit = (event) => { event.preventDefault(); return recoveryAc
 /* GitHub release pages show "rust-v0.1.2" tags and "sha256:<hex>" digests; accept them as pasted. */
 const releaseVersion = text => text.trim().replace(/^(?:rust-)?v/i, "");
 const releaseDigest = text => text.trim().replace(/^sha256:\s*/i, "").toLowerCase();
+const keyPanel = $("#third-party-keys"), keyList = $("#api-key-list"), keyValue = $("#api-key-value");
+let keyRevision = 0, keyBusy = false, keysVisible = false;
+function keyViewOpen() {
+  return keyPanel.open && !$("#panel-device").hidden && elms.settingsDialog.open && !elms.tokenGate.open;
+}
+function hideIssuedKey() {
+  keyValue.value = "";
+  $("#api-key-issued").hidden = true;
+}
+function keyMessage(value) { uiText($("#api-key-status"), value); }
+function renderKeys(items) {
+  keyList.replaceChildren();
+  if (!items.length) keyList.append(el("p", "settings-note", () => tr("还没有第三方密钥。")));
+  for (const item of items) {
+    const row = el("div","setting-row"), info = el("div"), actions = el("div","setup-actions");
+    info.append(el("strong","",item.name), el("p","",new Date(item.createdAt).toLocaleString(uiLocale())));
+    const revoke = el("button","settings-action danger",() => tr("撤销密钥"));
+    const cancel = el("button","text-btn",() => tr("取消"));
+    revoke.type = cancel.type = "button";
+    cancel.hidden = true;
+    revoke.onclick = () => {
+      if (keyBusy) return;
+      if (cancel.hidden) {
+        cancel.hidden = false; uiText(revoke,"确认撤销"); return;
+      }
+      void changeKey("revoke",{id:item.id});
+    };
+    cancel.onclick = () => { cancel.hidden = true; uiText(revoke,"撤销密钥"); };
+    actions.append(revoke,cancel); row.append(info,actions); keyList.append(row);
+  }
+}
+async function readKeys() {
+  if (!keyViewOpen() || keyBusy) return;
+  const revision = ++keyRevision;
+  try {
+    const page = await api("/api/settings/api-keys");
+    if (revision === keyRevision && keyViewOpen()) renderKeys(page.items);
+  } catch (e) {
+    if (revision === keyRevision && keyViewOpen()) keyMessage(e.message);
+  }
+}
+async function changeKey(action, body) {
+  if (keyBusy || !keyViewOpen()) return;
+  const revision = ++keyRevision;
+  keyBusy = true; $("#api-key-create").disabled = true;
+  hideIssuedKey(); keyMessage("");
+  try {
+    const result = await setupPost("api-keys/" + action, body);
+    if (revision === keyRevision && keyViewOpen()) {
+      if (action === "create") {
+        $("#api-key-name").value = ""; keyValue.value = result.token;
+        $("#api-key-issued").hidden = false;
+        keyValue.focus(); keyValue.select();
+      }
+      keyMessage(action === "create" ? "请立即保存新密钥，关闭后无法再次查看。" : "密钥已撤销。");
+    }
+  } catch (e) {
+    if (revision === keyRevision && keyViewOpen()) keyMessage(e.message);
+  } finally {
+    keyBusy = false; $("#api-key-create").disabled = false;
+    await readKeys();
+  }
+}
+function syncKeyView() {
+  const visible = keyViewOpen();
+  if (visible === keysVisible) return;
+  keysVisible = visible; ++keyRevision;
+  hideIssuedKey(); keyList.replaceChildren(); keyMessage(""); $("#api-key-name").value = "";
+  if (visible) void readKeys();
+}
+const keyObserver = new MutationObserver(syncKeyView);
+for (const node of [keyPanel,elms.settingsDialog,elms.tokenGate,$("#panel-device")])
+  keyObserver.observe(node,{attributes:true,attributeFilter:["open","hidden"]});
+$("#api-key-form").onsubmit = event => {
+  event.preventDefault();
+  const name = $("#api-key-name").value.trim();
+  if (!name || new TextEncoder().encode(name).length > 96) { keyMessage("系统名称须为 1 至 96 字节。"); return; }
+  void changeKey("create",{name});
+};
+$("#api-key-refresh").onclick = () => { keyMessage(""); void readKeys(); };
+$("#api-key-hide").onclick = () => { hideIssuedKey(); keyMessage(""); };
+$("#api-key-copy").onclick = async () => {
+  const revision = keyRevision;
+  try {
+    if (navigator.clipboard?.writeText) await navigator.clipboard.writeText(keyValue.value);
+    else {
+      keyValue.focus(); keyValue.select();
+      if (!document.execCommand("copy")) throw new Error();
+    }
+    if (revision === keyRevision && keyViewOpen()) keyMessage("密钥已复制。");
+  } catch {
+    if (revision === keyRevision && keyViewOpen()) { keyValue.focus(); keyValue.select(); keyMessage("请手动复制选中的密钥。"); }
+  }
+};
+syncKeyView();
+
 const updateSection = $("#gateway-update");
 const updateLabels = {
   idle:"可检查 GitHub 上的最新正式版。", checking:"正在检查网关版本…",

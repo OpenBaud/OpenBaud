@@ -10,5 +10,5 @@ void plugin_modbus_server_event(plugin_modbus_server *, int);
 int plugin_modbus_server_fd(const plugin_modbus_server *);
 int plugin_modbus_server_call(plugin_modbus_server *, const char *, const cJSON *, cJSON **);
 void plugin_modbus_server_free(plugin_modbus_server *);
-void plugin_modbus_server_write_complete(plugin_modbus_server *,uint64_t,const pc_device_write *);
+void plugin_modbus_server_write_complete(plugin_modbus_server *,uint64_t,const pc_device_write *,int modbus_source);
 #endif

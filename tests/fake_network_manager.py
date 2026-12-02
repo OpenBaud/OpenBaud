@@ -33,6 +33,7 @@ def record(event, **extra):
 def verify_ip_properties(connection):
     if not faults().get('advancedIp'):
         return
+    assert connection['802-3-ethernet']['mtu'] == 1400
     ipv4, ipv6 = connection['ipv4'], connection['ipv6']
     assert list(ipv4['dns-search']) == ['site.invalid']
     assert ipv4['route-data'][0]['table'] == 103 and 'routes' not in ipv4
@@ -133,6 +134,7 @@ class Device(dbus.service.Object):
                 'ipv6':{'method':'auto','never-default':dbus.Boolean(local6),'ignore-auto-dns':dbus.Boolean(ignore6),
                         'dns':dbus.Array([],signature='ay' if self.iface=='eth-test' else 's')}}
         if self.iface == 'eth-test' and faults().get('advancedIp'):
+            applied['802-3-ethernet']={'mtu':dbus.UInt32(1400)}
             applied['ipv4'].update({
                 'dns-data': dbus.Array(['192.0.2.1'], signature='s'),
                 'dns-search': dbus.Array(['site.invalid'], signature='s'),
@@ -142,12 +144,14 @@ class Device(dbus.service.Object):
             })
             applied['ipv6'].update({'method':'manual','address-data':dbus.Array([
                 dbus.Dictionary({'address':'2001:db8::7','prefix':dbus.UInt32(64)},signature='sv')],signature='a{sv}')})
+        if self.iface=='eth-test' and faults().get('enterprise'):
+            applied['802-1x']={'eap':dbus.Array(['tls'],signature='s'),'identity':'fixture'}
         return applied, dbus.UInt64(version)
 
     @dbus.service.method(NM+'.Device.Wireless', in_signature='', out_signature='ao')
     def GetAllAccessPoints(self):
         assert self.iface=='wlan0'
-        return [ROOT+'/AccessPoint/1',ROOT+'/AccessPoint/2']
+        return [ROOT+'/AccessPoint/'+str(i) for i in range(1,34)]
 
     @dbus.service.method(NM+'.Device.Wireless', in_signature='a{sv}', out_signature='')
     def RequestScan(self, options):
@@ -166,13 +170,14 @@ class Device(dbus.service.Object):
 class AccessPoint(dbus.service.Object):
     def __init__(self, bus, path):
         super().__init__(bus, path)
-        self.secure=path.endswith('/1')
+        self.secure=not path.endswith('/33')
+        self.strength=81 if path.endswith('/32') else 60 if self.secure else 95
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')
     def GetAll(self, interface):
         assert interface==NM+'.AccessPoint'
         secure=self.secure
         return {'Ssid':dbus.ByteArray(b'Fixture Wi-Fi' if secure else b'Open fixture'),
-                'Strength':dbus.Byte(81),'Flags':dbus.UInt32(1 if secure else 0),
+                'Strength':dbus.Byte(self.strength),'Flags':dbus.UInt32(1 if secure else 0),
                 'WpaFlags':dbus.UInt32(0),'RsnFlags':dbus.UInt32(0x100 if secure else 0)}
 
 class Active(dbus.service.Object):
@@ -188,6 +193,8 @@ class Active(dbus.service.Object):
 class Connection(dbus.service.Object):
     @dbus.service.method(NM+'.Settings.Connection', in_signature='', out_signature='a{sa{sv}}')
     def GetSettings(self):
+        if int(self.__dbus_object_path__.rsplit('/',1)[1]) >= 10:
+            return {'connection':{'type':'802-3-ethernet','id':'ordinary'}}
         return {'connection': {'uuid':'00000000-0000-4000-8000-000000000002','id':'fixture-rescue','interface-name':'p2p0'},
                 '802-11-wireless':{'mode':'ap','ssid':dbus.ByteArray(b'Fixture Rescue')},
                 '802-11-wireless-security':{'key-mgmt':'wpa-psk'},
@@ -221,10 +228,13 @@ class Connection(dbus.service.Object):
 
 class Settings(dbus.service.Object):
     @dbus.service.method(NM+'.Settings', in_signature='', out_signature='ao')
-    def ListConnections(self): return [ROOT+'/Settings/2']
+    def ListConnections(self):
+        return [ROOT+'/Settings/'+str(i) for i in range(10,42)]+[ROOT+'/Settings/2']
 
     @dbus.service.method(NM+'.Settings', in_signature='s', out_signature='o')
     def GetConnectionByUuid(self, uuid):
+        if uuid=='00000000-0000-4000-8000-000000000002':
+            return ROOT+'/Settings/2'
         if uuid==state.get('candidate') and (state['active'] or state['saved']):
             return ROOT+'/Settings/1'
         raise dbus.DBusException('fixture profile is absent',name=NM+'.Settings.InvalidConnection')
@@ -288,5 +298,7 @@ objects = [Manager(bus, ROOT), Device(1,'eth-test',1), Device(2,'p2p0',2), Devic
            Active(bus,ROOT+'/ActiveConnection/1'), Active(bus,ROOT+'/ActiveConnection/2'), Connection(bus,ROOT+'/Settings/1'),
            Connection(bus,ROOT+'/Settings/2'),Settings(bus,ROOT+'/Settings'),Time(bus,'/org/freedesktop/timedate1'),
            System(bus,'/org/freedesktop/systemd1'),Unit(bus,'/org/freedesktop/systemd1/unit/ntp_2eservice')]
+objects.extend(AccessPoint(bus,ROOT+'/AccessPoint/'+str(i)) for i in range(3,34))
+objects.extend(Connection(bus,ROOT+'/Settings/'+str(i)) for i in range(10,42))
 record('ready')
 GLib.MainLoop().run()

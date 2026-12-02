@@ -199,6 +199,34 @@ def main():
         assert not g.closed.is_set()
         passed('A silent meter times out, its late answer is dropped, and its neighbour keeps reading')
 
+        # Only a heartbeat arrives between two polls. Inspect the public snapshot.
+        slow_port = free_port()
+        writable = dict(one, points=[dict(one['points'][0], writable=True)])
+        assert start('slow', slow_port, poll=60, timeout=3000, heartbeat='HB', definition=writable)['status'] == 0
+        slow = dtu(slow_port, b'DEV-0001', group)
+        initial = wait('slow', lambda s: s['data']['ok'])
+        slow.sock.sendall(b'HB')
+        refreshed = wait('slow', lambda s: conn(s)['heartbeatMs'] > conn(initial)['heartbeatMs'])
+        assert conn(refreshed)['dataMs'] == conn(initial)['dataMs']
+        assert refreshed['publishedAt'] == initial['publishedAt']
+        assert len(slow.requests) == 1
+        passed('Heartbeat updates the live snapshot between polls without publishing a sample')
+
+        slow.silent = {1}  # hold the device reply until cancellation has been processed
+        command = request('call', id='slow', tool='modbus_write', arguments=dict(values=[dict(key='temp', value=41)]))
+        assert command['status'] == 0
+        write_id = command['result']['requestId']
+        wait('slow', lambda s: len(slow.requests) == 2)
+        ack = slow.requests[-1]
+        assert ack[1] == 6
+        cancelled = request('cancel_write', id='slow', requestId=write_id, runtimeGeneration=initial['runtimeGeneration'])
+        assert cancelled['status'] == 0 and cancelled['result']['delivery'] in ('queued', 'pending_response')
+        slow.sock.sendall(ack)
+        wait('slow', lambda s: s['data']['lastWrite']['delivery'] == 'plc_acknowledged')
+        assert len(slow.requests) == 2
+        request('remove', id='slow')
+        passed('An in-flight dial-in write retains its device receipt after cancellation')
+
         request('remove', id='m1'); request('remove', id='m2')
         assert g.closed.wait(3) and refused(port2)
         passed('Removing the last device closes its connection and port')

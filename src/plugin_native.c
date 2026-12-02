@@ -27,14 +27,18 @@ struct plugin_native {
     size_t used;
     int tcp, unit, handle, index, end, address, quantity, fc, stage;
     unsigned transaction, poll_ms, timeout_ms, gap_ms;
-    int trial,ready,stopped,write_pending,write_sent;
+    int trial,ready,stopped,write_pending,write_sent,write_cancelling,invalid_value;
     unsigned char write_pdu[134];size_t write_size,write_count;unsigned write_indices[POINTS];
     unsigned char write_frame[137];size_t write_frame_size;
     pc_device_write write;uint64_t written_at,observed[POINTS],stamps[POINTS];cJSON *last;
     /* dial-in (docs/94): the engine polls; these describe the device and its connection */
     int dialin,started,online;unsigned port;uint64_t token,online_at,offline_at,heartbeat_at,data_at;cJSON *config;
     char peer[96],reason[96],port_error[96],status[96],waiting[128];
-    int block_first[DIALIN_BLOCKS],block_end[DIALIN_BLOCKS],block_fc[DIALIN_BLOCKS],block_address[DIALIN_BLOCKS];
+    union {
+        struct { int block_first[DIALIN_BLOCKS],block_end[DIALIN_BLOCKS],block_fc[DIALIN_BLOCKS],block_address[DIALIN_BLOCKS]; };
+        /* Direct masters stage times with the read rows until the cycle is published. */
+        struct { uint64_t mono,wall; } read_time[POINTS];
+    };
 };
 static int dialin_config(const cJSON *,char *,size_t);
 static cJSON *dialin_schema(void);
@@ -184,11 +188,10 @@ static unsigned crc(const unsigned char *b,size_t size)
 }
 static void disconnect(plugin_native *n) { if(n->handle>0)n->io.close(n->owner,n->handle);n->handle=0;n->used=0; }
 #include "plugin_modbus_master.inc"
-/* Rows below n->index were read in this cycle; the rest carry the cycle failure.
- * A failure while a write is in flight (stage 5) is not a read observation. */
+/* Rows below n->index were read in this cycle; the rest carry the read failure. */
 static void master_observe(plugin_native *n)
 {
-    if(!n->io.observe||n->stage==5) return;
+    if(!n->io.observe) return;
     plugin_observation rows[POINTS];size_t count=0;uint64_t now=(uint64_t)gw_now_ms();
     for(int i=0;i<cJSON_GetArraySize(n->values)&&count<POINTS;i++) {
         const cJSON *row=cJSON_GetArrayItem(n->values,i),*v=get(row,"value");int valid=cJSON_IsNumber(v)||cJSON_IsBool(v);
@@ -199,6 +202,20 @@ static void master_observe(plugin_native *n)
 }
 static void cycle(plugin_native *n,const char *error)
 {
+    if(n->stage==5||n->stage==6) {
+        /* The write transport failed. Invalidate the cache without recording a read. */
+        disconnect(n);n->ready=0;
+        cJSON *row;
+        cJSON_ArrayForEach(row,get(n->last,"channels")) {
+            master_property(row,"quality",cJSON_CreateString("stale"));
+            master_property(row,"status",cJSON_CreateString(error));
+        }
+        master_property(n->last,"ok",cJSON_CreateBool(0));
+        n->io.status(n->owner,error);
+        master_write_failed(n);
+        n->stage=0;n->io.timer(n->owner,n->poll_ms);
+        return;
+    }
     if(!n->values) { n->values=cJSON_CreateArray();n->index=0; }
     if(error) {
         master_write_failed(n);n->ready=0;
@@ -210,18 +227,21 @@ static void cycle(plugin_native *n,const char *error)
             cJSON_AddNullToObject(v,"value");cJSON_AddStringToObject(v,"unit",str(p,"unit"));cJSON_AddStringToObject(v,"status",error);
             cJSON_AddItemToArray(n->values,v);
         }
-    } else n->io.status(n->owner,"");
-    master_observe(n);
+    } else n->io.status(n->owner,n->invalid_value?"数值无效":"");
+    for(int i=0;i<n->index;i++) {
+        n->observed[i]=n->read_time[i].mono;
+        n->stamps[i]=n->read_time[i].wall;
+    }
+    if(n->stage!=0) master_observe(n);  /* idle disconnect is a status update */
     cJSON *sample=cJSON_CreateObject();
     cJSON_AddStringToObject(sample,"protocol",str(n->definition,"protocol"));
-    cJSON_AddBoolToObject(sample,"ok",!error);cJSON_AddNumberToObject(sample,"timestamp",time(NULL));
+    cJSON_AddBoolToObject(sample,"ok",!error&&!n->invalid_value);cJSON_AddNumberToObject(sample,"timestamp",time(NULL));
     cJSON_AddItemToObject(sample,"channels",n->values);n->values=NULL;
     cJSON_Delete(n->last);n->last=sample;if(!error)n->ready=1;
     n->io.publish(n->owner,master_sample(n));n->stage=0;n->io.timer(n->owner,n->write_pending?n->gap_ms:n->poll_ms);
 }
 static void send_request(plugin_native *n)
 {
-    if(n->write_pending&&n->handle>0) { if(!master_send_write(n))cycle(n,"写请求发送失败");return; }
     const cJSON *points=get(n->definition,"points"),*p=cJSON_GetArrayItem(points,n->index);
     n->fc=(int)number(p,"function",3);n->address=(int)number(p,"address",0);
     n->quantity=n->fc<3?1:width(str(p,"type"));n->end=n->index+1;
@@ -265,20 +285,20 @@ static double point_value(const cJSON *p,int fc,int base,const unsigned char *b)
 }
 static void decode(plugin_native *n,const unsigned char *b)
 {
-    const cJSON *points=get(n->definition,"points");int invalid=0;
+    const cJSON *points=get(n->definition,"points");
+    uint64_t mono=(uint64_t)gw_now_ms(),wall=gw_wall_ms();
     for(int i=n->index;i<n->end;i++) {
         const cJSON *p=cJSON_GetArrayItem(points,i);const char *type=str(p,"type");
         double value=point_value(p,n->fc,n->address,b);
         cJSON *v=cJSON_CreateObject();cJSON_AddStringToObject(v,"key",str(p,"key"));cJSON_AddStringToObject(v,"name",str(p,"name"));
-        if(!isfinite(value)){cJSON_AddNullToObject(v,"value");invalid=1;}
+        if(!isfinite(value)){cJSON_AddNullToObject(v,"value");n->invalid_value=1;}
         else if(!strcmp(type,"bool"))cJSON_AddBoolToObject(v,"value",value!=0);
         else cJSON_AddNumberToObject(v,"value",value);
         cJSON_AddStringToObject(v,"unit",str(p,"unit"));cJSON_AddStringToObject(v,"status",isfinite(value)?"ok":"数值无效");cJSON_AddItemToArray(n->values,v);
-        n->observed[i]=(uint64_t)gw_now_ms();n->stamps[i]=(uint64_t)time(NULL)*1000;
+        n->read_time[i].mono=mono;n->read_time[i].wall=wall;
     }
     n->index=n->end;
-    if(invalid)cycle(n,"数值无效");
-    else if(n->index>=cJSON_GetArraySize(points))cycle(n,NULL);
+    if(n->index>=cJSON_GetArraySize(points))cycle(n,NULL);
     else {n->stage=4;n->io.timer(n->owner,n->gap_ms);}
 }
 #include "plugin_dialin.inc"
@@ -336,8 +356,14 @@ int plugin_native_write_status(plugin_native *n,uint64_t id,pc_device_write *out
     if(n->definition&&id&&n->write.id==id){*out=n->write;return 1;}
     return 0;
 }
-void plugin_native_write_complete(plugin_native *n,uint64_t id,const pc_device_write *out)
-{ if(n&&n->server)plugin_modbus_server_write_complete(n->server,id,out);else if(n&&n->ua)plugin_ua_write_complete(n->ua,id,out);else if(n&&n->mqtt)plugin_mqtt_write_complete(n->mqtt,id,out); }
+void plugin_native_write_complete(plugin_native *n,uint64_t id,const pc_device_write *out,const plugin_native *source)
+{
+    if(!n)return;
+    /* Only a Modbus master, including dial-in, owns a master point definition. */
+    if(n->server)plugin_modbus_server_write_complete(n->server,id,out,source && source->definition);
+    else if(n->ua)plugin_ua_write_complete(n->ua,id,out);
+    else if(n->mqtt)plugin_mqtt_write_complete(n->mqtt,id,out);
+}
 void plugin_native_cancel_write(plugin_native *n,uint64_t id)
 {
     if(!n)return;
@@ -345,8 +371,13 @@ void plugin_native_cancel_write(plugin_native *n,uint64_t id)
     else if(n->s7)plugin_s7_cancel_write(n->s7,id);
     else if(n->ua)plugin_ua_cancel_write(n->ua,id);
     else if(n->mqtt)plugin_mqtt_cancel_write(n->mqtt,id);
-    else if(n->dialin&&n->write.id==id&&n->write_pending){dialin_cancel(n->token,id);master_write_failed(n);}
-    else if(n->definition&&n->write.id==id&&n->write_pending){master_write_failed(n);disconnect(n);n->stage=0;n->ready=0;n->io.timer(n->owner,n->poll_ms);}
+    else if(n->definition&&n->write.id==id&&n->write_pending) {
+        if(n->dialin) {
+            /* The engine alone knows if it can still remove the queued write. */
+            if(!n->write_cancelling) n->write_cancelling=dialin_cancel(n->token,id)==0;
+        } else if(n->write_sent) cycle(n,"写入已取消，结果不确定");
+        else master_write_failed(n);  /* an in-flight read may finish normally */
+    }
 }
 void plugin_native_event(plugin_native *n,int event,const void *data,size_t length)
 {
@@ -360,7 +391,11 @@ void plugin_native_event(plugin_native *n,int event,const void *data,size_t leng
     if(event==4) {
         if(n->stage==4){send_request(n);return;}
         if(n->stage){cycle(n,"设备响应超时");return;}
-        n->index=0;n->values=cJSON_CreateArray();
+        if(n->write_pending&&n->handle>0) {
+            if(!master_send_write(n))cycle(n,"写请求发送失败");
+            return;
+        }
+        n->index=0;n->invalid_value=0;n->values=cJSON_CreateArray();
         if(n->handle>0)send_request(n);
         else {n->stage=1;n->handle=n->io.open(n->owner);if(n->handle<=0)cycle(n,"连接失败：请检查参数或端口占用");else n->io.timer(n->owner,5000);}
     } else if(event==1&&n->stage==1)send_request(n);
@@ -390,11 +425,12 @@ void plugin_native_event(plugin_native *n,int event,const void *data,size_t leng
             if(match){
                 if(n->stage==6) {
                     unsigned fc=n->write_pdu[0];
-                    if(b[off+1]==(fc|128)&&total==off+3+(n->tcp?0:2)) {
-                        unsigned code=b[off+2];master_write_result(n,PC_DELIVERY_REJECTED,code);cycle(n,"Modbus 设备拒绝写入");return;
-                    }
-                    if(total!=off+6+(n->tcp?0:2)||memcmp(b+off+1,n->write_pdu,5)) { cycle(n,"写入应答与请求不匹配");return; }
-                    master_write_result(n,PC_DELIVERY_ACKNOWLEDGED,0);n->used=0;n->stage=0;n->io.timer(n->owner,n->gap_ms);return;
+                    if(b[off+1]==(fc|128)&&total==off+3+(n->tcp?0:2))
+                        master_write_result(n,PC_DELIVERY_REJECTED,b[off+2]);
+                    else if(total==off+6+(n->tcp?0:2)&&!memcmp(b+off+1,n->write_pdu,5))
+                        master_write_result(n,PC_DELIVERY_ACKNOWLEDGED,0);
+                    else { cycle(n,"写入应答与请求不匹配");return; }
+                    n->used=0;n->stage=0;n->io.timer(n->owner,n->gap_ms);return;
                 }
                 if(b[off+1]==(n->fc|128)){char message[64];snprintf(message,sizeof(message),"Modbus 异常码 %u",b[off+2]);cycle(n,message);return;}
                 size_t expected=n->fc<3?(size_t)(n->quantity+7)/8:(size_t)n->quantity*2;

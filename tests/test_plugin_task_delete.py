@@ -2,6 +2,7 @@
 import contextlib,http.client,json,os,signal,socket,subprocess,tempfile,time
 from pathlib import Path
 from test_plugin_creation import Meter
+from test_plugin_lifecycle import create_registry_cli
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -14,7 +15,7 @@ def main():
         env=dict(os.environ,HOME=str(home),CODEX_HOME=str(home/'.codex'),GW_PLUGIN_USER_HOME=str(home),
             GW_PLUGIN_HOME=str(home/'plugins'),GW_UPLOAD_DIR=str(home/'uploads'),GW_PLUGIN_SDK=str(ROOT/'sdk'),
             GW_PERMISSIONS_PATH=str(home/'permissions.json'),GW_PLUGIN_URL='http://127.0.0.1:%d/api/plugins'%port,
-            GW_TOKEN='delete-fixture',FAKE_MODE='plugin_context',FAKE_STATE=str(home/'peer'))
+            GW_CODEX_BIN=create_registry_cli(home),GW_TOKEN='delete-fixture',FAKE_MODE='plugin_context',FAKE_STATE=str(home/'peer'))
         log=(home/'log').open('w+');stack.callback(log.close);process=None
         def request(path,body=None,expected=200,setup=True):
             conn=http.client.HTTPConnection('127.0.0.1',port,timeout=15)

@@ -18,6 +18,9 @@ typedef struct {
     unsigned access;
     enum pc_value_write write_result;
 } pc_value;
+/* Record one PLC observation. A non-finite sample marks this point bad while
+ * keeping its last finite value for diagnostics. */
+void pc_value_observe_number(pc_value *, double sample, uint64_t observed_ms, uint64_t timestamp_ms);
 typedef struct pc_values pc_values;
 pc_values *pc_values_new(size_t capacity);
 void pc_values_free(pc_values *);

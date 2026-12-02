@@ -3,6 +3,9 @@
  * device (nothing else can be written), where the value is in the message and how to reply. Writes go
  * through the runtime's routed write (as service write-back does) and the reply is sent once, with the
  * device's final result. A device with a write still open answers "busy"; nothing is queued. */
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/file.h>
 #define CONTROLS 32u
 #define CONTROL_JOBS 64u   /* a model rule commands many devices at once; still one write per device */
 #define CONTROL_FIELDS 13u
@@ -33,6 +36,9 @@ struct mqtt_controls {
     control_entry log[CONTROL_LOG]; unsigned log_count, log_next; uint64_t received, executed;
     control_reply *reply_head, *reply_tail; unsigned reply_count; size_t reply_bytes; uint64_t replies_dropped;
     control_recent *recent;control_packet packets[CONTROL_RECENT_PACKETS];
+    unsigned char loaded[CONTROL_RECENT];
+    char directory[PATH_MAX];
+    int directory_fd;
     char gateway[65];
 };
 static const char *const control_reserved[CONTROL_FIELDS] = {"id", "result", "value", "readback", "reason", "point", "device", "gateway", "timestamp", "time", "deviceId", "registration", "unit"};
@@ -117,12 +123,16 @@ static int controls_valid(const cJSON *config, char *error, size_t size)
     }
     return 1;
 }
-static mqtt_controls *controls_new(const cJSON *config, int trial)
+static mqtt_controls *controls_new(const cJSON *config, const char *id, int trial)
 {
     const cJSON *list = get(config, "controls"), *c;
     if (trial || !cJSON_GetArraySize(list)) return NULL;
     mqtt_controls *C = calloc(1, sizeof(*C));
     if (!C) return NULL;
+    C->directory_fd=-1;
+    const char *home=getenv("GW_PLUGIN_HOME");
+    if (snprintf(C->directory,sizeof(C->directory),"%s/spool/%s",home&&*home?home:"/usr/local/gw-agent/plugins",id)>=(int)sizeof(C->directory))
+        C->directory[0]=0;
     if (gethostname(C->gateway, sizeof(C->gateway) - 1)) strcpy(C->gateway, "gateway");
     cJSON_ArrayForEach(c, list) {
         if (C->count >= CONTROLS) break;
@@ -154,6 +164,7 @@ static void controls_free(mqtt_controls *C)
     if (!C) return;
     for (unsigned i = 0; i < C->count; i++) free(C->rules[i].devices);
     for (control_reply *q = C->reply_head, *next; q; q = next) { next = q->next; free(q); }
+    if(C->directory_fd>=0) close(C->directory_fd);
     free(C->recent);free(C);
 }
 static void control_log(mqtt_controls *C, const control_job *j, unsigned rule, const char *result, const char *reason, int replied)
@@ -216,6 +227,53 @@ static int control_send_receipt(plugin_mqtt *n,const control_job *j,const contro
     int sent=size&&control_reply_send(n,reply,payload,size,number(r->spec,"replyQos",1));
     free(payload);return sent;
 }
+/* Fixed slots bound disk usage. Atomic replacement keeps the previous receipt
+ * readable if the process exits while writing the new one. Busy/expired slots
+ * remain tombstones so colliding keys can still be found after restart. */
+static int control_store_open(mqtt_controls *C)
+{
+    if(C->directory_fd>=0) return 1;
+    if(!C->directory[0]||plugin_spool_make_dirs(C->directory)) return 0;
+    int fd=open(C->directory,O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    if(fd<0) return 0;
+    if(flock(fd,LOCK_EX|LOCK_NB)) { close(fd);return 0; }
+    C->directory_fd=fd;
+    return 1;
+}
+static int control_load_slot(mqtt_controls *C,unsigned slot)
+{
+    if(C->loaded[slot]) return 1;
+    char name[32];
+    snprintf(name,sizeof(name),"receipt-v1-%u",slot);
+    int fd=openat(C->directory_fd,name,O_RDONLY|O_CLOEXEC|O_NOFOLLOW);
+    if(fd<0&&errno!=ENOENT) return 0;
+    if(fd>=0) {
+        control_recent record;
+        struct stat st;
+        int valid=!fstat(fd,&st)&&st.st_size==(off_t)sizeof(record)&&read(fd,&record,sizeof(record))==(ssize_t)sizeof(record);
+        close(fd);
+        if(!valid||!record.expires||record.expires==UINT64_MAX||
+           !memchr(record.receipt.result,0,sizeof(record.receipt.result))||!memchr(record.receipt.reason,0,sizeof(record.receipt.reason))) return 0;
+        C->recent[slot]=record;
+    }
+    C->loaded[slot]=1;
+    return 1;
+}
+static int control_save_slot(mqtt_controls *C,unsigned slot,const control_recent *record)
+{
+    char name[32];
+    snprintf(name,sizeof(name),"receipt-v1-%u",slot);
+    int fd=openat(C->directory_fd,".receipt-tmp",O_CREAT|O_TRUNC|O_WRONLY|O_CLOEXEC|O_NOFOLLOW,0600);
+    if(fd<0) return 0;
+    int ok=write(fd,record,sizeof(*record))==(ssize_t)sizeof(*record);
+    if(close(fd)||!ok||renameat(C->directory_fd,".receipt-tmp",C->directory_fd,name)) return 0;
+    return 1;
+}
+static uint64_t control_window(const cJSON *rule)
+{
+    uint64_t age=(uint64_t)number(rule,"maxAgeSeconds",0)*1000;
+    return age>CONTROL_REPLY_AGE_MS?age:CONTROL_REPLY_AGE_MS;
+}
 static void control_finish(plugin_mqtt *n,control_job *j,const char *result,const char *reason)
 {
     mqtt_controls *C=n->controls;const control_rule *r=&C->rules[j->rule];
@@ -229,10 +287,17 @@ static void control_finish(plugin_mqtt *n,control_job *j,const char *result,cons
     }
     if(j->recent) {
         control_recent *entry=&C->recent[j->recent-1];
-        uint64_t now=(uint64_t)gw_now_ms();
-        uint64_t age=(uint64_t)number(r->spec,"maxAgeSeconds",0)*1000;
-        entry->receipt=receipt;
-        entry->expires=!strcmp(result,"busy")?now:now+(age>CONTROL_REPLY_AGE_MS?age:CONTROL_REPLY_AGE_MS);
+        control_recent completed=*entry;
+        completed.receipt=receipt;
+        completed.expires=!strcmp(result,"busy")?1:receipt.wall+control_window(r->spec);
+        if(control_save_slot(C,j->recent-1,&completed)) *entry=completed;
+        else {
+            /* The reservation on disk still says uncertain. Return the same
+             * receipt now and after a restart, even when the disk fills up. */
+            entry->expires=entry->receipt.wall+control_window(r->spec);
+            receipt=entry->receipt;
+            result=receipt.result;reason=receipt.reason;
+        }
     }
     int replied=control_send_receipt(n,j,&receipt);
     if (!strcmp(result, "ok")) C->executed++;
@@ -240,23 +305,28 @@ static void control_finish(plugin_mqtt *n,control_job *j,const char *result,cons
 }
 /* An entry is reserved before routing the write. Keep it until completion and
  * for the retry window afterwards, even if the MQTT transport reconnects. */
-static int control_reserve(plugin_mqtt *n,control_job *j,const cJSON *id)
+static int control_reserve(plugin_mqtt *n,control_job *j,const cJSON *id,int allow_new)
 {
     mqtt_controls *C=n->controls;
     if(!C->recent) C->recent=calloc(CONTROL_RECENT,sizeof(*C->recent));
-    if(!C->recent) return -1;
+    if(!C->recent||!control_store_open(C)) return -1;
     pc_sha256 hash;uint8_t key[32];int string=cJSON_IsString(id);
+    const cJSON *rule=C->rules[j->rule].spec;
+    const char *rule_key=text(rule,"key"), *point=text(rule,"point");
     pc_sha256_init(&hash);
-    pc_sha256_update(&hash,&j->rule,sizeof(j->rule));
+    pc_sha256_update(&hash,rule_key,strlen(rule_key)+1);
+    pc_sha256_update(&hash,point,strlen(point)+1);
     pc_sha256_update(&hash,j->device.id,strlen(j->device.id)+1);
     pc_sha256_update(&hash,&string,sizeof(string));
     if(string) pc_sha256_update(&hash,id->valuestring,strlen(id->valuestring));
     else { double value=id->valuedouble==0?0:id->valuedouble;pc_sha256_update(&hash,&value,sizeof(value)); }
     pc_sha256_final(&hash,key);
-    uint64_t now=(uint64_t)gw_now_ms();unsigned start=((unsigned)key[0]<<8)|key[1];
+    uint64_t now=wall_ms();unsigned start=((unsigned)key[0]<<8)|key[1];
     control_recent *free_slot=NULL;
     for(unsigned i=0;i<CONTROL_RECENT_PROBES;i++) {
-        control_recent *entry=&C->recent[(start+i)%CONTROL_RECENT];
+        unsigned slot=(start+i)%CONTROL_RECENT;
+        if(!control_load_slot(C,slot)) return -1;
+        control_recent *entry=&C->recent[slot];
         if(entry->expires>now) {
             if(!pc_equal(entry->key,key,sizeof(entry->key))) continue;
             if(entry->expires!=UINT64_MAX) control_send_receipt(n,j,&entry->receipt);
@@ -265,9 +335,16 @@ static int control_reserve(plugin_mqtt *n,control_job *j,const cJSON *id)
         if(!free_slot) free_slot=entry;
         if(!entry->expires) break;
     }
+    if(!allow_new) return 1;
     if(!free_slot) return -1;
-    memcpy(free_slot->key,key,sizeof(free_slot->key));free_slot->expires=UINT64_MAX;
-    j->recent=(unsigned)(free_slot-C->recent)+1;return 1;
+    unsigned slot=(unsigned)(free_slot-C->recent);
+    control_recent pending={.expires=now+control_window(rule),
+        .receipt={.wall=now,.value=j->value,.boolean=j->boolean,.result="uncertain",.reason="命令已受理，设备执行结果未确认"}};
+    memcpy(pending.key,key,sizeof(pending.key));
+    if(!control_save_slot(C,slot,&pending)) return -1;
+    *free_slot=pending;free_slot->expires=UINT64_MAX;
+    j->recent=slot+1;
+    return 1;
 }
 /* Packet identifiers can be reused. Match recent content as well as the
  * identifier when suppressing a retransmission without a command ID. */
@@ -501,10 +578,10 @@ static void controls_message(plugin_mqtt *n,const char *topic,pc_span payload,in
         int has_id=(cJSON_IsString(id)&&*id->valuestring)||(cJSON_IsNumber(id)&&isfinite(id->valuedouble));
         if(!has_id&&retransmitted) { if(slot>=0) j->used=0;continue; }
         if (!reject && slot < 0) { reject = "网关同时处理的命令已满"; result = "busy"; }
-        if(!reject&&has_id) {
-            int reserved=control_reserve(n,j,id);
+        if(!missing&&has_id) {
+            int reserved=control_reserve(n,j,id,!reject);
             if(!reserved) { j->used=0;continue; }
-            if(reserved<0) { reject="命令去重记录已满，请稍后再试";result="busy"; }
+            if(reserved<0&&!reject) { reject="命令去重记录已满或无法保存，请稍后再试";result="busy"; }
         }
         if (reject) { control_finish(n, j, result, reject); if (slot >= 0) j->used = 0; continue; }
         /* one write at a time per device: later points of the same device follow the first */

@@ -66,6 +66,9 @@ with tempfile.TemporaryDirectory(prefix='gw-wan-test-') as directory:
             # Detect the fixture capability before starting the code under test.
             ip('route','del','default','via','10.77.0.1','dev','wa0','metric','0')
             print('SKIP policy-table preservation: kernel has no independent table 123',flush=True)
+        backup='10.77.0.254'
+        ip('-n',names[0],'addr','add',backup+'/24','dev','pa0')
+        ip('route','add','default','via',backup,'dev','wa0','proto','static','metric','600')
         log=(temp/'out').open('w+')
         proc=subprocess.Popen([str(ROOT/'tests/device_fixture'),'wan'],stdout=log,stderr=log,
                               env=dict(os.environ,GW_WAN_CONFIG=str(config),GW_MANAGER_LOCK=str(temp/'manager.lock')))
@@ -83,11 +86,16 @@ with tempfile.TemporaryDirectory(prefix='gw-wan-test-') as directory:
             return json.loads(ip('-j','route','show','default'))
         def verify(iface):
             rows=defaults()
-            assert len(rows)==2,rows
+            standby=[r for r in rows if r['gateway']==backup]
+            if keep_backup:
+                assert len(standby)==1 and standby[0]['protocol']=='static' and standby[0]['metric']==600,rows
+            else:
+                assert not standby and len(rows)==2,rows
             assert min(rows,key=lambda r:r.get('metric',0))['dev']==iface,rows
             assert '203.0.113.0/24' in ip('route','show')
             if policy_tables:
                 assert 'default' in ip('route','show','table','123')
+        keep_backup=True
         wait('wa0');verify('wa0')
         print('PASS native ICMP/netlink selects primary; unrelated routes preserved',flush=True)
         ip('netns','exec',names[0],'sysctl','-qw','net.ipv4.icmp_echo_ignore_all=1')
@@ -96,15 +104,27 @@ with tempfile.TemporaryDirectory(prefix='gw-wan-test-') as directory:
         ip('netns','exec',names[0],'sysctl','-qw','net.ipv4.icmp_echo_ignore_all=0')
         wait('wa0');verify('wa0')
         print('PASS automatic failback restores primary without accumulating defaults',flush=True)
+        print('PASS independent static standby gateway survives reconciles, failover and failback',flush=True)
+        keep_backup=False
+        ip('route','del','default','via',backup,'dev','wa0','metric','600')
+        end=time.monotonic()+5
+        while len(defaults())!=2:
+            assert time.monotonic()<end,defaults()
+            time.sleep(.05)
         ip('route','add','default','via','10.77.0.1','dev','wa0','metric','100')
         end=time.monotonic()+5
         while len(defaults())!=2:
             assert time.monotonic()<end,defaults()
             time.sleep(.05)
+        # Add the backup after policy has already taken ownership of the primary.
+        keep_backup=True
+        ip('route','add','default','via',backup,'dev','wa0','proto','static','metric','600')
         config.write_text('target 198.18.0.1\nwa1 p1 100\nwa0 p0 200\n')
         proc.send_signal(signal.SIGHUP)
         wait('wa1');verify('wa1')
-        print('PASS DHCP route renewal reconciled and SIGHUP applies new WAN priority',flush=True)
+        keep_backup=False
+        ip('route','del','default','via',backup,'dev','wa0','metric','600')
+        print('PASS DHCP renewal, priority reload and a later-added static standby retain their next hops',flush=True)
         config.write_text('target 198.18.0.1\nwg0 forbidden 100\n')
         proc.send_signal(signal.SIGHUP)
         time.sleep(.3)

@@ -218,7 +218,11 @@ int lb_assignment(const cJSON *package, const lb_trust *trust, lb_config *config
     int verified = ctx && key && EVP_DigestVerifyInit(ctx, NULL, NULL, NULL, key) == 1 &&
         EVP_DigestVerify(ctx, sig, sizeof(sig), (unsigned char *)canonical, strlen(canonical)) == 1;
     EVP_MD_CTX_free(ctx); EVP_PKEY_free(key); if (!verified || !lb_cidr(v[3])) return -1;
-    lb_config c = *config; char *slash = strchr(v[3], '/'); *slash = 0;
+    /* The native tunnel and the legacy configuration both use a /24. */
+    char *slash = strchr(v[3], '/');
+    if (strcmp(slash, "/24")) return -1;
+    *slash = 0;
+    lb_config c = *config;
     struct in_addr address; if (inet_pton(AF_INET, v[3], &address) != 1 || (ntohl(address.s_addr) >> 22) != 0x191) return -1;
     if (number(v[2], 1, 16382, &c.site) || number(v[9], 0, 3600, &c.keepalive) ||
         copy(c.address, sizeof(c.address), v[3]) || copy(c.hub_key, sizeof(c.hub_key), v[5]) ||

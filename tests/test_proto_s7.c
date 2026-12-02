@@ -41,9 +41,16 @@ int main(void)
     assert(pc_s7_value(m,1)->type==PC_VALUE_I8&&pc_s7_value(m,0)->observed_ms==100&&pc_s7_value(m,0)->timestamp_ms==200);
     response[12]=3;assert(pc_s7_accept(m,1,0,response,size,2,pdu,101,201,&error)==-1&&pc_s7_value(m,0)->revision==1);response[12]=2;
     response[22]=7;assert(pc_s7_accept(m,1,0,response,size,2,pdu,101,201,&error)==-1);response[22]=4;
-    response[28]=0x7f;response[29]=0x80;assert(pc_s7_accept(m,1,0,response,size,2,pdu,101,201,&error)==-1&&pc_s7_value(m,0)->revision==1);
+    response[28]=0x7f;response[29]=0x80;assert(pc_s7_accept(m,1,0,response,size,2,pdu,101,201,&error)==1);
+    assert(pc_s7_value(m,3)->quality==PC_VALUE_BAD&&pc_s7_value(m,3)->revision==2&&pc_s7_value(m,3)->timestamp_ms==201);
+    assert(pc_s7_value(m,0)->quality==PC_VALUE_GOOD&&pc_s7_value(m,0)->revision==2&&pc_s7_value(m,0)->value==0x1234);
     size=reply(response,2,0,values);response[21]=5;response[22]=0;assert(pc_s7_accept(m,1,0,response,size,2,pdu,0,0,&error)==-2&&error==0x10005);
+    assert(pc_s7_value(m,0)->quality==PC_VALUE_BAD&&pc_s7_value(m,0)->revision==3);
+    assert(pc_s7_value(m,4)->revision==0);
     response[17]=0x81;response[18]=4;assert(pc_s7_accept(m,1,0,response,size,2,pdu,0,0,&error)==-2&&error==0x8104);
+    assert(pc_s7_value(m,0)->revision==3);
+    size=reply(response,2,7,values);
+    assert(pc_s7_accept(m,1,0,response,size,2,pdu,102,202,&error)==1&&pc_s7_value(m,3)->quality==PC_VALUE_GOOD);
     size_t indices[]={1,0};double writes[]={-2,65535};
     size=pc_s7_write(m,indices,writes,2,3,pdu,packet,sizeof(packet));assert(size==38&&packet[22]==2&&packet[24]==3&&packet[32]==4&&packet[34]==24&&!memcmp(packet+35,"\xff\xff\xfe",3));
     writes[0]=-129;assert(!pc_s7_write(m,indices,writes,2,3,pdu,packet,sizeof(packet)));writes[0]=-2;indices[1]=1;assert(!pc_s7_write(m,indices,writes,2,3,pdu,packet,sizeof(packet)));

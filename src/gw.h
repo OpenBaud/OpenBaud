@@ -58,8 +58,8 @@ extern int        (*g_wan_internet)(void); /* -1 before a WAN result, 0 offline,
 /* Gateway apps attached to a message (docs/95 §7); they share the GW_HISTORY_REFS_MAX references. */
 #define GW_APP_CONTEXT_MAX 6144
 #define GW_APP_CONTEXT_PREFIX "[GW-AGENT gateway apps v1]\n"
-#define GW_VERSION "0.3.2"
-#define GW_BUILD "0.3.2-20261201"
+#define GW_VERSION "0.3.3"
+#define GW_BUILD "0.3.3-20261202"
 
 /* ── 日志:一行一条,补时间戳,留 systemd journal ── */
 void gw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -114,6 +114,7 @@ void httpd_complete(uint64_t cookie, int status, const char *json);
 /* Linux 事件工具;先屏蔽信号再创建任何 worker,由各自 signalfd 消费。 */
 int       gw_block_signals(void);
 long long gw_now_ms(void);
+uint64_t  gw_wall_ms(void); /* Unix epoch milliseconds for reported timestamps */
 void      gw_wake(int fd);
 void      gw_drain(int fd);
 int       gw_timer_at(int fd, long long deadline_ms); /* 0=取消 */

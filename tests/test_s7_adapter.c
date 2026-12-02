@@ -3,6 +3,8 @@
 #include <stdio.h>
 static long long clock_ms=1000;
 long long gw_now_ms(void) { return clock_ms++; }
+static uint64_t wall_ms=1700000000123ULL;
+uint64_t gw_wall_ms(void) { return wall_ms; }
 typedef struct { cJSON *data;unsigned sends,writes,opens,closes,timer,timer_calls,verified;int reject_send;char error[200];unsigned char frame[487];size_t size; } owner;
 static int open_io(void *o) { ((owner *)o)->opens++;return 1; }
 static void close_io(void *o,int handle) { assert(handle==1);((owner *)o)->closes++; }
@@ -45,12 +47,23 @@ int main(void)
     cJSON *schema=plugin_s7_schema();assert(schema&&get(get(get(schema,"properties"),"remoteTsap"),"advanced"));cJSON_Delete(schema);
     owner o={0};plugin_native_io io={.open=open_io,.close=close_io,.send=send_io,.timer=timer_io,.report=report_io,.status=status_io};plugin_s7 *s=plugin_s7_new(d,c,io,&o,0);assert(s);
     connect_s7(s,&o);read_reply(s,&o,42,1);assert(cJSON_IsTrue(get(o.data,"ok"))&&get(channel(&o),"value")->valuedouble==42&&get(o.data,"negotiatedPdu")->valueint==240);
+    assert(get(channel(&o),"timestampMs")->valuedouble==1700000000123.0);
     cJSON *out=NULL;assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":65536}]}",&out)==400);cJSON_Delete(out);assert(o.writes==0);
     plugin_s7_event(s,4,NULL,0);plugin_s7_event(s,5,NULL,0);unsigned sends=o.sends;unsigned char old[40];size_t n=reply(&o,old,0,42,0);unsigned ref=(unsigned)old[11]*256+old[12];
-    assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":123}]}",&out)==0);cJSON_Delete(out);assert(o.sends==sends&&!strcmp(str(last(&o),"delivery"),"queued"));plugin_s7_event(s,2,old,n);
-    assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":1}]}",&out)==409);cJSON_Delete(out);plugin_s7_event(s,4,NULL,0);assert(o.writes==1&&o.frame[35]==0&&o.frame[36]==123&&((unsigned)o.frame[11]*256+o.frame[12])!=ref);
+    wall_ms=1700000000245ULL;
+    assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":123}]}",&out)==0);cJSON_Delete(out);assert(o.sends==sends&&!strcmp(str(last(&o),"delivery"),"queued"));
+    assert(get(last(&o),"timestampMs")->valuedouble==1700000000245.0);plugin_s7_event(s,2,old,n);
+    assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":1}]}",&out)==409);cJSON_Delete(out);
+    wall_ms=1700000000387ULL;
+    plugin_s7_event(s,4,NULL,0);assert(o.writes==1&&o.frame[35]==0&&o.frame[36]==123&&((unsigned)o.frame[11]*256+o.frame[12])!=ref);
+    assert(get(last(&o),"timestampMs")->valuedouble==1700000000387.0);
+    wall_ms=1700000000488ULL;
     assert(!strcmp(str(last(&o),"delivery"),"pending_response")&&cJSON_IsNull(get(channel(&o),"value")));plugin_s7_event(s,5,NULL,0);unsigned char r[40];n=reply(&o,r,1,0,0);plugin_s7_event(s,2,r,n);assert(!strcmp(str(last(&o),"delivery"),"plc_acknowledged")&&cJSON_IsNull(get(channel(&o),"value")));
-    plugin_s7_event(s,4,NULL,0);read_reply(s,&o,123,0);assert(get(channel(&o),"value")->valuedouble==123);
+    assert(get(last(&o),"timestampMs")->valuedouble==1700000000488.0);
+    assert(get(channel(&o),"writtenAtMs")->valuedouble==1700000000488.0);
+    wall_ms=1700000000599ULL;
+    plugin_s7_event(s,4,NULL,0);read_reply(s,&o,123,0);
+    assert(get(channel(&o),"timestampMs")->valuedouble==1700000000599.0);assert(get(channel(&o),"value")->valuedouble==123);
     assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":456}]}",&out)==0);cJSON_Delete(out);plugin_s7_event(s,4,NULL,0);plugin_s7_event(s,5,NULL,0);plugin_s7_event(s,4,NULL,0);assert(!strcmp(str(last(&o),"delivery"),"uncertain")&&o.closes==1&&o.timer==1000);
     connect_s7(s,&o);read_reply(s,&o,456,0);assert(o.writes==2&&!strcmp(str(last(&o),"delivery"),"uncertain"));
     assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":789}]}",&out)==0);cJSON_Delete(out);plugin_s7_event(s,4,NULL,0);plugin_s7_event(s,5,NULL,0);n=reply(&o,r,1,0,5);plugin_s7_event(s,2,r,n);assert(!strcmp(str(last(&o),"delivery"),"plc_rejected")&&get(last(&o),"plcErrorCode")->valueint==5&&!strcmp(str(last(&o),"plcErrorKind"),"item"));

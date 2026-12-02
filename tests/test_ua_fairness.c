@@ -10,6 +10,7 @@
 
 static long long clock_ms=1000000;
 long long gw_now_ms(void) { return clock_ms; }
+uint64_t gw_wall_ms(void) { struct timespec t;assert(clock_gettime(CLOCK_REALTIME,&t)==0);return (uint64_t)t.tv_sec*1000+(uint64_t)t.tv_nsec/1000000; }
 typedef struct { plugin_ua *server;plugin_work_item *pending;cJSON *data;unsigned blocked; } owner;
 typedef struct { ua_client *client;int fd;uint8_t input[UA_CHUNK_MAX];size_t used; } peer;
 static void timer_io(void *o,unsigned ms) { (void)o;(void)ms; }

@@ -23,12 +23,12 @@
 #define MAX_DEV 16
 
 #define MAX_AP 32
-typedef struct { char path[192], ssid[33]; unsigned flags, wpa, rsn; unsigned char strength; } wifi_ap;
+typedef struct { char ssid[33]; unsigned flags, wpa, rsn; unsigned char strength; } wifi_ap;
 typedef struct {
     char path[192], iface[32], method[24], address[16], gateway[16], ssid[33], security[32], owner[64];
     uint64_t applied_version, revision;
     unsigned type, state, mode, prefix, dns[3];
-    int dns_n, known, ap_count, local4, local6, ignore_dns4, ignore_dns6, manual_dns6, multiple_ipv4, extra_dns4;
+    int dns_n, known, ap_count, enterprise_auth, local4, local6, ignore_dns4, ignore_dns6, manual_dns6, multiple_ipv4, extra_dns4;
     wifi_ap aps[MAX_AP];
 } device_info;
 typedef struct {
@@ -37,8 +37,8 @@ typedef struct {
 } network_config;
 static struct {
     sd_bus *bus; sd_bus_slot *slot;
-    sd_bus_message *applied;
-    int epfd, fd, available, count, index, phase, active, error, guarded, ap_index, published_count;
+    sd_bus_message *applied, *ap_paths;
+    int epfd, fd, available, count, index, phase, active, error, guarded, published_count;
     uint64_t revision, expected_version;
     unsigned expected_state;
     int result_phase, refresh_required, journal_present;
@@ -171,6 +171,30 @@ static int copy_applied_ip(sd_bus_message *out, int ipv4)
 fail:
     return r;
 }
+/* Effective settings omit secrets, so enterprise authentication is read-only.
+ * An ordinary Ethernet link section can be copied verbatim, including MTU. */
+static int copy_ethernet(sd_bus_message *out)
+{
+    sd_bus_message *in = n.applied;
+    if (!in) return 0;
+    int r;
+    TRY(sd_bus_message_rewind(in, 1));
+    TRY(sd_bus_message_enter_container(in, 'a', "{sa{sv}}"));
+    while ((r = sd_bus_message_enter_container(in, 'e', "sa{sv}")) > 0) {
+        const char *name;
+        TRY(sd_bus_message_read(in, "s", &name));
+        if (!strcmp(name, "802-3-ethernet")) {
+            TRY(open_c(out, 'e', "sa{sv}"));
+            TRY(sd_bus_message_append(out, "s", name));
+            TRY(sd_bus_message_copy(out, in, 0));
+            return close_c(out);
+        }
+        TRY(sd_bus_message_skip(in, "a{sv}"));
+        TRY(sd_bus_message_exit_container(in));
+    }
+fail:
+    return r;
+}
 static int connection_data(sd_bus_message *m, int persist)
 {
     int r; char id[64]; snprintf(id, sizeof(id), "gw-setup-%s", n.cfg.iface);
@@ -197,6 +221,7 @@ static int connection_data(sd_bus_message *m, int persist)
             TRY(end_section(m));
         }
     }
+    if (!n.cfg.wifi) TRY(copy_ethernet(m));
     TRY(section(m, "ipv4"));
     TRY(copy_applied_ip(m, 1));
     TRY(entry(m, "method", "s", n.cfg.manual ? "manual" : "auto"));
@@ -456,7 +481,7 @@ static void config_revision(const device_info *d, char out[64])
 { snprintf(out,64,"%s-%" PRIu64,n.epoch,d->revision); }
 static int device_supported(const device_info *d)
 {
-    return !d->multiple_ipv4 && !d->extra_dns4 && !d->manual_dns6 &&
+    return !d->enterprise_auth && !d->multiple_ipv4 && !d->extra_dns4 && !d->manual_dns6 &&
            (!strcmp(d->method,"auto") || !strcmp(d->method,"manual")) &&
            (!d->security[0] || !strcmp(d->security,"wpa-psk"));
 }
@@ -517,6 +542,7 @@ static void read_applied(sd_bus_message *m, device_info *d)
     if (sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0) return;
     while (sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0) {
         const char *section = NULL; sd_bus_message_read(m, "s", &section);
+        if (section && !strcmp(section, "802-1x")) d->enterprise_auth = 1;
         sd_bus_message_enter_container(m, 'a', "{sv}");
         while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
             const char *key = NULL, *v = NULL; sd_bus_message_read(m, "s", &key);
@@ -655,13 +681,28 @@ static void read_ap(sd_bus_message *m, wifi_ap *a)
         sd_bus_message_exit_container(m);
     }
 }
+static void keep_ap(device_info *d, const wifi_ap *ap)
+{
+    if (!ap->ssid[0]) return;
+    int weakest = 0;
+    for (int i = 0; i < d->ap_count; i++) {
+        if (!strcmp(d->aps[i].ssid, ap->ssid)) {
+            if (ap->strength > d->aps[i].strength) d->aps[i] = *ap;
+            return;
+        }
+        if (d->aps[i].strength < d->aps[weakest].strength) weakest = i;
+    }
+    if (d->ap_count < MAX_AP) d->aps[d->ap_count++] = *ap;
+    else if (ap->strength > d->aps[weakest].strength) d->aps[weakest] = *ap;
+}
 static void next_ap(void)
 {
-    device_info *d=&n.devices[n.index];
-    if (n.ap_index < d->ap_count) {
-        n.phase=DEVICE_AP;
-        if (send_method(d->aps[n.ap_index].path, PROP, "GetAll", "s", NM ".AccessPoint") >= 0) return;
+    const char *path;
+    if (n.ap_paths && sd_bus_message_read(n.ap_paths, "o", &path) > 0) {
+        n.phase = DEVICE_AP;
+        if (send_method(path, PROP, "GetAll", "s", NM ".AccessPoint") >= 0) return;
     }
+    n.ap_paths = sd_bus_message_unref(n.ap_paths);
     n.index++; next_device();
 }
 static void inspect_aps(void)
@@ -719,15 +760,17 @@ static int reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
         inspect_aps(); return 0;
     }
     if (n.phase == DEVICE_APS) {
-        device_info *d=&n.devices[n.index]; n.ap_index=0;
-        if (!bad && sd_bus_message_enter_container(m,'a',"o") > 0)
-            while (d->ap_count < MAX_AP && sd_bus_message_read(m,"o",&path)>0)
-                snprintf(d->aps[d->ap_count++].path,sizeof(d->aps[0].path),"%s",path);
+        if (!bad && sd_bus_message_enter_container(m, 'a', "o") > 0)
+            n.ap_paths = sd_bus_message_ref(m);
         next_ap(); return 0;
     }
     if (n.phase == DEVICE_AP) {
-        if (!bad) read_ap(m,&n.devices[n.index].aps[n.ap_index]);
-        n.ap_index++; next_ap(); return 0;
+        if (!bad) {
+            wifi_ap ap = {0};
+            read_ap(m, &ap);
+            keep_ap(&n.devices[n.index], &ap);
+        }
+        next_ap(); return 0;
     }
     if (n.phase == SCAN) { n.phase=IDLE; n.refresh_at=gw_now_ms()+2000; return 0; }
     if(n.phase==CHECK_CURRENT){
@@ -1069,6 +1112,7 @@ long long net_setup_step(void)
         int r = sd_bus_process(n.bus, NULL);
         if (r == 0) break;
         if (r < 0) {
+            n.ap_paths = sd_bus_message_unref(n.ap_paths);
             n.available = 0; n.slot = sd_bus_slot_unref(n.slot);
             n.applied = sd_bus_message_unref(n.applied);
             epoll_ctl(n.epfd, EPOLL_CTL_DEL, n.fd, NULL); sd_bus_close(n.bus); n.bus = sd_bus_unref(n.bus); n.fd = -1;
@@ -1110,6 +1154,7 @@ long long net_setup_step(void)
 }
 void net_setup_close(void)
 {
+    n.ap_paths = sd_bus_message_unref(n.ap_paths);
     n.applied = sd_bus_message_unref(n.applied);
     net_guard_release(NET_GUARD_SETUP);
     n.slot = sd_bus_slot_unref(n.slot);

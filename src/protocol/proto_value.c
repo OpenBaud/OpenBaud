@@ -5,6 +5,14 @@
 
 typedef struct { char key[49]; pc_value value; } entry;
 struct pc_values { size_t count, capacity; uint64_t revision; entry values[]; };
+void pc_value_observe_number(pc_value *v,double sample,uint64_t observed_ms,uint64_t timestamp_ms)
+{
+    v->quality=isfinite(sample)?PC_VALUE_GOOD:PC_VALUE_BAD;
+    if(v->quality==PC_VALUE_GOOD) v->value=sample;
+    v->observed_ms=observed_ms;
+    v->timestamp_ms=timestamp_ms;
+    v->revision++;
+}
 int pc_value_key(const char *key)
 {
     if(!key) return 0;

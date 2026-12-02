@@ -39,13 +39,17 @@ print('{}')
 """
 
 
+def create_registry_cli(home):
+    mock = home / 'registry-cli'
+    mock.write_text(REGISTRY)
+    mock.chmod(0o755)
+    return str(mock)
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix='gw-plugin-lifecycle-') as name:
         home = Path(name)
-        mock = home / 'codex'
-        mock.write_text(REGISTRY)
-        mock.chmod(0o755)
-        os.environ['GW_CODEX_BIN'] = str(mock)
+        os.environ['GW_CODEX_BIN'] = create_registry_cli(home)
         api = Api(ROOT, home, {})
         root = home / 'gateway'
 

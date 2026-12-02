@@ -14,6 +14,7 @@
 #include "plugins.h"
 #include "plugin_files.h"
 #include "web_assets.h"
+#include "api_keys.h"
 #include "uploads.h"
 #include "file_delivery.h"
 #include "disk.h"
@@ -53,7 +54,7 @@
 
 enum { CST_HEAD = 0, CST_BODY, CST_SSE, CST_WAIT, CST_RESP, CST_FILE, CST_DISK };
 enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL };
-enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE };
+enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE, IO_API_KEYS };
 
 typedef struct {
     int fd;
@@ -552,9 +553,8 @@ static int header_has_token(const char *head, size_t headlen)
 }
 
 /* An app's read-only credential in X-GW-Token (header only, never the SSE query). */
-static int header_app_token(const char *head, size_t headlen)
+static int header_readonly_token(const char *head, size_t headlen)
 {
-    if (!disk_apps) return 0;
     const char *p = head, *end = head + headlen;
     while (p < end) {
         const char *nl = memchr(p, '\n', (size_t)(end - p));
@@ -564,7 +564,8 @@ static int header_app_token(const char *head, size_t headlen)
         const char *v = p + 11, *e;
         while (v < end && (*v == ' ' || *v == '\t')) v++;
         for (e = v; e < end && *e != '\r' && *e != '\n'; e++) {}
-        return disk_apps->token(v, (size_t)(e - v));
+        size_t length = (size_t)(e - v);
+        return api_key_matches(v, length) || (disk_apps && disk_apps->token(v, length));
     }
     return 0;
 }
@@ -1225,6 +1226,8 @@ static void io_run(disk_job *job)
         return;
     }
     switch (io->op) {
+    case IO_API_KEYS:
+        job->error = api_keys_action(io->id, req, &io->result); break;
     case IO_GATEWAY_UPDATE:
         job->error = gateway_update(io->id, req, &io->result); break;
     case IO_AUTH: {
@@ -1629,6 +1632,11 @@ static void route_history_get(client *c, int segn, char seg[5][URL_MAX], const c
  */
 static void route_get(client *c, int segn, char seg[5][URL_MAX], const char *qs)
 {
+    if (segn == 3 && !strcmp(seg[0], "api") && !strcmp(seg[1], "settings") && !strcmp(seg[2], "api-keys")) {
+        if (!g_token[0] || c->app_scope) respond_error(c, 403, "需要网关管理员口令");
+        else queue_io(c, IO_API_KEYS, "list", NULL, 0, 0);
+        return;
+    }
     if (segn >= 3 && !strcmp(seg[0], "api") && !strcmp(seg[1], "history")) { route_history_get(c, segn, seg, qs); return; }
     if(segn==2&&!strcmp(seg[0],"api")&&!strcmp(seg[1],"library")){
         cJSON *params=page_params(qs);
@@ -1855,6 +1863,13 @@ static void route_post(client *c, int segn, char seg[5][URL_MAX])
         queue_io(c, segn == 3 ? IO_PLUGIN_MCP : IO_PLUGIN, NULL, body, blen, 0); return;
     }
     if (!strcmp(seg[1], "settings")) {
+        if (segn == 4 && !strcmp(seg[2], "api-keys") &&
+            (!strcmp(seg[3], "create") || !strcmp(seg[3], "revoke"))) {
+            if (!g_token[0] || c->app_scope) respond_error(c, 403, "需要网关管理员口令");
+            else if (blen > 1024) respond_error(c, 413, "请求参数过大");
+            else queue_io(c, IO_API_KEYS, seg[3], body, blen, 0);
+            return;
+        }
         if (segn == 4 && !strcmp(seg[2], "gateway-update") &&
             (!strcmp(seg[3], "check") || !strcmp(seg[3], "install"))) {
             if (blen > 512) { respond_error(c, 413, "Request too large"); return; }
@@ -2071,13 +2086,14 @@ static void process_request(client *c, char *head)
     int admin = header_has_token(head, headlen);
     if (need_auth) {
         int ok = admin || (stream && use_sse_ticket(qs));
-        if (!ok && header_app_token(head, headlen)) ok = c->app_scope = 1;
+        if (!ok && header_readonly_token(head, headlen)) ok = c->app_scope = 1;
         if (!ok) { respond_error(c, 401, "unauthorized"); return; }
         if (c->app_scope && !app_route_allowed(method, segn, seg)) { respond_error(c, 403, "应用凭据只能读取设备数据和设备历史"); return; }
     }
 
     if (!strcmp(method, "GET")) {
         if (segn == 0) serve_static(c, "index.html", "text/html; charset=utf-8");
+        else if (segn == 1 && !strcmp(seg[0], "api-docs.html")) serve_static(c, "api-docs.html", "text/html; charset=utf-8");
         else if (segn == 1 && !strcmp(seg[0], "markdown-it.min.js")) serve_static(c, "markdown-it.min.js", "application/javascript; charset=utf-8");
         else if (segn == 1 && !strcmp(seg[0], "app.js")) serve_static(c, "app.js", "application/javascript; charset=utf-8");
         else if (segn == 1 && !strcmp(seg[0], "setup.js")) serve_static(c, "setup.js", "application/javascript; charset=utf-8");
@@ -2223,6 +2239,7 @@ static int release_thread_related(const char *thread)
 int httpd_init(int port, const char *webroot)
 {
     (void)webroot;
+    api_keys_init();
     memset(CL, 0, sizeof(CL));
     for (int i = 0; i < MAX_CLIENTS; i++) CL[i].fd = -1;
 

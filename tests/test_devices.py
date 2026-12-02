@@ -223,6 +223,22 @@ def main():
             device.close()
     print('PASS registration recovery retries a rejected dial without deactivating the modem')
 
+    device = Device(config='')
+    try:
+        device.wait(lambda s:s.get('registration')=='REGISTERED')
+        automatic='AT+QICSGP=1,1,"","","",0'
+        trial='AT+QICSGP=1,1,"trial.apn","","",0'
+        for settings,command in [('APN=trial.apn\nAUTH=0\n',trial),('',automatic)]:
+            mark=len(device.commands)
+            (device.path/'config').write_text(settings)
+            device.proc.send_signal(signal.SIGHUP)
+            device.wait(lambda s:'AT+CGREG?' in device.commands[mark:] and s.get('registration')=='REGISTERED')
+            cycle=device.commands[mark:]
+            assert cycle.index('AT+CGACT=0,1') < cycle.index(command) < cycle.index('AT+CGACT=1,1'),cycle
+    finally:
+        device.close()
+    print('PASS restoring an automatic APN programs an empty PDP context before redial')
+
     device = Device('change_mode')
     try:
         device.wait(lambda s: s.get('phase') == 'usb_reboot')

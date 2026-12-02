@@ -34,5 +34,5 @@ int ua_server_active(const ua_server *);
 /* Deferred source writes cross the worker boundary as plain typed values.
  * The embedding owner starts IO and returns a status before the reply is sealed. */
 size_t ua_server_take_write(ua_server *,unsigned[UA_POINTS_MAX],double[UA_POINTS_MAX]);
-int ua_server_complete_write(ua_server *,uint32_t,uint64_t,uint64_t);
+int ua_server_complete_write(ua_server *,uint32_t fallback,const uint32_t *codes,size_t count,uint64_t now,uint64_t epoch);
 #endif

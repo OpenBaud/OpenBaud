@@ -58,6 +58,10 @@ def run():
             conn.close()
             return result
 
+        status, headers, body = cached_get("/api-docs.html")
+        assert status == 200 and headers["Content-Type"].startswith("text/html")
+        assert body == (ROOT / "web" / "api-docs.html").read_bytes()
+
         for name in ("app.js", "markdown-it.min.js", "style.css", "style.darkteal.css", "language.en.js", "setup.js", "lanbridge.js", "speech.js", "plugins.js", "plugins.css", "library.js", "library.css", "cards.js", "cards.css", "history.js", "history.css", "apps.js", "apps.css"):
             source = (ROOT / "web" / name).read_bytes()
             status, headers, body = cached_get("/" + name + "?v=regression")

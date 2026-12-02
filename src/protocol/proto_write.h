@@ -7,8 +7,13 @@
 
 #define PC_DEVICE_WRITE_MAX 32u
 enum pc_delivery { PC_DELIVERY_NONE, PC_DELIVERY_QUEUED, PC_DELIVERY_PENDING,
-    PC_DELIVERY_ACKNOWLEDGED, PC_DELIVERY_REJECTED, PC_DELIVERY_UNCERTAIN, PC_DELIVERY_NOT_SENT };
-typedef struct { uint64_t id; enum pc_delivery delivery; unsigned code; } pc_device_write;
+    PC_DELIVERY_ACKNOWLEDGED, PC_DELIVERY_REJECTED, PC_DELIVERY_UNCERTAIN, PC_DELIVERY_NOT_SENT, PC_DELIVERY_PARTIAL };
+typedef struct {
+    uint64_t id; enum pc_delivery delivery; unsigned code;
+    /* Actual OPC UA operation results in request order. Zero count for other protocols or lost replies. */
+    unsigned ua_count;
+    uint32_t ua_codes[PC_DEVICE_WRITE_MAX];
+} pc_device_write;
 typedef struct { const char *instance, *key; double value; unsigned float32; } pc_device_value;
 /* A Float32 wire value may be half an ULP away from its engineering value.
  * Snap an integer device value only within that known representation error. */
@@ -31,6 +36,7 @@ static inline enum pc_delivery pc_delivery_parse(const char *s)
     if(!strcmp(s,"pending_response")) return PC_DELIVERY_PENDING;
     if(!strcmp(s,"plc_acknowledged")||!strcmp(s,"server_acknowledged")) return PC_DELIVERY_ACKNOWLEDGED;
     if(!strcmp(s,"plc_rejected")||!strcmp(s,"server_rejected")) return PC_DELIVERY_REJECTED;
+    if(!strcmp(s,"partially_applied")) return PC_DELIVERY_PARTIAL;
     if(!strcmp(s,"uncertain")) return PC_DELIVERY_UNCERTAIN;
     if(!strcmp(s,"not_sent")) return PC_DELIVERY_NOT_SENT;
     return PC_DELIVERY_NONE;

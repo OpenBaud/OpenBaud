@@ -17,7 +17,8 @@ struct ua_client {
     uint64_t now,epoch,deadline,renew_at,read_at,revision,publish_deadline;unsigned publish_timeout;
     uint32_t next_request,pending,pending_service,publish_request,acknowledge,subscription,last_notification,error;
     uint32_t peer_message_limit,peer_chunk_limit;
-    uint32_t monitors[32],needs_readback;ua_write_status write;unsigned write_points[32];double write_values[32];int reread,initialized,renewing;
+    uint64_t monitor_retry_at;
+    uint32_t missing_monitors,monitor_errors[32],needs_readback;ua_write_status write;unsigned write_points[32];double write_values[32];int reread,initialized,renewing;
 };
 static int fail_client(ua_client *c,uint32_t code)
 {
@@ -116,12 +117,17 @@ static int subscription_request(ua_client *c)
 }
 static int monitors_request(ua_client *c)
 {
-    uint32_t id=request_id(c);ua_writer w=request(c,751,1,id);ua_put32(&w,c->subscription);ua_put32(&w,2);ua_put32(&w,(uint32_t)c->cfg.point_count);
+    uint32_t id=request_id(c);ua_writer w=request(c,751,1,id);ua_put32(&w,c->subscription);ua_put32(&w,2);
+    unsigned missing=0;
+    for(size_t i=0;i<c->cfg.point_count;i++) if(c->missing_monitors&(UINT32_C(1)<<i)) missing++;
+    ua_put32(&w,missing);
     for(size_t i=0;i<c->cfg.point_count;i++) {
+        if(!(c->missing_monitors&(UINT32_C(1)<<i))) continue;
         ua_node_write(&w,c->nodes[i]);ua_put32(&w,13);ua_cstring(&w,NULL);ua_put16(&w,0);ua_cstring(&w,NULL);ua_put32(&w,2);
         ua_put32(&w,(uint32_t)i+1);ua_put_double(&w,c->cfg.interval_ms);ua_null_extension(&w);ua_put32(&w,1);ua_put8(&w,1);
     }
-    c->phase=UA_WAIT_MONITORS;return send_request(c,"MSG",751,id,&w);
+    if(!c->initialized) c->phase=UA_WAIT_MONITORS;
+    return send_request(c,"MSG",751,id,&w);
 }
 static int publish_request_send(ua_client *c)
 {
@@ -177,13 +183,48 @@ static int read_response(ua_client *c,ua_reader *r,uint64_t received_at)
         if(n!=(int)c->cfg.point_count) return fail_client(c,0);
         ua_data_value values[32];for(int i=0;i<n;i++) values[i]=ua_data_read(r);
         if(r->bad) return fail_client(c,0);
-        for(int i=0;i<n;i++) update_value(c,(size_t)i,values[i],1,received_at);
+        for(int i=0;i<n;i++) {
+            if(c->monitor_errors[i]) values[i]=(ua_data_value){.status=c->monitor_errors[i]};
+            update_value(c,(size_t)i,values[i],1,received_at);
+        }
         c->reread=0;
     }
     int diagnostics=count(r,32);for(int i=0;i<diagnostics;i++) ua_skip_diagnostic(r,0);if(!complete(r)) return fail_client(c,0);
     if(c->phase==UA_WAIT_NAMESPACE) return read_request(c,0);
     if(!c->initialized&&c->cfg.subscribe) return subscription_request(c);
     c->initialized=1;c->phase=UA_READY;c->read_at=c->now+c->cfg.interval_ms;return 1;
+}
+static int monitors_response(ua_client *c,ua_reader *r)
+{
+    int n=count(r,32),used=0;
+    uint32_t results[32]={0},requested=c->missing_monitors;
+    for(size_t i=0;i<c->cfg.point_count;i++) {
+        if(!(requested&(UINT32_C(1)<<i))) continue;
+        if(used++>=n) return fail_client(c,0);
+        uint32_t status=ua_u32(r),id=ua_u32(r);
+        double sampling=ua_double(r);
+        uint32_t queue=ua_u32(r);
+        (void)ua_extension_read(r);
+        if(status&UINT32_C(0x80000000)) results[i]=status;
+        else if(!id||!isfinite(sampling)||sampling<0||!queue) return fail_client(c,0);
+    }
+    int diagnostics=count(r,32);
+    for(int i=0;i<diagnostics;i++) ua_skip_diagnostic(r,0);
+    if(used!=n||!complete(r)) return fail_client(c,0);
+    for(size_t i=0;i<c->cfg.point_count;i++) {
+        uint32_t bit=UINT32_C(1)<<i;
+        if(!(requested&bit)) continue;
+        if(!results[i]) c->missing_monitors&=~bit;
+        else if(c->samples[i].status!=results[i]) {
+            c->samples[i].status=results[i];
+            c->revision++;
+        }
+        c->monitor_errors[i]=results[i];
+    }
+    c->monitor_retry_at=c->now+(c->cfg.interval_ms<1000?1000:c->cfg.interval_ms);
+    c->initialized=1;
+    c->phase=UA_READY;
+    return 1;
 }
 static int publish_response_read(ua_client *c,ua_reader *r,uint64_t received_at)
 {
@@ -303,7 +344,7 @@ int ua_client_frame_received(ua_client *c,pc_span frame,uint64_t received_at,uin
        (!strcmp(m.type,"OPN")!=(c->pending_service==446&&!publish))) return fail_client(c,0);
     if(code&&(c->pending_service==527||c->pending_service==533)&&!publish) { c->browse.status=code;c->browse.pending=0;c->pending=c->pending_service=0;c->revision++;return 1; }
     if(code&&c->pending_service==673&&!publish&&service.number==397&&complete(&r)) {
-        c->write.result=UA_WRITE_REJECTED;c->write.at=epoch;for(unsigned i=0;i<c->write.count;i++) c->write.codes[i]=code;
+        c->write.result=UA_WRITE_REJECTED;c->write.has_codes=1;c->write.at=epoch;for(unsigned i=0;i<c->write.count;i++) c->write.codes[i]=code;
         c->pending=c->pending_service=0;c->reread=1;c->revision++;return 1;
     }
     if(code) return fail_client(c,code);
@@ -347,30 +388,39 @@ int ua_client_frame_received(ua_client *c,pc_span frame,uint64_t received_at,uin
         if(!complete(&r)||!c->subscription||!isfinite(interval)||interval<1||interval>60000||!keepalive||lifetime/3<keepalive) return fail_client(c,0);
         double wait=interval*keepalive*2+c->cfg.timeout_ms;if(wait>600000) return fail_client(c,UINT32_C(0x800a0000));
         c->publish_timeout=(unsigned)fmax(10000,wait);
+        c->missing_monitors=UINT32_MAX>>(32-c->cfg.point_count);
         return monitors_request(c);
     }
-    if(pending==751) {
-        if(service.number!=754) return fail_client(c,0);
-        int n=count(&r,32);if(n!=(int)c->cfg.point_count) return fail_client(c,0);
-        for(int i=0;i<n;i++) { uint32_t status=ua_u32(&r);c->monitors[i]=ua_u32(&r);double sampling=ua_double(&r);uint32_t queue=ua_u32(&r);(void)ua_extension_read(&r);if(status||!c->monitors[i]||!isfinite(sampling)||sampling<0||!queue) return fail_client(c,status); }
-        int diagnostics=count(&r,32);for(int i=0;i<diagnostics;i++) ua_skip_diagnostic(&r,0);if(!complete(&r)) return fail_client(c,0);
-        c->initialized=1;c->phase=UA_READY;return 1;
-    }
+    if(pending==751) return service.number==754?monitors_response(c,&r):fail_client(c,0);
     if(pending==673) {
         if(service.number!=676) return fail_client(c,0);
         int n=count(&r,32);if(n!=(int)c->write.count) return fail_client(c,0);
-        uint32_t severity=0;
-        for(int i=0;i<n;i++) { c->write.codes[i]=ua_u32(&r);severity|=c->write.codes[i]&UINT32_C(0xc0000000); }
+        unsigned good=0,bad=0;
+        for(int i=0;i<n;i++) {
+            uint32_t code=ua_u32(&r);c->write.codes[i]=code;
+            if(code&UINT32_C(0x80000000)) bad++;
+            else if(!(code&UINT32_C(0x40000000))) good++;
+        }
         int diagnostics=count(&r,32);for(int i=0;i<diagnostics;i++) ua_skip_diagnostic(&r,0);if(!complete(&r)) return fail_client(c,0);
-        c->write.result=severity&UINT32_C(0x80000000)?UA_WRITE_REJECTED:severity?UA_WRITE_UNCERTAIN:UA_WRITE_ACKNOWLEDGED;
+        c->write.has_codes=1;
+        if(bad==(unsigned)n) c->write.result=UA_WRITE_REJECTED;
+        else if(good==(unsigned)n) c->write.result=UA_WRITE_ACKNOWLEDGED;
+        else if(good&&bad) c->write.result=UA_WRITE_PARTIAL;
+        else c->write.result=UA_WRITE_UNCERTAIN;
         c->write.at=epoch;c->reread=1;c->revision++;return 1;
     }
     return fail_client(c,0);
 }
+unsigned ua_client_node_index(const ua_client *c,unsigned point)
+{
+    for(unsigned i=0;i<point;i++)
+        if(ua_node_equal(c->nodes[i],c->nodes[point])) return i;
+    return point;
+}
 int ua_client_queue_write(ua_client *c,const unsigned *points,const double *values,size_t count_write,uint64_t id,uint64_t epoch)
 {
     if(!c||c->phase!=UA_READY||!points||!values||!count_write||count_write>32||!id||c->write.result==UA_WRITE_QUEUED||c->write.result==UA_WRITE_PENDING) return 0;
-    double raw[32];
+    double raw[32];uint32_t targets=0;
     for(size_t i=0;i<count_write;i++) {
         if(points[i]>=c->cfg.point_count) return 0;
         const ua_client_point *p=c->cfg.points+points[i];
@@ -378,7 +428,9 @@ int ua_client_queue_write(ua_client *c,const unsigned *points,const double *valu
         raw[i]=(values[i]-p->offset)/p->scale;
         if(p->type<10) { double rounded=nearbyint(raw[i]);if(fabs(raw[i]-rounded)<=8*2.2204460492503131e-16*fmax(1,fabs(raw[i]))) raw[i]=rounded; }
         if(!ua_number_valid(p->type,raw[i])) return 0;
-        for(size_t j=0;j<i;j++) if(points[i]==points[j]) return 0;
+        uint32_t bit=UINT32_C(1)<<ua_client_node_index(c,points[i]);
+        if(targets&bit) return 0;
+        targets|=bit;
     }
     c->write=(ua_write_status){.result=UA_WRITE_QUEUED,.id=id,.at=epoch,.count=(unsigned)count_write};
     memcpy(c->write_points,points,count_write*sizeof(*points));memcpy(c->write_values,raw,count_write*sizeof(*raw));c->revision++;return 1;
@@ -406,6 +458,7 @@ int ua_client_tick(ua_client *c,uint64_t now,uint64_t epoch)
     if(!c->pending&&c->write.result==UA_WRITE_QUEUED) return write_request(c);
     if(!c->pending&&c->browse.pending==1) return browse_request_send(c);
     if(!c->pending&&(c->reread||now>=c->session_refresh_at||(!c->cfg.subscribe&&now>=c->read_at))) return read_request(c,0);
+    if(!c->pending&&c->missing_monitors&&now>=c->monitor_retry_at) return monitors_request(c);
     if(c->cfg.subscribe&&!c->publish_request) return publish_request_send(c);
     return 1;
 }

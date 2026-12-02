@@ -32,19 +32,19 @@ typedef struct ua_job {
     uint64_t now,epoch,received_at;int initialize,ok,finished;
     ua_sample snapshot[32];unsigned write_points[32];double write_values[32];size_t write_count;uint64_t write_id;
     int browse_requested,browse_next;char browse_node[224];uint64_t browse_id;
-    int write_reply;uint32_t write_reply_code;
+    int write_reply;pc_device_write reply;
 } ua_job;
 typedef struct {
     int fd,connecting,busy,ready,write_output,closing;uint64_t generation,created,packet_at,output_at,tick_at;
     uint8_t input[UA_CHUNK_MAX],output[UA_OUTPUT_MAX],hello[512];size_t used,framed,length,offset,hello_size;
     uint64_t received_at[UA_RX_FRAMES];unsigned receive_head,receive_count;
     ua_job *state;
-    uint64_t source_write;int write_reply;uint32_t write_reply_code;
+    uint64_t source_write;int write_reply;pc_device_write reply;
 } ua_peer;
 struct plugin_ua {
     ua_config *cfg;plugin_native_io io;void *owner;int epoll,listen,started,stopped,trial;
     ua_peer *peers[UA_PEERS];uint64_t generations[UA_PEERS];
-    ua_sample values[32];ua_write_status write;unsigned write_points[32];double write_values[32];size_t write_count;uint64_t next_write;
+    unsigned node_indices[32];ua_sample values[32];ua_write_status write;unsigned write_points[32];double write_values[32];size_t write_count;uint64_t next_write;
     ua_browse_result browse;int browse_requested,browse_next;char browse_node[224];uint64_t next_browse;
     int command_sent,client_ready;uint64_t reconnect_at,reported_at,reported_rx,reported_tx;unsigned failures,jobs,cursor,schedule_cursor;
     int write_remote;
@@ -267,7 +267,7 @@ static void execute_job(void *value)
     }
     if(cfg->server) {
         ua_server_snapshot(j->server,j->snapshot,cfg->count);
-        j->ok=j->write_reply?ua_server_complete_write(j->server,j->write_reply_code,j->now,j->epoch):j->frame_size?ua_server_frame_received(j->server,(pc_span){j->frame,j->frame_size},j->received_at,j->now,j->epoch):ua_server_tick(j->server,j->now,j->epoch);
+        j->ok=j->write_reply?ua_server_complete_write(j->server,j->reply.code,j->reply.ua_codes,j->reply.ua_count,j->now,j->epoch):j->frame_size?ua_server_frame_received(j->server,(pc_span){j->frame,j->frame_size},j->received_at,j->now,j->epoch):ua_server_tick(j->server,j->now,j->epoch);
         j->write_reply=0;
         if(j->ok&&j->frame_size>=3&&!memcmp(j->frame,"CLO",3)) j->finished=1;
     } else if(!initialized) {
@@ -308,7 +308,7 @@ static void client_lost(plugin_ua *n)
     n->client_ready=0;
     for(size_t i=0;i<n->cfg->count;i++) n->values[i].status=UINT32_C(0x80310000);
     if(n->write.result==UA_WRITE_PENDING||n->write.result==UA_WRITE_QUEUED) {
-        n->write.result=n->command_sent?UA_WRITE_UNCERTAIN:UA_WRITE_NOT_SENT;n->write.at=(uint64_t)time(NULL)*1000;
+        n->write.result=n->command_sent?UA_WRITE_UNCERTAIN:UA_WRITE_NOT_SENT;n->write.at=gw_wall_ms();
     }
     n->write_count=0;
     n->browse_requested=0;if(n->browse.pending) { n->browse.pending=0;n->browse.status=UINT32_C(0x80860000);n->browse.has_more=0; }
@@ -382,9 +382,9 @@ static int submit_peer(plugin_ua *n,unsigned slot,uint64_t now)
         p->state=calloc(1,sizeof(*p->state));if(!p->state) return 0;config_retain(n->cfg);p->state->cfg=n->cfg;p->state->trusted_index=trust;p->state->initialize=1;
         if(n->cfg->server) { memcpy(p->state->hello,p->hello,p->hello_size);p->state->hello_size=p->hello_size; }
     }
-    ua_job *j=p->state;j->now=now;j->epoch=(uint64_t)time(NULL)*1000;j->frame_size=complete_frame?(size_t)length:0;j->received_at=complete_frame?p->received_at[p->receive_head]:now;
+    ua_job *j=p->state;j->now=now;j->epoch=gw_wall_ms();j->frame_size=complete_frame?(size_t)length:0;j->received_at=complete_frame?p->received_at[p->receive_head]:now;
     if(j->frame_size) memcpy(j->frame,p->input,j->frame_size);
-    j->write_reply=p->write_reply;j->write_reply_code=p->write_reply_code;
+    j->write_reply=p->write_reply;if(p->write_reply) j->reply=p->reply;
     if(n->cfg->server) { snapshot_sources(n,j->epoch);memcpy(j->snapshot,n->values,n->cfg->count*sizeof(*n->values)); }
     else if(n->write_count) {
         j->write_count=n->write_count;j->write_id=n->write.id;memcpy(j->write_points,n->write_points,j->write_count*sizeof(*j->write_points));memcpy(j->write_values,n->write_values,j->write_count*sizeof(*j->write_values));
@@ -444,10 +444,10 @@ static cJSON *status(plugin_ua *n)
     cJSON_AddNumberToObject(o,"rxBytes",(double)n->rx);cJSON_AddNumberToObject(o,"txBytes",(double)n->tx);cJSON_AddNumberToObject(o,"rejectedConnections",(double)n->refused);cJSON_AddNumberToObject(o,"errors",(double)n->errors);
     cJSON_AddNumberToObject(o,"timestamp",(double)time(NULL));if(n->error[0]) cJSON_AddStringToObject(o,"error",n->error);
     if(n->write.id) {
-        const char *names[]={"none","queued","pending_response","server_acknowledged","server_rejected","uncertain","not_sent"};cJSON *w=cJSON_AddObjectToObject(o,"lastWrite");
+        const char *names[]={"none","queued","pending_response","server_acknowledged","server_rejected","uncertain","not_sent","partially_applied"};cJSON *w=cJSON_AddObjectToObject(o,"lastWrite");
         cJSON_AddNumberToObject(w,"requestId",(double)n->write.id);cJSON_AddStringToObject(w,"delivery",names[n->write.result]);cJSON_AddNumberToObject(w,"timestampMs",(double)n->write.at);cJSON_AddNumberToObject(w,"points",n->write.count);
         cJSON_AddStringToObject(w,"scope",n->write_remote?"source":n->cfg->server?"local":"device");
-        cJSON *codes=cJSON_AddArrayToObject(w,"statusCodes");for(unsigned i=0;i<n->write.count;i++) cJSON_AddItemToArray(codes,cJSON_CreateNumber(n->write.codes[i]));
+        cJSON *codes=cJSON_AddArrayToObject(w,"statusCodes");for(unsigned i=0;n->write.has_codes&&i<n->write.count;i++) cJSON_AddItemToArray(codes,cJSON_CreateNumber(n->write.codes[i]));
     }
     if(n->browse.id) {
         cJSON *b=cJSON_AddObjectToObject(o,"browse");cJSON_AddNumberToObject(b,"requestId",(double)n->browse.id);cJSON_AddBoolToObject(b,"pending",n->browse.pending!=0);
@@ -482,7 +482,7 @@ plugin_ua *plugin_ua_new(const cJSON *d,const cJSON *cfg,plugin_native_io io,voi
     if(reserved_connections+c->max_connections>128) { config_release(c);return NULL; }
     plugin_ua *n=calloc(1,sizeof(*n));if(!n) { config_release(c);return NULL; }n->cfg=c;n->io=io;n->owner=owner;n->trial=trial;n->epoll=n->listen=-1;
     n->epoll=epoll_create1(EPOLL_CLOEXEC);if(n->epoll<0) { config_release(c);free(n);return NULL; }reserved_connections+=c->max_connections;
-    uint64_t epoch=(uint64_t)time(NULL)*1000,now=(uint64_t)gw_now_ms();
+    uint64_t epoch=gw_wall_ms(),now=(uint64_t)gw_now_ms();
     for(size_t i=0;i<c->count;i++) { n->values[i]=(ua_sample){c->server_points[i].initial,c->server&&!c->server_points[i].external?0:UINT32_C(0x80320000),epoch,now};if(trial&&!c->server) c->client_points[i].writable=0; }
     return n;
 }
@@ -526,12 +526,15 @@ void plugin_ua_complete(plugin_ua *n,plugin_work_item *item)
         if(count) {
             pc_device_value request[32];for(size_t i=0;i<count;i++){binding *b=n->cfg->bindings+indices[i];request[i]=(pc_device_value){b->instance,b->key,numbers[i],n->cfg->server_points[indices[i]].type==10};}
             int code=n->io.write_begin?n->io.write_begin(n->owner,request,count,&p->source_write):10;
-            if(code){p->write_reply=1;p->write_reply_code=code==2?UINT32_C(0x803b0000):code==3?UINT32_C(0x80740000):code==6?UINT32_C(0x80040000):UINT32_C(0x80050000);}
-            else{n->write=(ua_write_status){.id=p->source_write,.result=UA_WRITE_QUEUED,.at=(uint64_t)time(NULL)*1000,.count=(unsigned)count};n->write_remote=1;n->reported_at=0;}
+            if(code){p->write_reply=1;p->reply=(pc_device_write){.code=code==2?UINT32_C(0x803b0000):code==3?UINT32_C(0x80740000):code==6?UINT32_C(0x80040000):UINT32_C(0x80050000)};}
+            else{n->write=(ua_write_status){.id=p->source_write,.result=UA_WRITE_QUEUED,.at=gw_wall_ms(),.count=(unsigned)count};n->write_remote=1;n->reported_at=0;}
         }
     } else {
         observe_client(n,j->client);
-        p->ready=ua_client_state(j->client)==UA_READY;n->client_ready=p->ready;
+        p->ready=ua_client_state(j->client)==UA_READY;
+        if(p->ready && !n->client_ready)
+            for(unsigned i=0;i<n->cfg->count;i++) n->node_indices[i]=ua_client_node_index(j->client,i);
+        n->client_ready=p->ready;
         memcpy(n->values,ua_client_values(j->client),n->cfg->count*sizeof(*n->values));ua_write_status write=ua_client_last_write(j->client);
         if(write.id&&(!n->write.id||write.id==n->write.id)) { n->write=write;n->reported_at=0; }
         const ua_browse_result *browse=ua_client_browse_result(j->client);if(browse&&browse->id&&(!n->browse.id||browse->id==n->browse.id)) n->browse=*browse;
@@ -614,7 +617,7 @@ void plugin_ua_event(plugin_ua *n,int event)
     }
     if(n->io.traffic) n->io.traffic(n->owner,n->rx-n->reported_rx,n->tx-n->reported_tx);
     n->reported_rx=n->rx;n->reported_tx=n->tx;
-    if(now-n->reported_at>=1000) { if(n->cfg->server) snapshot_sources(n,(uint64_t)time(NULL)*1000);report(n); }
+    if(now-n->reported_at>=1000) { if(n->cfg->server) snapshot_sources(n,gw_wall_ms());report(n); }
     n->io.timer(n->owner,10);
 }
 int plugin_ua_fd(const plugin_ua *n) { return n&&!n->stopped?n->epoll:-1; }
@@ -640,7 +643,7 @@ int plugin_ua_call(plugin_ua *n,const char *tool,const cJSON *args,cJSON **out)
     }
     if(strcmp(tool,n->cfg->server?"opcua_set_values":"opcua_write")) return 404;
     if(n->trial||n->stopped||(!n->cfg->server&&!n->client_ready)||n->write.result==UA_WRITE_PENDING||n->write.result==UA_WRITE_QUEUED) { *out=cJSON_Parse("{\"error\":\"当前状态无法接受写请求\"}");return 409; }
-    const cJSON *rows=get(args,"values");int count=cJSON_GetArraySize(rows);unsigned indices[32];double values[32];
+    const cJSON *rows=get(args,"values");int count=cJSON_GetArraySize(rows);unsigned indices[32];double values[32];uint32_t targets=0;
     if(!cJSON_IsArray(rows)||count<1||count>32) goto invalid;
     for(int i=0;i<count;i++) {
         const cJSON *r=cJSON_GetArrayItem(rows,i);int index=-1;const char *key=text(r,"key");double v=number(r,"value",NAN);
@@ -652,11 +655,13 @@ int plugin_ua_call(plugin_ua *n,const char *tool,const cJSON *args,cJSON **out)
             if(!p->writable||!ua_number_valid(p->type,raw)) goto invalid;
             if(cJSON_IsTrue(get(r,"_float32"))&&p->type<10)v=raw*p->scale+p->offset;
         }
-        for(int j=0;j<i;j++) if(indices[j]==(unsigned)index) goto invalid;
+        uint32_t bit=UINT32_C(1)<<(n->cfg->server?(unsigned)index:n->node_indices[index]);
+        if(targets&bit) goto invalid;
+        targets|=bit;
         indices[i]=(unsigned)index;values[i]=v;
     }
-    n->write=(ua_write_status){.result=UA_WRITE_QUEUED,.id=++n->next_write,.at=(uint64_t)time(NULL)*1000,.count=(unsigned)count};n->command_sent=0;n->write_remote=0;
-    if(n->cfg->server) { uint64_t now=(uint64_t)gw_now_ms();for(int i=0;i<count;i++) n->values[indices[i]]=(ua_sample){values[i],0,n->write.at,now};n->write.result=UA_WRITE_ACKNOWLEDGED; }
+    n->write=(ua_write_status){.result=UA_WRITE_QUEUED,.id=++n->next_write,.at=gw_wall_ms(),.count=(unsigned)count};n->command_sent=0;n->write_remote=0;
+    if(n->cfg->server) { uint64_t now=(uint64_t)gw_now_ms();for(int i=0;i<count;i++) n->values[indices[i]]=(ua_sample){values[i],0,n->write.at,now};n->write.result=UA_WRITE_ACKNOWLEDGED;n->write.has_codes=1; }
     else { n->write_count=(size_t)count;memcpy(n->write_points,indices,(size_t)count*sizeof(*indices));memcpy(n->write_values,values,(size_t)count*sizeof(*values)); }
     *out=cJSON_CreateObject();cJSON_AddBoolToObject(*out,"accepted",1);cJSON_AddNumberToObject(*out,"requestId",(double)n->write.id);report(n);n->io.timer(n->owner,1);return 200;
 invalid:*out=cJSON_Parse("{\"error\":\"点位、写权限、数据类型、范围或换算无效；请求未发送\"}");return 400;
@@ -664,19 +669,49 @@ invalid:*out=cJSON_Parse("{\"error\":\"点位、写权限、数据类型、范�
 int plugin_ua_write_status(plugin_ua *n,uint64_t id,pc_device_write *out)
 {
     if(!n||n->cfg->server||!id||n->write.id!=id)return 0;
-    enum pc_delivery map[]={PC_DELIVERY_NONE,PC_DELIVERY_QUEUED,PC_DELIVERY_PENDING,PC_DELIVERY_ACKNOWLEDGED,PC_DELIVERY_REJECTED,PC_DELIVERY_UNCERTAIN,PC_DELIVERY_NOT_SENT};
-    *out=(pc_device_write){id,map[n->write.result],n->write.codes[0]};return 1;
+    static const enum pc_delivery map[]={PC_DELIVERY_NONE,PC_DELIVERY_QUEUED,PC_DELIVERY_PENDING,PC_DELIVERY_ACKNOWLEDGED,PC_DELIVERY_REJECTED,PC_DELIVERY_UNCERTAIN,PC_DELIVERY_NOT_SENT,PC_DELIVERY_PARTIAL};
+    *out=(pc_device_write){.id=id,.delivery=map[n->write.result]};
+    if(n->write.has_codes) {
+        out->ua_count=n->write.count;
+        memcpy(out->ua_codes,n->write.codes,out->ua_count*sizeof(out->ua_codes[0]));
+        for(unsigned i=0;i<out->ua_count;i++) {
+            uint32_t code=out->ua_codes[i];
+            if(code&UINT32_C(0x80000000)) { out->code=code;break; }
+            if(code&UINT32_C(0x40000000)) out->code=code;
+        }
+    }
+    return 1;
 }
 void plugin_ua_cancel_write(plugin_ua *n,uint64_t id)
 { if(n&&!n->cfg->server&&n->write.id==id&&(n->write.result==UA_WRITE_QUEUED||n->write.result==UA_WRITE_PENDING)){if(n->peers[0])close_peer(n,0);else client_lost(n);} }
 void plugin_ua_write_complete(plugin_ua *n,uint64_t id,const pc_device_write *result)
 {
     if(!n||!n->cfg->server||!result)return;
-    n->write=(ua_write_status){.id=id,.result=result->delivery==PC_DELIVERY_ACKNOWLEDGED?UA_WRITE_ACKNOWLEDGED:result->delivery==PC_DELIVERY_REJECTED?UA_WRITE_REJECTED:result->delivery==PC_DELIVERY_NOT_SENT?UA_WRITE_NOT_SENT:UA_WRITE_UNCERTAIN,.at=(uint64_t)time(NULL)*1000};
-    n->write_remote=1;n->reported_at=0;n->io.timer(n->owner,1);
+    /* A client may disconnect while the source is completing its write. */
+    if(n->write_remote && n->write.id==id) {
+        n->write.at=gw_wall_ms();
+        switch(result->delivery) {
+        case PC_DELIVERY_ACKNOWLEDGED: n->write.result=UA_WRITE_ACKNOWLEDGED;break;
+        case PC_DELIVERY_PARTIAL: n->write.result=UA_WRITE_PARTIAL;break;
+        case PC_DELIVERY_REJECTED: n->write.result=UA_WRITE_REJECTED;break;
+        case PC_DELIVERY_NOT_SENT: n->write.result=UA_WRITE_NOT_SENT;break;
+        default: n->write.result=UA_WRITE_UNCERTAIN;break;
+        }
+        if(result->ua_count==n->write.count) {
+            memcpy(n->write.codes,result->ua_codes,result->ua_count*sizeof(result->ua_codes[0]));
+            n->write.has_codes=1;
+        }
+        n->reported_at=0;
+    }
     for(unsigned i=0;i<UA_PEERS;i++) {
-        ua_peer *p=n->peers[i];if(!p||p->source_write!=id)continue;
-        p->source_write=0;p->write_reply=1;p->write_reply_code=result->delivery==PC_DELIVERY_ACKNOWLEDGED?0:UINT32_C(0x80050000);p->tick_at=0;
+        ua_peer *p=n->peers[i];
+        if(!p||p->source_write!=id) continue;
+        p->source_write=0;
+        p->write_reply=1;
+        p->reply=*result;
+        p->reply.code=result->delivery==PC_DELIVERY_ACKNOWLEDGED?0:UINT32_C(0x80050000);
+        p->tick_at=0;
+        n->io.timer(n->owner,1);
         return;
     }
 }

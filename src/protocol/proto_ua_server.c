@@ -20,7 +20,7 @@
 #define BAD_MONITOR BAD(0x80420000)
 #define BAD_SEQUENCE BAD(0x807a0000)
 typedef struct { int used;uint32_t request,handle;uint64_t deadline;size_t ack_count;uint32_t ack_results[64]; } publish_request;
-typedef struct { int used;uint32_t id,handle;unsigned point,mode,trigger;double deadband;int discard,pending;ua_sample sample,last; } monitor;
+typedef struct { int used;uint32_t id,handle;unsigned point,mode,trigger,timestamps;double deadband;int pending;ua_sample sample,last; } monitor;
 typedef struct { uint32_t sequence;size_t size;uint8_t bytes[2048]; } retained;
 struct ua_server {
     ua_server_config cfg;ua_secure *secure;ua_assembly assembly;
@@ -30,7 +30,8 @@ struct ua_server {
     uint32_t peer_message_limit,peer_chunk_limit;
     uint8_t auth[32],nonce[32],client_nonce[32],server_nonce[32];
     double session_timeout;uint64_t last_service,now,epoch,started;
-    int sub,publishing;double interval;unsigned lifetime,keepalive,quiet,unavailable;
+    int sub,publishing;double interval;unsigned lifetime,keepalive,quiet,unavailable,publish_cursor;
+    uint32_t notification_limit;int more_notifications;
     uint64_t next_publish;uint32_t notification_sequence,next_monitor;
     monitor monitors[UA_POINTS_MAX];publish_request publishes[4];retained history[8];
     int continuation;uint8_t continuation_token[16],browse_text[192];ua_node browse_node;uint32_t browse_offset,browse_max;
@@ -221,19 +222,19 @@ static int write_service(ua_server *s,ua_reader *r)
     }
     s->write_pending=1;
     if(s->write_count)return 1;
-    return ua_server_complete_write(s,0,s->now,s->epoch);
+    return ua_server_complete_write(s,0,NULL,0,s->now,s->epoch);
 }
 size_t ua_server_take_write(ua_server *s,unsigned indices[UA_POINTS_MAX],double values[UA_POINTS_MAX])
 {
     if(!s||!s->write_pending||s->write_taken||!s->write_count)return 0;
     s->write_taken=1;memcpy(indices,s->write_indices,s->write_count*sizeof(*indices));memcpy(values,s->write_values,s->write_count*sizeof(*values));return s->write_count;
 }
-int ua_server_complete_write(ua_server *s,uint32_t status,uint64_t now,uint64_t epoch)
+int ua_server_complete_write(ua_server *s,uint32_t fallback,const uint32_t *codes,size_t count,uint64_t now,uint64_t epoch)
 {
-    if(!s||!s->write_pending)return 0;
+    if(!s||!s->write_pending||(count&&(!codes||count!=s->write_count))) return 0;
     uint32_t request=s->request,handle=s->handle;s->request=s->write_request;s->handle=s->write_handle;s->now=now;s->epoch=epoch;
     ua_writer w=ua_write(s->body,sizeof(s->body));ua_node_write(&w,ua_numeric(0,676));response_header(s,&w,0);ua_put32(&w,s->write_size);
-    for(unsigned i=0;i<s->write_count;i++)s->write_codes[i]=status;
+    for(unsigned i=0;i<s->write_count;i++) s->write_codes[i]=count?codes[i]:fallback;
     for(unsigned i=0;i<s->write_size;i++)ua_put32(&w,s->write_codes[i]);
     ua_put32(&w,0);int ok=emit(s,"MSG",&w);s->request=request;s->handle=handle;s->write_pending=0;s->write_count=0;return ok;
 }
@@ -292,7 +293,7 @@ static int browse_service(ua_server *s,ua_reader *r,int next)
     ua_put32(&w,0);return emit(s,"MSG",&w);
 }
 static void clear_subscription(ua_server *s)
-{ s->sub=0;memset(s->monitors,0,sizeof(s->monitors));memset(s->history,0,sizeof(s->history)); }
+{ s->sub=0;s->more_notifications=0;s->publish_cursor=0;memset(s->monitors,0,sizeof(s->monitors));memset(s->history,0,sizeof(s->history)); }
 static void subscription_parameters(ua_server *s,double interval,uint32_t lifetime,uint32_t keepalive)
 {
     if(!isfinite(interval)||interval<100) interval=100;
@@ -307,11 +308,11 @@ static int subscription_service(ua_server *s,ua_reader *r,unsigned service)
 {
     ua_writer w=ua_write(s->body,sizeof(s->body));
     if(service==787||service==793) {
-        uint32_t id=service==793?ua_u32(r):1;double interval=ua_double(r);uint32_t lifetime=ua_u32(r),keepalive=ua_u32(r);(void)ua_u32(r);
+        uint32_t id=service==793?ua_u32(r):1;double interval=ua_double(r);uint32_t lifetime=ua_u32(r),keepalive=ua_u32(r),limit=ua_u32(r);
         unsigned enabled=service==787?ua_u8(r):s->publishing;(void)ua_u8(r);
         if(!finish(r)||!isfinite(interval)) return fault(s,BAD_DECODING);
         if((service==787&&s->sub)||(service==793&&(!s->sub||id!=1))) return fault(s,service==787?BAD(0x80770000):BAD_SUB);
-        subscription_parameters(s,interval,lifetime,keepalive);s->sub=1;s->publishing=enabled!=0;
+        subscription_parameters(s,interval,lifetime,keepalive);s->notification_limit=limit;s->sub=1;s->publishing=enabled!=0;
         ua_node_write(&w,ua_numeric(0,service==787?790:796));response_header(s,&w,0);if(service==787) ua_put32(&w,1);
         ua_put_double(&w,s->interval);ua_put32(&w,s->lifetime);ua_put32(&w,s->keepalive);
     } else {
@@ -355,7 +356,7 @@ static int monitoring_service(ua_server *s,ua_reader *r,unsigned service)
             ua_put32(&w,code);
             if(service==751) { if(!code) id=++s->next_monitor;ua_put32(&w,code?0:id); }
             ua_put_double(&w,s->interval);ua_put32(&w,1);ua_null_extension(&w);
-            if(!code) { monitor *m=staged+index;m->used=1;m->id=id;m->handle=handle;m->mode=requested_mode;m->trigger=trigger;m->deadband=deadband;m->discard=(int)discard;m->pending=1;m->sample=s->samples[m->point]; }
+            if(!code) { monitor *m=staged+index;m->used=1;m->id=id;m->handle=handle;if(service==751) m->mode=requested_mode;m->trigger=trigger;m->deadband=deadband;m->timestamps=ts;m->pending=1;m->sample=s->samples[m->point]; }
         } else {
             ua_put32(&w,code);if(!code) { if(service==781) memset(staged+index,0,sizeof(*staged));else staged[index].mode=mode; }
         }
@@ -370,21 +371,28 @@ static int publish_response(ua_server *s,publish_request *pending,int notify)
     ua_node_write(&w,ua_numeric(0,829));response_header(s,&w,0);ua_put32(&w,1);
     uint32_t seq=s->notification_sequence?s->notification_sequence:1;unsigned monitors=0;
     for(unsigned i=0;i<32;i++) if(s->monitors[i].used&&s->monitors[i].mode==2&&s->monitors[i].pending) monitors++;
+    unsigned send_count=monitors;
+    if(s->notification_limit && send_count>s->notification_limit) send_count=s->notification_limit;
+    s->more_notifications=notify && send_count<monitors;
     if(notify&&monitors) {
         retained *h=s->history+(seq%8);h->sequence=seq;ua_writer n=ua_write(h->bytes,sizeof(h->bytes));
         ua_put32(&n,seq);ua_put64(&n,(uint64_t)ua_datetime(s->epoch));ua_put32(&n,1);ua_node_write(&n,ua_numeric(0,811));ua_put8(&n,1);size_t length_at=n.at;ua_put32(&n,0);size_t begin=n.at;
-        ua_put32(&n,monitors);
-        for(unsigned i=0;i<32;i++) {
+        ua_put32(&n,send_count);
+        unsigned first=s->publish_cursor;
+        for(unsigned step=0;step<UA_POINTS_MAX && send_count;step++) {
+            unsigned i=(first+step)%UA_POINTS_MAX;
             monitor *m=s->monitors+i;if(!m->used||m->mode!=2||!m->pending) continue;
+            s->publish_cursor=(i+1)%UA_POINTS_MAX;
+            send_count--;
             ua_put32(&n,m->handle);ua_sample save=s->samples[m->point];s->samples[m->point]=m->sample;
-            attribute(s,&n,point_node(s,m->point),13,(pc_span){NULL,0},2);s->samples[m->point]=save;m->pending=0;m->last=m->sample;
+            attribute(s,&n,point_node(s,m->point),13,(pc_span){NULL,0},m->timestamps);s->samples[m->point]=save;m->pending=0;m->last=m->sample;
         }
         ua_put32(&n,0);ua_writer length=ua_write(n.p+length_at,4);ua_put32(&length,(uint32_t)(n.at-begin));if(n.bad) return 0;
         h->size=n.at;s->notification_sequence=seq==UINT32_MAX?1:seq+1;
     }
     unsigned available=0;for(unsigned i=0;i<8;i++) if(s->history[i].size) available++;
     ua_put32(&w,available);for(unsigned i=0;i<8;i++) if(s->history[i].size) ua_put32(&w,s->history[i].sequence);
-    ua_put8(&w,0);
+    ua_put8(&w,(uint8_t)s->more_notifications);
     if(notify&&monitors) { retained *h=find_notification(s,seq);ua_bytes(&w,h->bytes,h->size); }
     else { ua_put32(&w,seq);ua_put64(&w,(uint64_t)ua_datetime(s->epoch));ua_put32(&w,0); }
     ua_put32(&w,(uint32_t)pending->ack_count);for(size_t i=0;i<pending->ack_count;i++) ua_put32(&w,pending->ack_results[i]);ua_put32(&w,0);
@@ -542,16 +550,22 @@ int ua_server_tick(ua_server *s,uint64_t now,uint64_t epoch)
     if(s->created&&now-s->last_service>(uint64_t)s->session_timeout) {
         s->created=s->activated=0;clear_subscription(s);memset(s->publishes,0,sizeof(s->publishes));pc_wipe(s->auth,sizeof(s->auth));
     }
-    if(!s->sub||!s->activated||now<s->next_publish) return 1;
+    if(!s->sub||!s->activated) return 1;
+    publish_request *p=NULL;
+    for(unsigned i=0;i<4;i++) if(s->publishes[i].used&&(!p||s->publishes[i].deadline<p->deadline)) p=s->publishes+i;
+    if(now<s->next_publish) {
+        if(p && s->publishing && s->more_notifications) return publish_response(s,p,1);
+        return 1;
+    }
     s->next_publish=now+(uint64_t)s->interval;
     /* Monitored items sample even while the client has no Publish request queued. */
     for(unsigned i=0;i<32;i++) {
         monitor *m=s->monitors+i;if(!m->used||!m->mode) continue;ua_sample value=s->samples[m->point];
-        int change=value.status!=m->last.status||(m->trigger>=1&&fabs(value.value-m->last.value)>m->deadband)||(m->trigger==2&&value.source_ms!=m->last.source_ms);
-        if(change&&(!m->pending||m->discard)) { m->sample=value;m->pending=1; }
+        const ua_sample *previous=m->pending?&m->sample:&m->last;
+        int change=value.status!=previous->status||(m->trigger>=1&&fabs(value.value-previous->value)>m->deadband)||
+                   (m->trigger==2&&value.source_ms!=previous->source_ms);
+        if(change) { m->sample=value;m->pending=1; }
     }
-    publish_request *p=NULL;
-    for(unsigned i=0;i<4;i++) if(s->publishes[i].used&&(!p||s->publishes[i].deadline<p->deadline)) p=s->publishes+i;
     if(!p) { if(++s->unavailable>=s->lifetime) clear_subscription(s);return 1; }
     s->unavailable=0;
     int notify=0;for(unsigned i=0;i<32;i++) if(s->monitors[i].used&&s->monitors[i].mode==2&&s->monitors[i].pending) notify=1;

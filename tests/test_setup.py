@@ -103,7 +103,7 @@ with tempfile.TemporaryDirectory(prefix='gw-setup-test-') as tmp:
         assert wifi['current']['known'] and wifi['current']['method']=='auto'
         assert len(wifi['networks'])==2 and all(a['supported'] for a in wifi['networks']),wifi
         assert wifi['networks'][0]['ssid']=='Fixture Wi-Fi' and not wifi['networks'][0]['open']
-        assert wifi['networks'][1]['open'] and wifi['networks'][0]['strength']==81
+        assert wifi['networks'][1]['open'] and wifi['networks'][1]['strength']==95 and wifi['networks'][0]['strength']==81
         assert 'password' not in json.dumps(snapshot()['network'])
         assert request('/api/settings/network/refresh',{'interface':'wlan0'})[0]==200
         until(lambda:'scan' in json.loads(nm_log.read_text())['events'])
@@ -164,6 +164,16 @@ with tempfile.TemporaryDirectory(prefix='gw-setup-test-') as tmp:
         assert request('/api/settings/network/apply',external)[0]==200
         until(lambda:snapshot()['network']['phase']=='error' and '配置已变化' in snapshot()['network']['message'])
         assert nm_state()['events'].count('checkpoint')==count
+
+        network_faults(enterprise=True)
+        app.terminate();app.wait(timeout=6)
+        app=launch()
+        until(lambda:snapshot()['network']['devices'])
+        current=snapshot()['network']['devices'][0]['current']
+        assert current['known'] and not current['supported'],current
+        assert apply(body)[0]==409
+        assert nm_state()['events'].count('checkpoint')==count
+        print('PASS 802.1X is read-only before trial; ordinary Ethernet MTU survives trial and save',flush=True)
 
         network_faults(multiAddress=True)
         app.terminate();app.wait(timeout=6)

@@ -9,6 +9,7 @@ struct plugin_s7 {
     size_t batch,used,assembled,write_size,write_count;
     unsigned char input[PC_S7_FRAME],reassembled[PC_S7_FRAME],write_packet[PC_S7_FRAME];size_t write_indices[PC_S7_POINTS];
     char names[PC_S7_POINTS][97],units[PC_S7_POINTS][33],devices[PC_S7_POINTS][32],error[160],delivery[32];
+    unsigned cycle_code, bad_points;
     uint32_t observed_this_cycle;
     uint64_t reads,writes,errors,cycles,request_id,written_at,reported_at,seen[PC_S7_POINTS];
 };
@@ -85,7 +86,7 @@ static cJSON *status(plugin_s7 *s)
 {
     uint64_t now=(uint64_t)gw_now_ms();cJSON *o=cJSON_CreateObject();
     cJSON_AddStringToObject(o,"protocol","siemens-s7");cJSON_AddBoolToObject(o,"ok",s->ready&&!s->error[0]);
-    cJSON_AddStringToObject(o,"state",s->stopped?"stopped":s->error[0]?"reconnecting":s->ready?"connected":"connecting");
+    cJSON_AddStringToObject(o,"state",s->stopped?"stopped":s->ready?"connected":s->error[0]?"reconnecting":"connecting");
     cJSON_AddNumberToObject(o,"timestamp",(double)time(NULL));cJSON_AddNumberToObject(o,"readRequests",(double)s->reads);cJSON_AddNumberToObject(o,"writeRequests",(double)s->writes);
     cJSON_AddNumberToObject(o,"errors",(double)s->errors);cJSON_AddNumberToObject(o,"cycles",(double)s->cycles);cJSON_AddNumberToObject(o,"readBatches",(double)pc_s7_batches(s->core));cJSON_AddNumberToObject(o,"plcErrorCode",s->end_code&65535);cJSON_AddStringToObject(o,"plcErrorKind",s->end_code>65535?"item":"header");cJSON_AddNumberToObject(o,"negotiatedPdu",s->pdu);
     if(*s->error) cJSON_AddStringToObject(o,"error",s->error);
@@ -104,7 +105,7 @@ static cJSON *status(plugin_s7 *s)
 static void report(plugin_s7 *s) { s->io.report(s->owner,status(s),s->trial);s->reported_at=(uint64_t)gw_now_ms(); }
 static void disconnect(plugin_s7 *s) { if(s->handle>0) s->io.close(s->owner,s->handle);s->handle=0;s->used=0;s->assembled=0;s->pdu=0; }
 static void write_state(plugin_s7 *s,const char *delivery,enum pc_value_write result)
-{ snprintf(s->delivery,sizeof(s->delivery),"%s",delivery);s->written_at=(uint64_t)time(NULL)*1000;pc_s7_write_state(s->core,s->write_indices,s->write_count,result,s->written_at); }
+{ snprintf(s->delivery,sizeof(s->delivery),"%s",delivery);s->written_at=gw_wall_ms();pc_s7_write_state(s->core,s->write_indices,s->write_count,result,s->written_at); }
 /* Report each accepted batch immediately. A later failure affects the remaining points. */
 static void observe(plugin_s7 *s,int failed)
 {
@@ -124,6 +125,46 @@ static void observe(plugin_s7 *s,int failed)
         s->seen[i]=v->revision;
     }
     if(count) s->io.observe(s->owner,rows,count);
+}
+static int write_target_bad(plugin_s7 *s,const size_t *indices,size_t count)
+{
+    for(size_t i=0;i<count;i++)
+        if(pc_s7_value(s->core,indices[i])->quality==PC_VALUE_BAD) return 1;
+    return 0;
+}
+static void finish_batch(plugin_s7 *s,unsigned code)
+{
+    if(code && !s->cycle_code) s->cycle_code=code;
+    observe(s,0);
+    if(++s->batch < pc_s7_batches(s->core)) {
+        s->stage=DELAY_READ;
+        s->io.timer(s->owner,1);
+        return;
+    }
+    s->bad_points=0;
+    for(size_t i=0;i<pc_s7_count(s->core);i++)
+        if(pc_s7_value(s->core,i)->quality==PC_VALUE_BAD) s->bad_points++;
+    s->end_code=s->cycle_code;
+    if(s->end_code)
+        snprintf(s->error,sizeof(s->error),"S7 本轮有 %u 个无效点位，PLC 返回错误码 0x%04X",s->bad_points,s->end_code&65535);
+    else if(s->bad_points)
+        snprintf(s->error,sizeof(s->error),"S7 本轮有 %u 个点位的采样值无效",s->bad_points);
+    else s->error[0]=0;
+    if(s->bad_points) {
+        s->errors++;
+        if(s->write_pending && write_target_bad(s,s->write_indices,s->write_count)) {
+            write_state(s,"not_sent",PC_WRITE_NONE);
+            s->write_pending=0;
+        }
+    }
+    s->cycles++;
+    s->ready=1;
+    s->failures=0;
+    s->observed_this_cycle=0;
+    s->stage=IDLE;
+    s->io.status(s->owner,s->error);
+    report(s);
+    s->io.timer(s->owner,s->write_pending?1:s->poll_ms);
 }
 static void problem(plugin_s7 *s,const char *why)
 {
@@ -163,18 +204,19 @@ static void receive_frame(plugin_s7 *s)
     if(!(p[6]&128)) return;
     n=s->assembled+7;p=s->reassembled;s->assembled=0;p[0]=3;p[1]=0;p[2]=(unsigned char)(n>>8);p[3]=(unsigned char)n;p[4]=2;p[5]=0xf0;p[6]=0x80;
     unsigned error=0;int writing=s->stage==WAIT_WRITE;
-    int accepted=s->stage==WAIT_SETUP?pc_s7_negotiated(p,n,s->expected,&s->pdu,&error):pc_s7_accept(s->core,s->batch,writing,p,n,s->expected,s->pdu,(uint64_t)gw_now_ms(),(uint64_t)time(NULL)*1000,&error);
-    s->end_code=error;
+    int accepted=s->stage==WAIT_SETUP?pc_s7_negotiated(p,n,s->expected,&s->pdu,&error):pc_s7_accept(s->core,s->batch,writing,p,n,s->expected,s->pdu,(uint64_t)gw_now_ms(),gw_wall_ms(),&error);
+    if(s->stage==WAIT_READ && (accepted==1 || (accepted==-2 && error>65535))) {
+        finish_batch(s,error);
+        return;
+    }
+    if(accepted!=1) s->end_code=error;
     if(accepted==-2) {
         if(writing) { s->write_end_code=error;write_state(s,"plc_rejected",PC_WRITE_REJECTED);s->write_pending=0; }
         char why[160];snprintf(why,sizeof(why),"S7 PLC 返回%s错误 0x%04X，请核对绝对地址、PUT/GET 权限及 DB 访问设置",error>65535?"项目":"头部",error&65535);problem(s,why);return;
     }
     if(accepted!=1) { problem(s,"S7 应答编号、功能、长度或数据无效");return; }
     if(s->stage==WAIT_SETUP) { s->batch=0;send_read(s);return; }
-    if(writing) { write_state(s,"plc_acknowledged",PC_WRITE_ACKNOWLEDGED);s->write_pending=0;s->stage=IDLE;report(s);s->io.timer(s->owner,1);return; }
-    observe(s,0);
-    if(++s->batch<pc_s7_batches(s->core)) { s->stage=DELAY_READ;s->io.timer(s->owner,1);return; }
-    s->cycles++;s->ready=1;s->failures=0;s->error[0]=0;s->observed_this_cycle=0;s->io.status(s->owner,"");s->stage=IDLE;report(s);s->io.timer(s->owner,s->write_pending?1:s->poll_ms);
+    write_state(s,"plc_acknowledged",PC_WRITE_ACKNOWLEDGED);s->write_pending=0;s->stage=IDLE;report(s);s->io.timer(s->owner,1);
 }
 plugin_s7 *plugin_s7_new(const cJSON *d,const cJSON *c,plugin_native_io io,void *owner,int trial)
 {
@@ -198,7 +240,7 @@ void plugin_s7_event(plugin_s7 *s,int event,const void *data,size_t length)
             s->stage=SEND_WRITE;s->used=s->assembled=0;write_state(s,"pending_response",PC_WRITE_UNCERTAIN);
             s->writes++;report(s);s->io.timer(s->owner,s->timeout);return;
         }
-        s->batch=0;s->used=s->assembled=0;s->end_code=0;
+        s->batch=0;s->used=s->assembled=0;s->end_code=s->cycle_code=0;
         if(s->handle>0) send_read(s);
         else { s->stage=CONNECTING;s->handle=s->io.open(s->owner);if(s->handle<=0) problem(s,"S7 TCP 连接失败，请检查 IP、端口及 PLC 连接资源");else s->io.timer(s->owner,s->timeout); }
     } else if(event==1&&s->stage==CONNECTING) {
@@ -222,7 +264,7 @@ void plugin_s7_event(plugin_s7 *s,int event,const void *data,size_t length)
             memcpy(s->input+s->used,p,take);s->used+=take;p+=take;length-=take;
             total=pc_s7_frame_length(s->input,s->used);
             if(total<0) { problem(s,"S7 TPKT 版本或长度无效");return; }
-            if(total>0&&s->used==(size_t)total) { receive_frame(s);if(s->error[0]&&s->stage==IDLE) return; }
+            if(total>0&&s->used==(size_t)total) { receive_frame(s);if(s->handle<=0) return; }
         }
     }
 }
@@ -231,7 +273,7 @@ int plugin_s7_call(plugin_s7 *s,const char *tool,const cJSON *args,cJSON **out)
     if(!strcmp(tool,"read_status")) { *out=status(s);return 0; }
     if(strcmp(tool,"s7_write")) return 404;
     *out=cJSON_CreateObject();
-    if(s->trial||!s->ready||s->handle<=0||s->write_pending||s->stopped) { cJSON_AddStringToObject(*out,"error","S7 连接尚未就绪，或已有写请求；请先查看设备状态");return 409; }
+    if(s->trial||!s->ready||s->bad_points==pc_s7_count(s->core)||s->handle<=0||s->write_pending||s->stopped) { cJSON_AddStringToObject(*out,"error","S7 连接尚未就绪，或已有写请求；请先查看设备状态");return 409; }
     const cJSON *rows=get(args,"values");int count=cJSON_GetArraySize(rows);size_t indices[PC_S7_POINTS];double values[PC_S7_POINTS];unsigned char packet[PC_S7_FRAME];
     if(!cJSON_IsArray(rows)||count<1||count>(int)PC_S7_POINTS) goto invalid;
     for(int i=0;i<count;i++) {
@@ -243,7 +285,11 @@ int plugin_s7_call(plugin_s7 *s,const char *tool,const cJSON *args,cJSON **out)
         if(cJSON_IsTrue(get(r,"_float32"))&&p->type!=PC_VALUE_F32&&p->type!=PC_VALUE_BOOL)values[i]=pc_write_raw(values[i],p->scale,p->offset,1)*p->scale+p->offset;
     }
     size_t n=pc_s7_write(s->core,indices,values,(size_t)count,1,s->pdu,packet,sizeof(packet));if(!n) goto invalid;
-    memcpy(s->write_indices,indices,(size_t)count*sizeof(*indices));memcpy(s->write_packet,packet,n);s->write_size=n;s->write_count=(size_t)count;s->request_id++;s->write_pending=1;s->written_at=(uint64_t)time(NULL)*1000;
+    if(write_target_bad(s,indices,(size_t)count)) {
+        cJSON_AddStringToObject(*out,"error","目标点位采集无效，请在恢复后重试");
+        return 409;
+    }
+    memcpy(s->write_indices,indices,(size_t)count*sizeof(*indices));memcpy(s->write_packet,packet,n);s->write_size=n;s->write_count=(size_t)count;s->request_id++;s->write_pending=1;s->written_at=gw_wall_ms();
     s->write_end_code=0;snprintf(s->delivery,sizeof(s->delivery),"queued");report(s);if(s->stage==IDLE) s->io.timer(s->owner,1);
     cJSON_AddBoolToObject(*out,"accepted",1);cJSON_AddStringToObject(*out,"delivery","queued");cJSON_AddNumberToObject(*out,"requestId",(double)s->request_id);return 0;
 invalid:
@@ -256,6 +302,6 @@ int plugin_s7_stop(plugin_s7 *s)
 }
 void plugin_s7_free(plugin_s7 *s) { if(s) { disconnect(s);pc_s7_free(s->core);free(s); } }
 int plugin_s7_write_status(plugin_s7 *s,uint64_t id,pc_device_write *out)
-{ if(!s||!id||s->request_id!=id)return 0;*out=(pc_device_write){id,pc_delivery_parse(s->delivery),s->write_end_code};return 1; }
+{ if(!s||!id||s->request_id!=id)return 0;*out=(pc_device_write){.id=id,.delivery=pc_delivery_parse(s->delivery),.code=s->write_end_code};return 1; }
 void plugin_s7_cancel_write(plugin_s7 *s,uint64_t id)
 { if(s&&s->request_id==id&&s->write_pending)problem(s,"设备写回已取消或超时"); }

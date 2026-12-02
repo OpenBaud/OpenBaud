@@ -273,7 +273,7 @@ static int write_all(int fd, const void *p, size_t n)
     }
     return 0;
 }
-static int make_dirs(const char *dir)
+int plugin_spool_make_dirs(const char *dir)
 {
     char path[PATH_MAX]; snprintf(path, sizeof(path), "%s", dir);
     for (char *p = path + 1; *p; p++)
@@ -327,7 +327,7 @@ plugin_spool *plugin_spool_open(const char *directory, uint64_t capacity)
     if (!s || strlen(directory) >= sizeof(s->dir)) { free(s); return NULL; }
     strcpy(s->dir, directory); s->capacity = capacity; s->tail = s->reader = -1; s->space_ok = 1;
     if (!(s->sync = sync_acquire(directory))) { free(s); return NULL; }
-    DIR *d = make_dirs(s->dir) ? NULL : opendir(s->dir);
+    DIR *d = plugin_spool_make_dirs(s->dir) ? NULL : opendir(s->dir);
     if (!d) { sync_release(s->sync); free(s); return NULL; }
     for (struct dirent *e; (e = readdir(d));) {
         char *end; unsigned long long first = strtoull(e->d_name, &end, 16);

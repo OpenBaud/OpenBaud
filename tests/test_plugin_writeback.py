@@ -28,7 +28,7 @@ def main():
         rt=Runtime(fixture);clients=[];new_device=None
         try:
             points=[point('word'),point('second',address=1),point('wide',address=2,type='float32'),dict(point('ro',address=4),writable=False),point('scaled',address=5,type='int16',scale=.1,offset=2)]
-            start(rt,device,points);start(rt,other,[point('word')],id='other');ready(rt);ready(rt,'other')
+            start(rt,device,points,timeoutMs=1500);start(rt,other,[point('word')],id='other');ready(rt);ready(rt,'other')
             cfg=config();cfg['mappings']=[mapping('local'),source_map('remote',1),source_map('second',2,source_key='second'),source_map('wide',3,source_key='wide',type='float32',byteOrder='ABCD'),source_map('ro',5,source_key='ro'),source_map('cross_a',6),source_map('cross_b',7,source='other'),source_map('alias_a',8),source_map('alias_b',9)]
             service(rt,'service',cfg);client=Client(cfg['port']);clients.append(client)
             client.call(bytes.fromhex('0600010035'),bytes.fromhex('0600010035'));ready(rt)
@@ -54,9 +54,11 @@ def main():
             reader.call(bytes.fromhex('0600010043'),bytes.fromhex('8606'))
             device.write_gate.set();client.socket.settimeout(3);assert client.response(client.transaction)==bytes.fromhex('0600010042');ready(rt)
             passed(('RTU' if serial else 'TCP')+' success waits for actual device ACK while other peers keep reading and concurrent writes report busy')
-            for mode,response in [('reject','8602'),('drop','860b'),('mismatch','860b')]:
+            for mode,response in [('reject','8602'),('busy','8606'),('drop','860b'),('mismatch','860b')]:
                 ready(rt);before=len(device.writes);device.mode=mode
                 client.call(bytes.fromhex('0600010044'),bytes.fromhex(response));ready(rt);time.sleep(.15);assert len(device.writes)==before+1
+                receipt=rt.request('call',id='service',tool='read_status')['lastWrite']
+                assert receipt['exceptionCode']==bytes.fromhex(response)[1],receipt
             passed(('RTU' if serial else 'TCP')+' rejected/lost/malformed device ACKs propagate exceptions and are never replayed')
             ready(rt);device.write_gate=threading.Event();device.mode='delay';before=len(device.writes)
             abandoned=Client(cfg['port']);abandoned.socket.sendall(abandoned.frame(bytes.fromhex('0600010045')))
@@ -69,12 +71,30 @@ def main():
             except socket.timeout:pass
             replacement.socket.settimeout(3)
             passed(('RTU' if serial else 'TCP')+' closed upstream connections cannot redirect a late completion to a reused peer')
-            slave_cfg=dict(path=bus.path,baud=115200,parity='none',stopBits=1,rs485=False,unitId=1,mappings=[source_map('remote',10)])
+            slave_cfg=dict(path=bus.path,baud=115200,parity='none',stopBits=1,rs485=False,unitId=1,mappings=[mapping('local'),source_map('remote',10)])
             service(rt,'slave',slave_cfg,'modbus-rtu-slave');bus.call('06000a0046','06000a0046');ready(rt);assert device.writes[-1]==bytes.fromhex('1000000001020046' if serial else '0600000046')
-            before=len(device.writes);bus.send(frame('06000a0047',0));bus.quiet(.25);ready(rt);assert len(device.writes)==before+1
+            device.mode='busy'
+            bus.call('06000a0047','8606')
+            receipt=rt.request('call',id='slave',tool='read_status')['lastWrite']
+            assert receipt['delivery']=='device_rejected' and receipt['exceptionCode']==6,receipt
+            ready(rt)
+            before=len(device.writes)
+            device.write_gate=threading.Event()
+            device.mode='delay'
+            try:
+                bus.send(frame('06000a0047',0))
+                deadline=time.monotonic()+1
+                while len(device.writes)==before and time.monotonic()<deadline:time.sleep(.005)
+                assert len(device.writes)==before+1
+                bus.call('0300000001','0302000b')
+            finally:
+                device.write_gate.set()
             rt.wait('slave',lambda s:s.get('data',{}).get('lastWrite',{}).get('delivery')=='device_acknowledged')
+            bus.quiet(.1)
+            ready(rt)
+            assert len(device.writes)==before+1
             bus.call('03000a0001','03020047')
-            passed(('RTU' if serial else 'TCP')+' source supports RTU service writes and silent forwarded broadcast completion')
+            passed(('RTU' if serial else 'TCP')+' source preserves busy exceptions and permits local RTU reads while a silent broadcast awaits its ACK')
             ready(rt);device.write_gate=threading.Event();device.mode='delay';before=len(device.writes)
             client.socket.sendall(client.frame(bytes.fromhex('0600010049')))
             deadline=time.monotonic()+2
@@ -126,6 +146,9 @@ def main():
             client=Client(cfg['port']);client.call(bytes.fromhex('060000005d'),bytes.fromhex('060000005d'))
             state=rt.wait('collector',lambda s:s.get('data',{}).get('channels',[{}])[0].get('value')==93 and s['data']['channels'][0]['quality']=='good')
             assert state['data']['lastWrite']['delivery']=='plc_acknowledged'
+            plc.write_mode='item' if protocol=='siemens-s7' else 'end'
+            client.call(bytes.fromhex('060000005e'),bytes.fromhex('8604'))
+            plc.write_mode=''
             passed(protocol+' source reuses its explicit native writer and returns a correlated device acknowledgement')
             rt.request('start',id='collector',plugin='route-test',version='2',native=dict(protocol=protocol,points=[define(type='int16',scale=.1,offset=2)]),config=connect(plc.port),tools=[dict(name='read_status')]);ready(rt)
             cfg=config();cfg['mappings']=[source_map('scaled',0,source_key='value',type='float32',byteOrder='ABCD')];service(rt,'scaled',cfg);scaled=Client(cfg['port']);scaled.call(bytes.fromhex('100000000204')+struct.pack('>f',.7),bytes.fromhex('1000000002'));rt.wait('collector',lambda s:first_value_near(s,.7))

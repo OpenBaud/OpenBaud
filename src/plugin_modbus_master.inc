@@ -35,11 +35,11 @@ static void master_report(plugin_native *n)
 { n->io.report(n->owner,master_sample(n),0); }
 static void master_write_result(plugin_native *n,enum pc_delivery delivery,unsigned code)
 {
-    n->write.delivery=delivery;n->write.code=code;n->written_at=(uint64_t)time(NULL)*1000;
+    n->write.delivery=delivery;n->write.code=code;n->written_at=gw_wall_ms();
     n->write_pending=0;master_report(n);
 }
 static void master_write_failed(plugin_native *n)
-{ if(n->write_pending) master_write_result(n,n->write_sent?PC_DELIVERY_UNCERTAIN:PC_DELIVERY_NOT_SENT,0); }
+{ if(n->write_pending) master_write_result(n,n->dialin||n->write_sent?PC_DELIVERY_UNCERTAIN:PC_DELIVERY_NOT_SENT,0); }
 static void master_stale(plugin_native *n)
 {
     cJSON *rows=cJSON_GetObjectItemCaseSensitive(n->last,"channels");const cJSON *points=get(n->definition,"points");
@@ -55,8 +55,21 @@ static void master_stale(plugin_native *n)
     }
     n->ready=0;master_report(n);
 }
+static int master_point_ready(const plugin_native *n,unsigned index)
+{
+    const cJSON *row=cJSON_GetArrayItem(get(n->last,"channels"),(int)index);
+    return !strcmp(str(row,"status"),"ok");
+}
 static int master_send_write(plugin_native *n)
 {
+    /* A target that was good at enqueue time may have failed in the intervening poll. */
+    for(size_t i=0;i<n->write_count;i++) {
+        if(!master_point_ready(n,n->write_indices[i])) {
+            master_write_result(n,PC_DELIVERY_NOT_SENT,0);
+            n->io.timer(n->owner,n->poll_ms);
+            return 1;
+        }
+    }
     unsigned char packet[144];size_t off=n->tcp?6:0;
     packet[off]=(unsigned char)n->unit;memcpy(packet+off+1,n->write_pdu,n->write_size);size_t size=off+1+n->write_size;
     if(n->tcp) { n->transaction=(n->transaction+1)&65535;master_put16(packet,n->transaction);packet[2]=packet[3]=0;master_put16(packet+4,(unsigned)n->write_size+1); }
@@ -64,8 +77,8 @@ static int master_send_write(plugin_native *n)
         unsigned sum=crc(packet,size);packet[size++]=(unsigned char)sum;packet[size++]=(unsigned char)(sum>>8);
         memcpy(n->write_frame,packet,size);n->write_frame_size=size;
     }
-    cJSON_Delete(n->values);n->values=NULL;n->index=0;n->used=0;n->stage=5;n->write_sent=0;
-    if(n->io.send(n->owner,n->handle,packet,size)) { master_write_result(n,PC_DELIVERY_NOT_SENT,0);return 0; }
+    n->used=0;n->stage=5;
+    if(n->io.send(n->owner,n->handle,packet,size)) return 0;
     n->write_sent=1;n->write.delivery=PC_DELIVERY_PENDING;master_stale(n);n->io.timer(n->owner,5000);return 1;
 }
 static int master_call(plugin_native *n,const char *tool,const cJSON *args,cJSON **out)
@@ -92,6 +105,9 @@ static int master_call(plugin_native *n,const char *tool,const cJSON *args,cJSON
         const cJSON *row=ordered[i],*v=get(row,"value"),*p=cJSON_GetArrayItem(points,(int)ordered_indices[i]);unsigned j=ordered_indices[i];
         if(!p||!cJSON_IsTrue(get(p,"writable"))||get(p,"bit")||(!cJSON_IsNumber(v)&&!cJSON_IsBool(v))||
            (cJSON_IsBool(v)&&strcmp(str(p,"type"),"bool"))) goto invalid;
+        if(!master_point_ready(n,j)) {
+            cJSON_AddStringToObject(*out,"error","目标点位尚无有效读数");return 409;
+        }
         for(int k=0;k<i;k++) if(indices[k]==j) goto invalid;
         unsigned f=(unsigned)number(p,"function",0),a=(unsigned)number(p,"address",0);
         if(f!=1&&f!=3) goto invalid;
@@ -121,10 +137,10 @@ static int master_call(plugin_native *n,const char *tool,const cJSON *args,cJSON
     else if(pdu[0]==6) memcpy(pdu+3,bytes,2);
     else { master_put16(pdu+3,quantity);size_t len=fc==1?(quantity+7)/8:quantity*2;pdu[5]=(unsigned char)len;memcpy(pdu+6,bytes,len);size=6+len; }
     memcpy(n->write_pdu,pdu,size);n->write_size=size;n->write_count=(size_t)count;memcpy(n->write_indices,indices,(size_t)count*sizeof(*indices));
-    n->write=(pc_device_write){.id=n->write.id+1,.delivery=PC_DELIVERY_QUEUED};n->write_pending=1;n->write_sent=0;n->written_at=(uint64_t)time(NULL)*1000;
+    n->write=(pc_device_write){.id=n->write.id+1,.delivery=PC_DELIVERY_QUEUED};n->write_pending=1;n->write_sent=0;n->write_cancelling=0;n->written_at=gw_wall_ms();
     master_report(n);
     if(n->dialin) { if(dialin_write(n->token,n->write.id,n->write_pdu,n->write_size)) master_write_result(n,PC_DELIVERY_NOT_SENT,0); }
-    else if(n->stage==0||n->stage==4) n->io.timer(n->owner,1);
+    else if(n->stage==0) n->io.timer(n->owner,n->gap_ms);
     cJSON_AddBoolToObject(*out,"accepted",1);cJSON_AddStringToObject(*out,"delivery","queued");cJSON_AddNumberToObject(*out,"requestId",(double)n->write.id);return 0;
 invalid:
     cJSON_AddStringToObject(*out,"error","写入未排队：点位须显式可写、同一区域地址连续且完整，数值须符合换算和类型；位提取只读");return 400;

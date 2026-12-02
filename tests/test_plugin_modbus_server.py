@@ -60,6 +60,15 @@ class Runtime:
         assert self.child.returncode==0,errors
         assert 'ERROR: AddressSanitizer' not in errors and 'runtime error:' not in errors,errors
 
+def check_write_time(rt,instance,value,write):
+    start_ms=time.time_ns()//1_000_000
+    write()
+    end_ms=time.time_ns()//1_000_000
+    state=rt.wait(instance,lambda s:s['data']['channels'][0]['value']==value)
+    point=state['data']['channels'][0]
+    assert start_ms<=point['timestampMs']==point['writtenAtMs']<=end_ms,(start_ms,point,end_ms)
+    return point
+
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--fixture',type=pathlib.Path,default=ROOT/'tests/plugin_runtime_fixture');parser.add_argument('--json',type=pathlib.Path);args=parser.parse_args()
     rt=Runtime(args.fixture);results=[];clients=[]
@@ -132,6 +141,12 @@ def main():
         state=rt.wait('server',lambda s:s.get('data',{}).get('channels',[{}])[0].get('value')==123)
         assert state['data']['channels'][0]['writeResult']=='applied_local' and state['data']['channels'][0]['timestampMs']>0
         passed('local value tool updates input areas atomically and records applied-local outcomes')
+
+        wire=check_write_time(rt,'server',124,lambda:c.call(bytes.fromhex('060000007c'),bytes.fromhex('060000007c')))
+        time.sleep(.02)
+        tool=check_write_time(rt,'server',123,lambda:rt.set('server',[dict(key='value',value=123)]))
+        assert tool['timestampMs']>wire['timestampMs'] and tool['revision']==wire['revision']+1
+        passed('TCP writes and local tool updates expose their actual wall-clock milliseconds')
 
         provider=config();rt.start('provider',provider);rt.ready('provider')
         native={'protocol':'modbus-tcp','points':[dict(key='collected',name='collected',type='uint16',function=3,address=0,byteOrder='AB')]}

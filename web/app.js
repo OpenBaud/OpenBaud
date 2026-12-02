@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=0.3.2-20261201")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.3-20261202")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -2620,7 +2620,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "0.3.2-20261201"));
+    + "build " + (status.build || "0.3.3-20261202"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2742,7 +2742,7 @@ async function continueCardConversation(view,{id,requestId,message}) {
   }
 }
 async function loadCards() {
-  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.2-20261201").then(module=>{
+  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.3-20261202").then(module=>{
     const cards=module.init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
       const epoch=store.authEpoch;
       const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id})});
@@ -2772,7 +2772,7 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.2-20261201")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.3-20261202")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
@@ -2800,7 +2800,7 @@ async function refreshPluginTaskView() {
   finally{view.pluginTaskRequest=false;}
 }
 async function loadLibrary() {
-  if (!libraryModule) libraryModule = import("/library.js?v=0.3.2-20261201")
+  if (!libraryModule) libraryModule = import("/library.js?v=0.3.3-20261202")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile,
       validFileId, uploadRequestId, openThread:selectThread, openAppCreation,
       openTask:async id => {await (await loadPlugins())(); store.showPluginTask?.(id);}}));
@@ -2811,8 +2811,8 @@ async function pickLibrary(options) {return (await loadLibrary()).pick(options);
  * Entering pushes a browser entry; leaving through other pages drops the hash. */
 let historyModule;
 async function loadHistoryPages() {
-  if (!historyModule) historyModule = import("/history.js?v=0.3.2-20261201")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.2-20261201",
+  if (!historyModule) historyModule = import("/history.js?v=0.3.3-20261202")
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.3-20261202",
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
   return historyModule;
 }
@@ -2858,7 +2858,7 @@ async function resolveAppThread(app) {
 }
 async function loadApps() {
   if (!appsModule) appsModule = import("/apps.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.2-20261201",
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.3-20261202",
       create: {start:startAppCreation, canStart:canStartAppCreation, files:appCreationFiles, addLibrary:addAppCreationLibraryFiles,
         addFiles:files => {
           if (!store.uploadLimits?.chunkBytes) return [tr("附件上传暂不可用")];
@@ -2928,7 +2928,7 @@ async function openAppCreation(source) {
  * only for conversations that have some; 403/404 (apps off, limited roles) leave the conversation as it is. */
 let appCardsModule;
 function loadAppCards() {
-  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.2-20261201")
+  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.3-20261202")
     .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", refresh:readAppCards, openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
     .catch(error => {appCardsModule = null; throw error;});
   return appCardsModule;
@@ -3073,7 +3073,7 @@ $("#btn-plugins").onclick = async () => {
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=0.3.2-20261201")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.3-20261202")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();

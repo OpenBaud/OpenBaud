@@ -89,9 +89,14 @@ def main():
                 result=api.wait(batch,lambda d:d.get('lastWrite',{}).get('requestId')==sent['requestId'] and d['lastWrite']['delivery']==delivery)
                 return result['lastWrite']['statusCodes']
 
-            for second,codes in [('mapped',[0x80730000,0x80730000]),('blocked',[0x80730000,0x803b0000]),('alias',[0x80730000,0x80730000])]:
+            for second,codes in [('mapped',[0x80730000,0x80730000]),('blocked',[0x80730000,0x803b0000])]:
                 assert write_batch([('value',99),(second,88)],'server_rejected')==codes
                 assert values(api.status(server))['value']==30
+            before=api.status(batch)['lastWrite']
+            api.action('call',expected=400,id=batch['id'],tool='opcua_write',
+                       arguments=dict(values=[dict(key='value',value=99),dict(key='alias',value=88)]))
+            assert api.status(batch)['lastWrite']==before
+            assert values(api.status(server))['value']==30
             assert write_batch([('value',31),('second',7)],'server_acknowledged')==[0,0]
             api.wait(server,lambda d:values(d)==dict(value=31,second=7,blocked=6))
             passed('mixed, invalid and duplicate write batches have no partial effects; valid local batches commit')

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Independent RTU oracle over allow-listed PTYs. Never opens physical ports."""
 import argparse,copy,json,os,pathlib,pty,select,struct,tempfile,time
-from test_plugin_modbus_server import Runtime,mapping,config as tcp_config,Client
+from test_plugin_modbus_server import Runtime,mapping,config as tcp_config,Client,check_write_time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 def crc(data):
     value=65535
@@ -69,7 +69,12 @@ def main():
         rt.request('remove',id='slave')
         for _ in range(12):start('slave');rt.ready('slave');rt.request('remove',id='slave')
         after=len(list(pathlib.Path('/proc/%d/fd'%rt.child.pid).iterdir()));assert after<=before and len(list(pathlib.Path('/proc/%d/task'%rt.child.pid).iterdir()))==threads
-        start('slave');rt.ready('slave');a.call('0300000001','0302000b');os.close(a.master);a.master=-1;rt.wait('slave',lambda s:s.get('phase')=='failed');rt.request('remove',id='slave');passed('repeat stop/reopen has no fd/thread growth; serial disconnect fails cleanly')
+        start('slave');rt.ready('slave');a.call('0300000001','0302000b')
+        check_write_time(rt,'slave',42,lambda:a.call('060000002a','060000002a'))
+        os.close(a.master);a.master=-1
+        status=rt.wait('slave',lambda s:s.get('phase')=='failed')
+        assert status['data']['state']=='failed' and status['data']['ok'] is False,status
+        rt.request('remove',id='slave');passed('repeat stop/reopen has no fd/thread growth; RTU writes carry milliseconds and disconnect reports unhealthy')
     finally:
         rt.close()
         for bus in (a,b):

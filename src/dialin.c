@@ -834,11 +834,11 @@ int dialin_write(uint64_t token, uint64_t id, const unsigned char *pdu, size_t s
     if (c) { c->kind = CMD_WRITE; c->token = token; c->id = id; c->size = size; memcpy(c->pdu, pdu, size); }
     return enqueue(c);
 }
-void dialin_cancel(uint64_t token, uint64_t id)
+int dialin_cancel(uint64_t token, uint64_t id)
 {
     command *c = calloc(1, sizeof(*c));
     if (c) { c->kind = CMD_CANCEL; c->token = token; c->id = id; }
-    enqueue(c);
+    return enqueue(c);
 }
 cJSON *dialin_status(unsigned number)
 {

@@ -137,16 +137,16 @@ static void reorder(unsigned char *p,unsigned size,enum pc_modbus_order order)
     if(size>1&&(order==PC_MODBUS_BA||order==PC_MODBUS_BADC||order==PC_MODBUS_DCBA)) for(unsigned i=0;i<size;i+=2) { unsigned char c=p[i];p[i]=p[i+1];p[i+1]=c; }
     if(size==4&&(order==PC_MODBUS_CDAB||order==PC_MODBUS_DCBA)) { unsigned char a=p[0],b=p[1];p[0]=p[2];p[1]=p[3];p[2]=a;p[3]=b; }
 }
-static int decode(const pc_s7_point *p,const unsigned char *data,double *out)
+static double decode(const pc_s7_point *p,const unsigned char *data)
 {
-    if(p->type==PC_VALUE_BOOL) { *out=(data[0]>>p->device.bit)&1;return 1; }
+    if(p->type==PC_VALUE_BOOL) return (data[0]>>p->device.bit)&1;
     unsigned char bytes[4];unsigned size=p->device.width;memcpy(bytes,data,size);reorder(bytes,size,p->order);
     uint32_t raw=0;for(unsigned i=0;i<size;i++) raw=raw<<8|bytes[i];double value=raw;
     if(p->type==PC_VALUE_I8) value=raw&128?(double)raw-256:raw;
     if(p->type==PC_VALUE_I16) value=raw&32768?(double)raw-65536:raw;
     if(p->type==PC_VALUE_I32) { int32_t v;memcpy(&v,&raw,4);value=v; }
     if(p->type==PC_VALUE_F32) { float v;memcpy(&v,&raw,4);value=v; }
-    *out=value*p->scale+p->offset;return isfinite(*out);
+    return value*p->scale+p->offset;
 }
 int pc_s7_accept(pc_s7 *m,size_t index,int writing,const unsigned char *p,size_t n,unsigned reference,unsigned pdu,uint64_t now,uint64_t epoch,unsigned *error)
 {
@@ -155,13 +155,19 @@ int pc_s7_accept(pc_s7 *m,size_t index,int writing,const unsigned char *p,size_t
     const unsigned char *payload=p+21;
     if(writing) { if(data!=1) return -1;if(payload[0]!=255) { *error=0x10000u|payload[0];return -2; }return 1; }
     if(!m||index>=m->batches||data<4) return -1;
-    if(payload[0]!=255) { if(data!=4||payload[1]||u16(payload+2)) return -1;*error=0x10000u|payload[0];return -2; }
     const pc_s7_batch *b=m->plans+index;
-    if(payload[1]!=4||u16(payload+2)!=b->count*8||(data!=4+b->count&&!(b->count%2&&data==5+b->count&&payload[data-1]==0))) return -1;
-    double values[PC_S7_POINTS];
-    for(unsigned i=b->first;i<b->last;i++) { const pc_s7_point *d=m->points+m->sorted[i];if(!decode(d,payload+4+d->device.address-b->address,values+i)) return -1; }
-    for(unsigned i=b->first;i<b->last;i++) { pc_value *v=m->values+m->sorted[i];v->value=values[i];v->quality=PC_VALUE_GOOD;v->observed_ms=now;v->timestamp_ms=epoch;v->revision++; }
-    return 1;
+    if(payload[0]!=255) {
+        if(data!=4||payload[1]||u16(payload+2)) return -1;
+        *error=0x10000u|payload[0];
+    } else if(payload[1]!=4||u16(payload+2)!=b->count*8||(data!=4+b->count&&!(b->count%2&&data==5+b->count&&payload[data-1]==0))) return -1;
+    for(unsigned i=b->first;i<b->last;i++) {
+        unsigned point=m->sorted[i];
+        const pc_s7_point *p=&m->points[point];
+        unsigned offset=p->device.address-b->address;
+        double sample=*error?NAN:decode(p,payload+4+offset);
+        pc_value_observe_number(&m->values[point],sample,now,epoch);
+    }
+    return *error?-2:1;
 }
 static int encode(const pc_s7_point *p,double value,unsigned char *out)
 {
@@ -205,8 +211,10 @@ void pc_s7_write_state(pc_s7 *m,const size_t *indices,size_t n,enum pc_value_wri
     for(size_t i=0;m&&i<n;i++) if(indices[i]<m->count) {
         pc_value *v=m->values+indices[i];const pc_s7_device *written=&m->points[indices[i]].device;
         v->write_result=state;v->written_ms=epoch;
+        if(state==PC_WRITE_NONE) continue; /* A queued write never reached the PLC. */
         for(size_t j=0;j<m->count;j++) {
             const pc_s7_device *alias=&m->points[j].device;
+            if(written->bit<8&&alias->bit<8&&written->bit!=alias->bit) continue;
             if(alias->area==written->area&&alias->db==written->db&&alias->address<written->address+written->width&&written->address<alias->address+alias->width)
                 m->values[j].quality=PC_VALUE_STALE;
         }

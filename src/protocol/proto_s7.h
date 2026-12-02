@@ -29,7 +29,8 @@ int pc_s7_negotiated(const unsigned char *,size_t,unsigned,unsigned *,unsigned *
 size_t pc_s7_read(pc_s7 *,size_t,unsigned,unsigned,unsigned char *,size_t);
 size_t pc_s7_write(pc_s7 *,const size_t *,const double *,size_t,unsigned,unsigned,unsigned char *,size_t);
 /* Complete normalized COTP DT packet; error=16-bit header error or
- * 0x10000|item-return-code. No update until the entire read item is valid. */
+ * 0x10000|item-return-code. A valid item refusal marks its batch bad;
+ * a non-finite reading marks only its point bad. */
 int pc_s7_accept(pc_s7 *,size_t,int,const unsigned char *,size_t,unsigned,unsigned,uint64_t,uint64_t,unsigned *);
 void pc_s7_write_state(pc_s7 *,const size_t *,size_t,enum pc_value_write,uint64_t);
 #endif

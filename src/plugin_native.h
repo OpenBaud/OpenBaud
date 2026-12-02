@@ -35,6 +35,7 @@ typedef struct {
     /* Fills up to cap running devices of the plugin (model); returns how many there are. *generation changes
      * whenever instances start or stop, so a caller refetches only then. Optional. */
     size_t (*model_devices)(void *,const char *,plugin_model_device *,size_t,uint64_t *);
+    void (*heartbeat)(void *,uint64_t wall_ms); /* optional metadata-only snapshot update */
 } plugin_native_io;
 /* Definitions contain protocol + points; connections belong to instances. */
 int plugin_native_validate(const cJSON *definition, char *error, size_t size);
@@ -57,7 +58,7 @@ int plugin_native_call(plugin_native *, const char *, const cJSON *, cJSON **);
 void plugin_native_free(plugin_native *);
 int plugin_native_write(plugin_native *,const pc_device_value *,size_t,uint64_t *);
 int plugin_native_write_status(plugin_native *,uint64_t,pc_device_write *);
-void plugin_native_write_complete(plugin_native *,uint64_t,const pc_device_write *);
+void plugin_native_write_complete(plugin_native *,uint64_t,const pc_device_write *,const plugin_native *source);
 void plugin_native_cancel_write(plugin_native *,uint64_t);
 /* Dial-in devices (docs/94): results from the engine are handed to the instance that owns the token. */
 struct dialin_result;

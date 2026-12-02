@@ -114,8 +114,12 @@ int modbus_rtu_poll(modbus_rtu *s,char *error,size_t size)
         uint64_t deadline=pc_rtu_deadline(&s->frame);
         if(deadline&&now>=deadline) {
             if(s->mark) { s->frame.bad=1;s->mark=0; }
-            uint64_t pending=0;s->length=pc_rtu_finish_async(&s->frame,s->core,now,(uint64_t)time(NULL)*1000,s->output,sizeof(s->output),&pending);
-            if(pending){s->write_id=pending;memcpy(s->write_request,s->frame.bytes,6);}
+            uint64_t pending=0;s->length=pc_rtu_finish_async(&s->frame,s->core,now,gw_wall_ms(),s->output,sizeof(s->output),&pending);
+            /* Only a unicast reserves the serial bus for a deferred reply. */
+            if(pending && s->frame.bytes[0]!=0) {
+                s->write_id=pending;
+                memcpy(s->write_request,s->frame.bytes,sizeof(s->write_request));
+            }
             if(s->length) { s->transmitting=1;s->empty_seen=0;s->wire_until=now;s->tx_deadline=now+5000000;if(interest(s)) return fail(error,size,"串口事件更新失败"); }
         }
     }
@@ -135,7 +139,6 @@ void modbus_rtu_write_complete(modbus_rtu *s,uint64_t id,unsigned code)
 {
     if(!s||s->write_id!=id||!id)return;
     s->write_id=0;uint64_t now=micros();pc_rtu_reset(&s->frame,now);
-    if(!s->write_request[0])return; /* Broadcast commands never have a response. */
     size_t len=code?3:6;memcpy(s->output,s->write_request,len);
     if(code){s->output[1]|=128;s->output[2]=(unsigned char)code;}
     uint16_t crc=pc_rtu_crc(s->output,len);s->output[len++]=(unsigned char)crc;s->output[len++]=(unsigned char)(crc>>8);

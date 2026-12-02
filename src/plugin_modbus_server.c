@@ -143,7 +143,7 @@ static int write_source(void *owner,const size_t *indices,const double *values,s
     if(!count||count>PC_DEVICE_WRITE_MAX)return 3;
     for(size_t i=0;i<count;i++) { binding *b=s->bindings+indices[i];const pc_modbus_point *p=pc_modbus_definition(s->core,indices[i]);request[i]=(pc_device_value){b->instance,b->key,values[i],p->type==PC_VALUE_F32}; }
     int code=s->io.write_begin(s->owner,request,count,id);
-    if(!code) s->last_write=(pc_device_write){*id,PC_DELIVERY_QUEUED,0};
+    if(!code) s->last_write=(pc_device_write){.id=*id,.delivery=PC_DELIVERY_QUEUED};
     return code;
 }
 plugin_modbus_server *plugin_modbus_server_new(const char *protocol,const cJSON *cfg,plugin_native_io io,void *owner,int trial)
@@ -154,7 +154,7 @@ plugin_modbus_server *plugin_modbus_server_new(const char *protocol,const cJSON 
     snprintf(s->address,sizeof(s->address),"%s",text(cfg,"listenAddress"));s->config.address=s->address;
     snprintf(s->path,sizeof(s->path),"%s",text(cfg,"path"));snprintf(s->parity,sizeof(s->parity),"%s",text(cfg,"parity"));
     s->serial_config.path=s->path;s->serial_config.parity=s->parity;
-    s->core=count?pc_modbus_new(defs,(size_t)count,lookup,s,(uint64_t)gw_now_ms(),(uint64_t)time(NULL)*1000):NULL;
+    s->core=count?pc_modbus_new(defs,(size_t)count,lookup,s,(uint64_t)gw_now_ms(),gw_wall_ms()):NULL;
     if(!s->core) { plugin_modbus_server_free(s);return NULL; }
     pc_modbus_set_writer(s->core,write_source);
     return s;
@@ -163,8 +163,9 @@ static cJSON *status(plugin_modbus_server *s)
 {
     modbus_listener_stats net=modbus_listener_snapshot(s->listener);pc_modbus_stats core=pc_modbus_snapshot(s->core);
     cJSON *o=cJSON_CreateObject();cJSON_AddStringToObject(o,"protocol",s->rtu?"modbus-rtu-slave":"modbus-tcp-server");
-    cJSON_AddStringToObject(o,"state",s->trial?"configuration_verified":s->failed?"failed":(s->listener||s->serial)?"listening":"starting");
-    cJSON_AddBoolToObject(o,"ok",s->trial||s->listener||s->serial);cJSON_AddBoolToObject(o,"processPersistent",0);
+    int listening=s->listener || s->serial;
+    cJSON_AddStringToObject(o,"state",s->failed?"failed":s->trial?"configuration_verified":listening?"listening":"starting");
+    cJSON_AddBoolToObject(o,"ok",!s->failed && (s->trial || listening));cJSON_AddBoolToObject(o,"processPersistent",0);
     if(s->rtu) {
         modbus_rtu_stats st=modbus_rtu_snapshot(s->serial);
         cJSON_AddStringToObject(o,"path",s->path);cJSON_AddNumberToObject(o,"baud",s->serial_config.baud);
@@ -183,7 +184,7 @@ static cJSON *status(plugin_modbus_server *s)
     }
     cJSON_AddNumberToObject(o,"requests",(double)core.requests);cJSON_AddNumberToObject(o,"reads",(double)core.reads);cJSON_AddNumberToObject(o,"writes",(double)core.writes);
     cJSON_AddNumberToObject(o,"exceptions",(double)core.exceptions);cJSON_AddNumberToObject(o,"lastException",core.last_exception);cJSON_AddNumberToObject(o,"timestamp",(double)time(NULL));
-    if(s->last_write.id) { cJSON *w=cJSON_AddObjectToObject(o,"lastWrite");cJSON_AddNumberToObject(w,"requestId",(double)s->last_write.id);cJSON_AddStringToObject(w,"scope","source");cJSON_AddStringToObject(w,"delivery",s->last_write.delivery==PC_DELIVERY_ACKNOWLEDGED?"device_acknowledged":s->last_write.delivery==PC_DELIVERY_QUEUED?"queued":s->last_write.delivery==PC_DELIVERY_REJECTED?"device_rejected":s->last_write.delivery==PC_DELIVERY_NOT_SENT?"not_sent":"uncertain");cJSON_AddNumberToObject(w,"exceptionCode",s->last_write.code); }
+    if(s->last_write.id) { cJSON *w=cJSON_AddObjectToObject(o,"lastWrite");cJSON_AddNumberToObject(w,"requestId",(double)s->last_write.id);cJSON_AddStringToObject(w,"scope","source");cJSON_AddStringToObject(w,"delivery",s->last_write.delivery==PC_DELIVERY_ACKNOWLEDGED?"device_acknowledged":s->last_write.delivery==PC_DELIVERY_QUEUED?"queued":s->last_write.delivery==PC_DELIVERY_REJECTED?"device_rejected":s->last_write.delivery==PC_DELIVERY_NOT_SENT?"not_sent":s->last_write.delivery==PC_DELIVERY_PARTIAL?"partially_applied":"uncertain");cJSON_AddNumberToObject(w,"exceptionCode",s->last_write.code); }
     if(*s->error) cJSON_AddStringToObject(o,"error",s->error);
     cJSON *channels=cJSON_AddArrayToObject(o,"channels");uint64_t now=(uint64_t)gw_now_ms();
     for(size_t i=0;i<pc_modbus_count(s->core);i++) {
@@ -213,7 +214,7 @@ void plugin_modbus_server_event(plugin_modbus_server *s,int event)
         else s->listener=modbus_listener_new(&s->config,s->core,now,s->error,sizeof(s->error)); }
     if(s->listener) {
         modbus_listener_stats before=modbus_listener_snapshot(s->listener);
-        if(modbus_listener_poll(s->listener,now,(uint64_t)time(NULL)*1000)<0) snprintf(s->error,sizeof(s->error),"Modbus TCP 事件处理失败");
+        if(modbus_listener_poll(s->listener,now,gw_wall_ms())<0) snprintf(s->error,sizeof(s->error),"Modbus TCP 事件处理失败");
         modbus_listener_stats after=modbus_listener_snapshot(s->listener);
         if(s->io.traffic) s->io.traffic(s->owner,after.rx_bytes-before.rx_bytes,after.tx_bytes-before.tx_bytes);
     }
@@ -247,18 +248,27 @@ int plugin_modbus_server_call(plugin_modbus_server *s,const char *tool,const cJS
         if(j==pc_modbus_count(s->core)||(cJSON_IsBool(v)&&pc_modbus_definition(s->core,j)->type!=PC_VALUE_BOOL)) goto invalid;
         indices[i]=j;
     }
-    if(!pc_modbus_set(s->core,indices,values,(size_t)count,(uint64_t)gw_now_ms(),(uint64_t)time(NULL)*1000)) goto invalid;
+    if(!pc_modbus_set(s->core,indices,values,(size_t)count,(uint64_t)gw_now_ms(),gw_wall_ms())) goto invalid;
     report(s);*out=cJSON_CreateObject();cJSON_AddBoolToObject(*out,"applied",1);cJSON_AddStringToObject(*out,"scope","local");cJSON_AddNumberToObject(*out,"updated",count);return 0;
 invalid:
     *out=cJSON_CreateObject();cJSON_AddStringToObject(*out,"error","更新失败：仅允许本地点位，标识不能重复，数值需符合映射类型；所有值均未修改");return 400;
 }
 void plugin_modbus_server_free(plugin_modbus_server *s)
 { if(s) { modbus_listener_free(s->listener);modbus_rtu_free(s->serial);pc_modbus_free(s->core);free(s); } }
-void plugin_modbus_server_write_complete(plugin_modbus_server *s,uint64_t id,const pc_device_write *result)
+void plugin_modbus_server_write_complete(plugin_modbus_server *s,uint64_t id,const pc_device_write *result,int modbus_source)
 {
     if(!s||!result)return;
-    unsigned code=result->delivery==PC_DELIVERY_ACKNOWLEDGED?0:result->delivery==PC_DELIVERY_NOT_SENT?10:result->delivery==PC_DELIVERY_REJECTED?(result->code>=1&&result->code<=4?result->code:4):11;
+    unsigned code;
+    switch(result->delivery) {
+    case PC_DELIVERY_ACKNOWLEDGED: code=0; break;
+    case PC_DELIVERY_NOT_SENT: code=10; break;
+    case PC_DELIVERY_REJECTED:
+        /* Other protocols use their own native status codes. */
+        code=result->code>0 && result->code<=(modbus_source?UINT8_MAX:4) ? result->code : 4;
+        break;
+    default: code=11; break;
+    }
     s->last_write=*result;s->last_write.id=id;s->last_write.code=code;
-    pc_modbus_write_complete(s->core,code,(uint64_t)time(NULL)*1000);
+    pc_modbus_write_complete(s->core,code,gw_wall_ms());
     modbus_listener_write_complete(s->listener,id,code,(uint64_t)gw_now_ms());modbus_rtu_write_complete(s->serial,id,code);report(s);
 }

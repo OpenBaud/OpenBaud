@@ -5,6 +5,8 @@
 #include <stdio.h>
 static long long clock_ms=1000;
 long long gw_now_ms(void) { return clock_ms++; }
+static uint64_t wall_ms=1700000000123ULL;
+uint64_t gw_wall_ms(void) { return wall_ms; }
 typedef struct { cJSON *data;unsigned sends,writes,opens,closes,timer,verified;int reject_send;char error[200];unsigned char frame[149];size_t length; } owner;
 static int open_io(void *o) { ((owner *)o)->opens++;return 1; }
 static void close_io(void *o,int handle) { assert(handle==1);((owner *)o)->closes++; }
@@ -33,13 +35,23 @@ int main(void)
     owner o={0};plugin_native_io io={.open=open_io,.close=close_io,.send=send_io,.timer=timer_io,.report=report_io,.status=status_io};
     plugin_mc *s=plugin_mc_new(d,c,io,&o,0);assert(s);plugin_mc_event(s,4,NULL,0);assert(o.opens==1&&!o.sends);plugin_mc_event(s,1,NULL,0);assert(o.sends==1&&o.frame[11]==1&&o.frame[12]==4);read_reply(s,42);
     assert(cJSON_IsTrue(cJSON_GetObjectItem(o.data,"ok"))&&cJSON_GetObjectItem(channel(&o),"value")->valuedouble==42);
+    assert(cJSON_GetObjectItem(channel(&o),"timestampMs")->valuedouble==1700000000123.0);
     cJSON *out=NULL;assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":70000}]}",&out)==400);cJSON_Delete(out);assert(o.writes==0);
+    wall_ms=1700000000245ULL;
     assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":123}]}",&out)==0);cJSON_Delete(out);assert(!strcmp(str(last(&o),"delivery"),"queued")&&!o.writes);
+    assert(cJSON_GetObjectItem(last(&o),"timestampMs")->valuedouble==1700000000245.0);
     assert(write_call(s,"{\"values\":[{\"key\":\"v\",\"value\":222}]}",&out)==409);cJSON_Delete(out);
+    wall_ms=1700000000387ULL;
     plugin_mc_event(s,4,NULL,0);assert(o.writes==1&&o.frame[21]==123&&!strcmp(str(last(&o),"delivery"),"pending_response")&&cJSON_IsNull(cJSON_GetObjectItem(channel(&o),"value")));plugin_mc_event(s,5,NULL,0);
+    assert(cJSON_GetObjectItem(last(&o),"timestampMs")->valuedouble==1700000000387.0);
+    wall_ms=1700000000488ULL;
     const unsigned char ack[]={0xd0,0,0,255,255,3,0,2,0,0,0};plugin_mc_event(s,2,ack,sizeof(ack));
     assert(!strcmp(str(last(&o),"delivery"),"plc_acknowledged")&&cJSON_IsNull(cJSON_GetObjectItem(channel(&o),"value")));
-    plugin_mc_event(s,4,NULL,0);read_reply(s,123);assert(cJSON_GetObjectItem(channel(&o),"value")->valuedouble==123&&!strcmp(str(channel(&o),"writeResult"),"plc_acknowledged"));
+    assert(cJSON_GetObjectItem(last(&o),"timestampMs")->valuedouble==1700000000488.0);
+    assert(cJSON_GetObjectItem(channel(&o),"writtenAtMs")->valuedouble==1700000000488.0);
+    wall_ms=1700000000599ULL;
+    plugin_mc_event(s,4,NULL,0);read_reply(s,123);
+    assert(cJSON_GetObjectItem(channel(&o),"timestampMs")->valuedouble==1700000000599.0);assert(cJSON_GetObjectItem(channel(&o),"value")->valuedouble==123&&!strcmp(str(channel(&o),"writeResult"),"plc_acknowledged"));
     /* Queue during a read without changing the read deadline or sending a
      * second transaction. Losing the subsequent write reply is uncertain. */
     plugin_mc_event(s,4,NULL,0);plugin_mc_event(s,5,NULL,0);unsigned sends=o.sends;

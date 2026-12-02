@@ -213,10 +213,7 @@ static void drop(pc_broker *b,peer *c,int graceful,int notify)
 {
     uint64_t id=c->id;b->peers[(id&65535)-1]=NULL;b->stats.connections--;b->stats.disconnected++;
     session *s=c->session;
-    if(s) {
-        s->connection=NULL;
-        for(subscription *sub=s->subs;sub;sub=sub->session_next) sub->replay=0;
-    }
+    if(s) s->connection=NULL;
     if(c->will&&!graceful) {
         if(publish(b,c->will)!=1) {
             if(b->will_count<b->cfg.connections) { b->wills[b->will_count++]=c->will;c->will=NULL; }
@@ -266,6 +263,8 @@ static int connect_packet(pc_broker *b,peer *c,pc_span data)
         unsigned bucket=hash(client)&(b->session_buckets-1);s->hash_next=b->session_hash[bucket];b->session_hash[bucket]=s;b->sessions[slot]=s;b->stats.sessions++;
     }
     c->session=s;s->connection=c;c->will=will;c->keepalive=keepalive;
+    for(subscription *sub=s->subs;sub;sub=sub->session_next)
+        if(sub->replay&&(!c->replay||sub->replay<c->replay)) c->replay=sub->replay;
     for(delivery *d=s->head;d;d=d->next) { if(d->phase) d->duplicate=1;d->sent=0; }
     uint8_t response[2]={(uint8_t)present,0};if(!enqueue(b,c,0x20,response,2)) return -1;
     b->stats.authenticated++;return 1;

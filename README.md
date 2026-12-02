@@ -6,7 +6,7 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**当前版本**　[v0.3.2 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.2) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
+**当前版本**　[v0.3.3 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.3) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
 
 ## 演示视频
 
@@ -18,39 +18,40 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 ## 下载和运行
 
-预编译包面向支持 ARMv8 Crypto Extensions 的 AArch64 Linux 网关，依赖 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0` 和 `libz.so.1`。使用其他库版本的系统可以从源码构建。
+### 新网关首次安装
 
-1. 从发布页下载 `openbaud-0.3.2-linux-arm64.tar.gz` 和 `SHA256SUMS`，放在同一目录。在网关上运行：
+适用于使用 systemd 的 AArch64 Linux 网关。处理器需要 ARMv8 Crypto Extensions，系统需要 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0`、`libz.so.1`、Bash、Python 3 和 `flock`。安装前确认 TCP 8080 端口空闲。使用其他库版本的系统可以从源码构建。
+
+1. 从 [v0.3.3 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.3) 下载 ARM64 程序包和 `SHA256SUMS`，放到网关同一目录。在此目录执行：
 
    ```sh
-   sha256sum -c SHA256SUMS
-   tar -xzf openbaud-0.3.2-linux-arm64.tar.gz
-   cd openbaud-0.3.2-linux-arm64
+   sha256sum -c SHA256SUMS &&
+   tar -xzf openbaud-0.3.3-linux-arm64.tar.gz &&
+   cd openbaud-0.3.3-linux-arm64 &&
+   sudo ./install.sh
    ```
 
-2. 在网关的 Bash 终端输入自选的控制台口令并启动程序。运行账号需要能写入网关状态目录，默认位于 `/usr/local/gw-agent`。
+2. 安装器生成控制台口令，安装插件 SDK、Gateway Plugin Builder 和在线升级器，并启动开机自启的 `gw-agent.service`。用 `sudo cat /etc/gw-agent/auth.env` 查看 `GW_TOKEN=` 后面的值，在可信局域网打开 `http://<网关IP>:8080` 并用此值登录。通用服务默认沿用设备原有的联网和硬件管理方式。
 
-   ```bash
-   read -rsp 'Gateway access token: ' GW_TOKEN && echo
-   export GW_TOKEN
-   ./gw-agent --port 8080
-   ```
+3. 需要 AI 对话时，在设置的「概览」找到「Codex 程序」，点击「安装 Codex」→「检查版本」→ 安装所选版本。网关需要能访问 GitHub。在「模型服务」填写模型和自己的 API Key，保存后验证连接。配置完成前也可使用本地控制台。现场编译自定义 C 插件还需安装 `clang` 和 `wasm-ld`。
 
-3. 在可信局域网中打开 `http://<网关IP>:8080`，使用刚输入的口令登录。Web 界面已内嵌。AI 对话还需要配置 Codex 和模型服务。包内的 `RUNNING.txt` 说明了插件和 SDK 的位置。
+4. 向业务系统开放数据时，在设置中创建独立的第三方只读 API Key，并保存首次显示的密钥。「设备维护」中的「查看接口文档」列出设备、点位、实时值和历史查询用法。可以为各系统分别撤销密钥。
+
+已有网关请使用下方升级流程。初次安装如中断，可从同一个解压目录重新运行 `sudo ./install.sh`。检查服务状态和启动日志可用 `systemctl status gw-agent.service` 和 `journalctl -u gw-agent.service -b`。仅临时试用时，也可在解压目录设置环境变量 `GW_TOKEN`，前台运行 `./gw-agent --port 8080`。运行账号需要能写入状态目录，默认为 `/usr/local/gw-agent`。
 
 **从源码构建**　在 Linux 上准备 C11 编译器、GNU Make、CMake 3.16+、OpenSSL 和 zlib 开发文件，以及 curl 和 systemd 运行库。在本仓库根目录执行 `make -j2` 即可生成 `gw-agent`。
 
 ### 一键升级网关
 
-已启用一键升级的 v0.3.1 网关，可以直接在「设备维护」中检查并安装 v0.3.2。
+已启用一键升级的 v0.3.1 或 v0.3.2 网关，可以直接在「设备维护」中检查并安装 v0.3.3。
 
-已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.2 程序包，在解压目录运行一次：
+已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.3 程序包，在解压目录运行一次：
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.2。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
+脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.3。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
 
 以后在 **设置 → 设备维护 → OpenBaud 在线升级** 点击 **检查网关更新**。发现新版本时可先查看版本说明，再点击 **确认升级网关**。下载时采集继续运行，切换程序时服务会短暂重启。网关核对程序包 SHA-256、架构和版本，重启后验证控制台以及升级前运行的采集实例。验证失败时自动恢复旧程序。升级事务中途断电时，下次启动会先恢复未确认的程序切换。在线升级更新网关主程序和内嵌 Web 界面，SDK、已安装的插件及设备配置保存在原处。
 

@@ -12,8 +12,8 @@ typedef struct {
     unsigned interval_ms,timeout_ms,channel_lifetime_ms;int subscribe;
 } ua_client_config;
 enum ua_client_phase { UA_WAIT_ACK,UA_WAIT_OPEN,UA_WAIT_CREATE,UA_WAIT_ACTIVATE,UA_WAIT_NAMESPACE,UA_WAIT_READ,UA_WAIT_SUB,UA_WAIT_MONITORS,UA_READY,UA_CLIENT_FAILED };
-enum ua_write_result { UA_WRITE_NONE,UA_WRITE_QUEUED,UA_WRITE_PENDING,UA_WRITE_ACKNOWLEDGED,UA_WRITE_REJECTED,UA_WRITE_UNCERTAIN,UA_WRITE_NOT_SENT };
-typedef struct { enum ua_write_result result;uint64_t id,at;uint32_t codes[32];unsigned count; } ua_write_status;
+enum ua_write_result { UA_WRITE_NONE,UA_WRITE_QUEUED,UA_WRITE_PENDING,UA_WRITE_ACKNOWLEDGED,UA_WRITE_REJECTED,UA_WRITE_UNCERTAIN,UA_WRITE_NOT_SENT,UA_WRITE_PARTIAL };
+typedef struct { enum ua_write_result result;uint64_t id,at;uint32_t codes[32];unsigned count;int has_codes; } ua_write_status;
 typedef struct { char node_id[224],browse_name[193],display_name[193];unsigned node_class; } ua_browse_entry;
 typedef struct { uint64_t id;uint32_t status;int pending,has_more;size_t count;ua_browse_entry entries[32]; } ua_browse_result;
 typedef struct ua_client ua_client;
@@ -25,6 +25,7 @@ int ua_client_frame_received(ua_client *,pc_span,uint64_t received_at,uint64_t n
 int ua_client_tick(ua_client *,uint64_t,uint64_t);
 pc_span ua_client_output(ua_client *);
 enum ua_client_phase ua_client_state(const ua_client *);
+unsigned ua_client_node_index(const ua_client *,unsigned point); /* First point with this resolved NodeId. */
 const ua_sample *ua_client_values(const ua_client *);
 typedef struct { double value; uint64_t mono_ms, source_ms; uint32_t status; unsigned point; int has_source, notification; } ua_client_observation;
 /* Consume the actual values in the last accepted frame, in wire order. */

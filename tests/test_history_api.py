@@ -3,6 +3,7 @@ the real HTTP fixture, disk thread and plugin runtime in a private home.
 Never touches production instances, field devices or the gateway history volume."""
 import argparse,datetime,json,os,signal,socket,struct,subprocess,tempfile,threading,time,urllib.error,urllib.parse,urllib.request
 from pathlib import Path
+from test_plugin_lifecycle import create_registry_cli
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -51,7 +52,7 @@ class Gateway:
         (home/'device-config').write_text(json.dumps({'fixture':{'file-map':{}}}))
         self.env=dict(os.environ,HOME=str(home),CODEX_HOME=str(home/'.codex'),GW_PLUGIN_USER_HOME=str(home),GW_PLUGIN_HOME=str(home/'gateway'),
                       GW_DEVICE_CONFIG=str(home/'device-config'),GW_DEVICE_TYPE=str(home/'device-type'),GW_UPLOAD_DIR=str(home/'uploads'),
-                      GW_TOKEN=self.token,GW_PLUGIN_SDK=str(ROOT/'sdk'),GW_PLUGIN_URL='http://127.0.0.1:%d/api/plugins'%self.port,
+                      GW_CODEX_BIN=create_registry_cli(home),GW_TOKEN=self.token,GW_PLUGIN_SDK=str(ROOT/'sdk'),GW_PLUGIN_URL='http://127.0.0.1:%d/api/plugins'%self.port,
                       GW_HISTORY_COMMIT_MS='200',GW_TEST_CARD_THREAD='history-thread',
                       GW_HISTORY_FLASH_SYS=str(home/'flash'),GW_HISTORY_FLASH_STEP_MS='1000',
                       GW_TEST_CARD_TURN_LOG=str(home/'turn.json'),GW_TEST_HISTORY_PATH=str(home/'items.json'))

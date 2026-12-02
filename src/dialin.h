@@ -48,7 +48,7 @@ int dialin_attach(const dialin_device *);
 void dialin_detach(uint64_t token);
 /* pdu = function code + data (no unit, no CRC), at most 134 bytes */
 int dialin_write(uint64_t token, uint64_t id, const unsigned char *pdu, size_t size);
-void dialin_cancel(uint64_t token, uint64_t id);
+int dialin_cancel(uint64_t token, uint64_t id); /* enqueue only; WRITE_DONE carries the outcome */
 cJSON *dialin_status(unsigned port);           /* 0 = every port */
 
 /* Pure helpers, exported for tests. */

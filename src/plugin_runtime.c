@@ -649,6 +649,16 @@ static void native_report(void *owner, cJSON *data,int verified) {
     touch(in, DIRTY_DATA);
 }
 static void native_publish(void *owner,cJSON *data) { native_report(owner,data,1); }
+static void native_heartbeat(void *owner,uint64_t wall_ms)
+{
+    instance *in=owner;
+    cJSON *connection=cJSON_GetObjectItemCaseSensitive(in->data,"connection");
+    cJSON *stamp=cJSON_GetObjectItemCaseSensitive(connection,"heartbeatMs");
+    if(cJSON_IsNumber(stamp)) {
+        cJSON_SetNumberValue(stamp,(double)wall_ms);
+        touch(in,DIRTY_DATA);
+    }
+}
 static void native_finished(void *owner) { ((instance *)owner)->native_done=1; }
 static void native_failed(void *owner,const char *message) { native_status(owner,message);((instance *)owner)->native_done=2; }
 static uint32_t id_hash(const char *s) { uint32_t h=2166136261u; while(*s) h=(h^(unsigned char)*s++)*16777619u; return h; }
@@ -733,16 +743,19 @@ static void complete_writes(void)
         instance *source=rt.instances+w->source,*consumer=rt.instances+w->consumer;
         int source_valid=source->running&&source->work_generation==w->source_generation;
         int consumer_valid=consumer->running&&consumer->work_generation==w->consumer_generation;
-        pc_device_write result={w->device_id,PC_DELIVERY_UNCERTAIN,0};
+        pc_device_write result={.id=w->device_id,.delivery=PC_DELIVERY_UNCERTAIN};
         int found=source_valid&&plugin_native_write_status(source->native,w->device_id,&result);
         if(found&&(result.delivery==PC_DELIVERY_QUEUED||result.delivery==PC_DELIVERY_PENDING)&&consumer_valid&&gw_now_ms()<w->deadline)continue;
         if(source_valid&&found&&(result.delivery==PC_DELIVERY_QUEUED||result.delivery==PC_DELIVERY_PENDING)) {
             plugin_native_cancel_write(source->native,w->device_id);
-            if(!plugin_native_write_status(source->native,w->device_id,&result))result=(pc_device_write){w->device_id,PC_DELIVERY_UNCERTAIN,0};
+            /* A dial-in cancellation can still be in the engine queue at the routing deadline. */
+            if(!plugin_native_write_status(source->native,w->device_id,&result)||
+               result.delivery==PC_DELIVERY_QUEUED||result.delivery==PC_DELIVERY_PENDING)
+                result=(pc_device_write){.id=w->device_id,.delivery=PC_DELIVERY_UNCERTAIN};
         }
-        if(!found)result=(pc_device_write){w->device_id,PC_DELIVERY_UNCERTAIN,0};
+        if(!found)result=(pc_device_write){.id=w->device_id,.delivery=PC_DELIVERY_UNCERTAIN};
         uint64_t id=w->id;memset(w,0,sizeof(*w));
-        if(consumer_valid)plugin_native_write_complete(consumer->native,id,&result);
+        if(consumer_valid)plugin_native_write_complete(consumer->native,id,&result,source_valid?source->native:NULL);
     }
 }
 /* Recording metadata, fixed per run: the conversion fingerprint covers every
@@ -806,7 +819,7 @@ static const plugin_native_io native_io = {
     .open=native_open,.close=native_close,.send=native_send,.timer=native_timer,.publish=native_publish,.status=native_status,
     .open_host=native_open_host,.work=native_work,.report=native_report,.finished=native_finished,.failed=native_failed,
     .value_lookup=native_value_lookup,.traffic=native_traffic,.write_begin=native_write_begin,.observe=native_observe,
-    .model_devices=native_model_devices
+    .model_devices=native_model_devices,.heartbeat=native_heartbeat
 };
 /* One instance from its start request; the batch form starts many in one command (docs/94 §5.3). */
 static int start_one(const cJSON *request, const unsigned char *module, size_t size, int dry, cJSON **result)
@@ -971,7 +984,7 @@ static void execute(command *cmd)
             cmd->status=409;cmd->result=failure("写入来源或请求已经变化");
         }else{
             plugin_native_cancel_write(in->native,request);(void)plugin_native_write_status(in->native,request,&result);
-            const char *names[]={"none","queued","pending_response","plc_acknowledged","plc_rejected","uncertain","not_sent"};
+            const char *names[]={"none","queued","pending_response","plc_acknowledged","plc_rejected","uncertain","not_sent","partially_applied"};
             cmd->result=cJSON_CreateObject();cJSON_AddStringToObject(cmd->result,"delivery",names[result.delivery]);cJSON_AddNumberToObject(cmd->result,"exceptionCode",result.code);
         }
     } else if (!strcmp(cmd->action, "call")) {

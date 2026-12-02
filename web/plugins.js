@@ -213,7 +213,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.2-20261201";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.3-20261202";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -496,7 +496,7 @@ export function init(ctx) {
   const isDialin=protocol=>protocol==="modbus-dialin";
   function deviceDelivery(sample) {
     const write=sample?.lastWrite;if(!write)return "";
-    return tr({queued:"写请求已排队",pending_response:"等待设备确认",plc_acknowledged:"设备已确认",device_acknowledged:"设备已确认",server_acknowledged:"设备已确认",device_rejected:"设备返回错误",plc_rejected:"设备返回错误",server_rejected:"设备返回错误",uncertain:"写入结果不确定",not_sent:"写请求未发送"}[write.delivery]||"尚未写入");
+    return tr({queued:"写请求已排队",pending_response:"等待设备确认",plc_acknowledged:"设备已确认",device_acknowledged:"设备已确认",server_acknowledged:"设备已确认",device_rejected:"设备返回错误",plc_rejected:"设备返回错误",server_rejected:"设备返回错误",partially_applied:"部分点位写入成功",uncertain:"写入结果不确定",not_sent:"写请求未发送"}[write.delivery]||"尚未写入");
   }
   function stateText(runtime) {
     if (runtime?.phase === "stopping") return tr("正在关闭连接");
@@ -543,7 +543,7 @@ export function init(ctx) {
       const broker=isService(runtime?.data?.protocol),sample=runtime?.data;
       const basic = isDialin(sample?.protocol)?dialinLine(runtime):runtime?.error || (sample?.protocol==="modbus-rtu-slave"?sample.path+" · "+sample.baud+" · "+tr("站号 / Unit ID")+" "+sample.unitId:broker?sample.listenAddress+":"+sample.port+" · "+tr("在线连接")+" "+(sample.connections||0)+" / "+sample.maxConnections:runtime?.receivedAt ? tr("最近收包：")+new Date(runtime.receivedAt*1000).toLocaleString(uiLocale()) : tr("尚未收到设备数据"));
       const line=basic+(isModbusService(sample?.protocol)&&!runtime?.error?" · "+tr("请求次数")+" "+(sample.requests||0)+" · "+tr("写入次数")+" "+(sample.writes||0)+" · "+tr("异常响应")+" "+(sample.exceptions||0)+(sample.protocol==="modbus-rtu-slave"?" · CRC "+(sample.crcErrors||0)+" · "+tr("广播次数")+" "+(sample.broadcasts||0):""):"");
-      const uaDelivery={queued:"写请求已排队",pending_response:"等待服务器确认",server_acknowledged:"服务器已确认",server_rejected:"服务器返回错误",uncertain:"写入结果不确定",not_sent:"写请求未发送"};
+      const uaDelivery={queued:"写请求已排队",pending_response:"等待服务器确认",server_acknowledged:"服务器已确认",server_rejected:"服务器返回错误",partially_applied:"部分点位写入成功",uncertain:"写入结果不确定",not_sent:"写请求未发送"};
       const mode=Object.hasOwn(uaSecurityLabel,sample?.securityMode)?uaSecurityLabel[sample.securityMode]:"";
       const displayed=isUa(sample?.protocol)?line+(mode?" · "+tr(mode):"")+(sample.lastWrite?" · "+tr(uaDelivery[sample.lastWrite.delivery]||"尚未写入"):""):isPlcClient(sample?.protocol)?line+" · "+tr("读取批次")+" "+(sample.readBatches||0)+(sample.lastWrite?" · "+tr({queued:"写请求已排队",pending_response:"等待 PLC 确认",plc_acknowledged:"PLC 已确认",uncertain:"写入结果不确定",plc_rejected:"PLC 返回错误",not_sent:"写请求未发送"}[sample.lastWrite.delivery]||"尚未写入"):""):line;
       const delivery=deviceDelivery(sample),detail=isModbusMaster(sample?.protocol)||sample?.lastWrite?.scope==="source"?line+(delivery?" · "+delivery:""):displayed;
@@ -730,7 +730,7 @@ export function init(ctx) {
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.2-20261201";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.3-20261202";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });

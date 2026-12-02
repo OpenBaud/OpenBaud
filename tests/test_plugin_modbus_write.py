@@ -35,6 +35,7 @@ class Device:
         assert fc in (5,6,15,16),fc
         self.writes.append(bytes(pdu));mode=self.mode;self.mode='normal'
         if mode=='reject':return bytes([fc|128,2])
+        if mode=='busy':return bytes([fc|128,6])
         if fc==5:self.coils[address]=count!=0
         elif fc==15:
             for i in range(count):self.coils[address+i]=(pdu[6+i//8]>>i%8)&1

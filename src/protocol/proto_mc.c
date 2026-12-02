@@ -1,5 +1,6 @@
 /* Self-authored Q/L-compatible 3E binary codec and immutable read plan. */
 #include "proto_mc.h"
+#include "proto_write.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -96,44 +97,48 @@ static void reorder(unsigned char *p,unsigned n,enum pc_modbus_order o)
     if(o==PC_MODBUS_BA||o==PC_MODBUS_BADC||o==PC_MODBUS_DCBA) for(unsigned i=0;i<n;i+=2) { unsigned char t=p[i];p[i]=p[i+1];p[i+1]=t; }
     if(o==PC_MODBUS_CDAB||o==PC_MODBUS_DCBA) { unsigned char a=p[0],b=p[1];p[0]=p[2];p[1]=p[3];p[2]=a;p[3]=b; }
 }
-static int decode(const pc_mc_point *p,const unsigned char *data,double *out)
+static double decode(const pc_mc_point *p,const unsigned char *data)
 {
-    if(p->type==PC_VALUE_BOOL) { *out=(u16(data)>>(unsigned)p->bit)&1;return 1; }
+    if(p->type==PC_VALUE_BOOL) return (u16(data)>>(unsigned)p->bit)&1;
     unsigned size=pc_mc_width(p)*2;unsigned char bytes[4];memcpy(bytes,data,size);reorder(bytes,size,p->order);
     uint32_t raw=0;for(unsigned i=0;i<size;i++) raw=raw<<8|bytes[i];double v=raw;
     if(p->type==PC_VALUE_I16) v=raw&0x8000?(double)raw-65536:raw;
     if(p->type==PC_VALUE_I32) { int32_t x;memcpy(&x,&raw,4);v=x; }
     if(p->type==PC_VALUE_F32) { float x;memcpy(&x,&raw,4);v=x; }
-    *out=v*p->scale+p->offset;return isfinite(*out);
+    return v*p->scale+p->offset;
 }
 int pc_mc_accept(pc_mc *m,size_t index,int writing,const unsigned char *bytes,size_t n,uint64_t now,uint64_t epoch,unsigned *end)
 {
     int total=pc_mc_response_length(bytes,n);if(total<=0||(size_t)total!=n) return -1;
-    *end=u16(bytes+9);if(*end) return -2;
-    if(writing) return n==11?1:-1;
+    *end=u16(bytes+9);
+    if(writing) {
+        if(*end) return -2;
+        return n==11?1:-1;
+    }
     if(!m||index>=m->batches) return -1;
     const pc_mc_batch *b=m->plans+index;const unsigned char *payload=bytes+11;
     size_t expected=b->bit?(b->count+1)/2:b->count*2;
-    if(n!=11+expected) return -1;
-    if(b->bit) for(unsigned i=0;i<expected*2;i++) {
+    if(!*end&&n!=11+expected) return -1;
+    if(!*end&&b->bit) for(unsigned i=0;i<expected*2;i++) {
         unsigned bit=(payload[i/2]>>(i%2?0:4))&15;if(bit>1||(i==b->count&&bit)) return -1;
     }
-    double decoded[PC_MC_POINTS];
     for(unsigned k=b->first;k<b->last;k++) {
-        const pc_mc_point *p=m->points+m->sorted[k];unsigned off=p->device.address-b->address;
-        if(b->bit) decoded[k]=(payload[off/2]>>(off%2?0:4))&1;
-        else if(!decode(p,payload+off*2,decoded+k)) return -1;
+        unsigned index=m->sorted[k];
+        const pc_mc_point *p=&m->points[index];
+        unsigned off=p->device.address-b->address;
+        double sample=NAN;
+        if(!*end) sample=b->bit?(double)((payload[off/2]>>(off%2?0:4))&1):decode(p,payload+off*2);
+        pc_value_observe_number(&m->values[index],sample,now,epoch);
     }
-    for(unsigned k=b->first;k<b->last;k++) {
-        pc_value *v=m->values+m->sorted[k];v->value=decoded[k];v->quality=PC_VALUE_GOOD;v->timestamp_ms=epoch;v->observed_ms=now;v->revision++;
-    }
-    return 1;
+    return *end?-2:1;
 }
 static int encode(const pc_mc_point *p,double value,unsigned char *out)
 {
     if(!isfinite(value)) return 0;
     if(p->device.bit) { if(value!=0&&value!=1) return 0;out[0]=(unsigned char)value;return 1; }
-    double raw=(value-p->offset)/p->scale;if(!isfinite(raw)) return 0;uint32_t bits;
+    double raw=p->type==PC_VALUE_F32?(value-p->offset)/p->scale:pc_write_raw(value,p->scale,p->offset,0);
+    if(!isfinite(raw)) return 0;
+    uint32_t bits;
     if(p->type==PC_VALUE_F32) { if(fabs(raw)>FLT_MAX) return 0;float f=(float)raw;memcpy(&bits,&f,4); }
     else {
         double lo=p->type==PC_VALUE_I16?-32768:p->type==PC_VALUE_I32?-2147483648.0:0;
@@ -166,6 +171,7 @@ void pc_mc_write_state(pc_mc *m,const size_t *indices,size_t n,enum pc_value_wri
     for(size_t i=0;m&&i<n;i++) if(indices[i]<m->count) {
         pc_value *v=m->values+indices[i];const pc_mc_point *written=m->points+indices[i];
         v->write_result=result;v->written_ms=epoch;
+        if(result==PC_WRITE_NONE) continue; /* A queued write never reached the PLC. */
         for(size_t j=0;j<m->count;j++) {
             const pc_mc_point *alias=m->points+j;
             if(alias->device.code==written->device.code&&alias->device.address<written->device.address+pc_mc_width(written)&&written->device.address<alias->device.address+pc_mc_width(alias))

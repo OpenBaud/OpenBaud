@@ -149,20 +149,20 @@ exec /usr/local/gw-agent/gw-agent --port 18436
 
     # Verify the published one-click client against the candidate as well as
     # the original v0.3.0 bootstrap. This VM has no access to a field gateway.
-    prev="openbaud-0.3.1-linux-arm64"
-    release_url="https://github.com/OpenBaud/OpenBaud/releases/download/v0.3.1/"+prev+".tar.gz"
+    prev="openbaud-0.3.2-linux-arm64"
+    release_url="https://github.com/OpenBaud/OpenBaud/releases/download/v0.3.2/"+prev+".tar.gz"
     with urlopen(release_url,timeout=30) as response:
         previous=response.read(4*1024*1024)
-    assert hashlib.sha256(previous).hexdigest()=="2334d0f1c9f8178d82905ede7e7a2d1d158abf618ccbc37766f431d366a02f9e"
+    assert hashlib.sha256(previous).hexdigest()=="f8dc7767827abb89dba696ee8c976e15a7a87faef41902eadb6417de7f01d7a6"
     run("systemctl","stop","gw-agent.service")
     original_helper=(DIR/"shipped-helper").read_bytes()
     with tarfile.open(fileobj=io.BytesIO(previous)) as t:
         executable(GW,t.extractfile(prev+"/gw-agent").read())
         executable(DIR/"shipped-helper",t.extractfile(prev+"/openbaud-update").read())
     run("systemctl","start","gw-agent.service")
-    wait_for(lambda:api("status")["version"]=="0.3.1",30)
+    wait_for(lambda:api("status")["version"]=="0.3.2",30)
     confirm_release(key, version)
-    print("PASS published v0.3.1 one-click upgrade to the release candidate",flush=True)
+    print("PASS published v0.3.2 one-click upgrade to the release candidate",flush=True)
 
     executable(DIR/"shipped-helper",original_helper)
     shutil.copy(ROOT/".build/ci-next.tgz", DIR/"next.tgz")

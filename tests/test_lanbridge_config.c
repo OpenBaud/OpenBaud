@@ -22,7 +22,7 @@ int main(int argc, char **argv)
     assert(ctx && EVP_DigestSignInit(ctx, NULL, NULL, NULL, key) == 1 &&
            EVP_DigestSign(ctx, signature, &size, (unsigned char *)canonical, strlen(canonical)) == 1);
     EVP_EncodeBlock((unsigned char *)sig64, signature, 64);
-    EVP_MD_CTX_free(ctx); EVP_PKEY_free(key);
+    EVP_MD_CTX_free(ctx);
     cJSON *package = cJSON_CreateObject();
     cJSON_AddStringToObject(package, "role", "gateway"); cJSON_AddStringToObject(package, "site", "test-site");
     cJSON_AddNumberToObject(package, "site_id", 42); cJSON_AddStringToObject(package, "address", "100.64.42.2/24");
@@ -33,6 +33,18 @@ int main(int argc, char **argv)
     lb_trust trust = {0}; strcpy(trust.hub_key, hub64); strcpy(trust.signing_key, pub64);
     lb_config config = {0}, parsed;
     assert(lb_assignment(package, &trust, &config) == 0 && config.site == 42);
+    /* Valid signature over a prefix the native network cannot apply. */
+    char *prefix = strstr(canonical, "/24"); assert(prefix);
+    memcpy(prefix, "/32", 3);
+    ctx = EVP_MD_CTX_new(); size = sizeof(signature);
+    assert(ctx && EVP_DigestSignInit(ctx, NULL, NULL, NULL, key) == 1 &&
+           EVP_DigestSign(ctx, signature, &size, (unsigned char *)canonical, strlen(canonical)) == 1);
+    char other_sig[89]; EVP_EncodeBlock((unsigned char *)other_sig, signature, 64);
+    EVP_MD_CTX_free(ctx); EVP_PKEY_free(key);
+    cJSON *other = cJSON_Duplicate(package, 1); assert(other);
+    cJSON_SetValuestring(cJSON_GetObjectItem(other, "address"), "100.64.42.2/32");
+    cJSON_SetValuestring(cJSON_GetObjectItem(other, "sig"), other_sig);
+    assert(lb_assignment(other, &trust, &parsed)); cJSON_Delete(other);
     char *text = lb_config_text(&config); assert(text && !lb_config_parse(text, &parsed));
     assert(parsed.site == config.site && !strcmp(parsed.address, "100.64.42.2"));
     char *bad; assert(asprintf(&bad, "%sSITE_ID=43\n", text) > 0);

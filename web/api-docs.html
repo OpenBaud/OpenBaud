@@ -1,0 +1,486 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>设备数据 API · OpenBaud</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23212121'/%3E%3Ctext x='16' y='23' text-anchor='middle' font-family='Arial' font-size='23' fill='white'%3EO%3C/text%3E%3C/svg%3E">
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #fff; --ink: #1d1d1f; --secondary: #515154; --muted: #626267;
+  --surface: #f5f5f7; --raised: #fbfbfd; --line: #dedee2;
+  --blue: #06c; --selection: #eaf3ff; --nav-glass: rgba(255,255,255,.89);
+  --get-bg: #e2f3ea; --get-ink: #186640; --post-bg: #e8effc; --post-ink: #28569e;
+  font: 16px/1.65 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
+  background: var(--paper); color: var(--ink); -webkit-font-smoothing: antialiased;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --paper:#121213; --ink:#f5f5f7; --secondary:#c2c2c7; --muted:#aaaab1; --surface:#202023; --raised:#19191c; --line:#39393d; --blue:#76baff; --selection:#20344c; --nav-glass:rgba(20,20,22,.9); --get-bg:#18382b; --get-ink:#8cdbad; --post-bg:#20334c; --post-ink:#a4caff; }
+}
+* {box-sizing:border-box} body {margin:0}
+a {color:var(--blue);text-decoration:none} a:hover {text-decoration:underline;text-underline-offset:3px}
+:focus-visible {outline:3px solid var(--blue);outline-offset:3px;border-radius:4px}
+header {position:sticky;z-index:5;top:0;background:var(--nav-glass);backdrop-filter:saturate(160%) blur(20px);border-bottom:1px solid var(--line)}
+.shell,.bar,.layout {max-width:1184px;margin:auto;padding-inline:44px}
+.bar {height:58px;display:flex;align-items:center;justify-content:space-between;gap:14px}
+.identity {display:flex;align-items:center;gap:15px;min-width:0}.wordmark {color:var(--ink);font-size:21px;font-weight:680;letter-spacing:-1px;line-height:1}
+.brand-context {color:var(--secondary);font-size:14px;border-left:1px solid var(--line);padding-left:15px}
+.back {color:var(--blue);font-size:14px}.back::after {content:" ›";font-size:18px;vertical-align:-1px}
+.hero {background:var(--raised);border-bottom:1px solid var(--line)}.hero .shell {padding-block:clamp(36px,5vw,66px) clamp(29px,3.8vw,50px)}
+h1,h2,p {margin:0}h1,h2 {text-wrap:balance;color:var(--ink)}
+h1 {font-size:clamp(40px,5.5vw,72px);line-height:1.08;letter-spacing:-.062em;font-weight:680}
+.lead {font-size:clamp(17px,1.6vw,20px);line-height:1.55;color:var(--secondary);max-width:42em;margin-top:17px;letter-spacing:-.016em}
+.pathline {margin:20px 0 0;display:flex;align-items:center;gap:7px 12px;flex-wrap:wrap;font-size:14px;color:var(--muted)}
+.pathline a {white-space:nowrap}.pathline span {color:var(--muted)}
+.layout {display:grid;grid-template-columns:184px minmax(0,1fr);gap:clamp(40px,5vw,78px);align-items:start}
+aside {position:sticky;top:77px;padding:24px 0;max-height:calc(100vh - 85px);overflow:auto}
+.toc {margin:0}.toc summary {font-size:13px;color:var(--muted);font-weight:650;list-style:none;margin-bottom:10px}
+.toc summary::-webkit-details-marker {display:none}.toc summary:after {content:"⌄";display:inline-block;margin-left:7px}
+.toc[open] summary:after {transform:rotate(180deg)}nav {display:grid;gap:2px}
+nav a {border-radius:7px;color:var(--secondary);font-size:14px;padding:5px 10px;line-height:1.48}
+nav a:hover {color:var(--ink);background:var(--surface);text-decoration:none}
+nav a[aria-current] {color:var(--blue);background:var(--selection);font-weight:600}
+main {min-width:0;padding-bottom:48px}section {padding:34px 0 38px;scroll-margin-top:76px;border-bottom:1px solid var(--line)}
+h2 {font-size:clamp(26px,2.8vw,36px);line-height:1.2;letter-spacing:-.043em;font-weight:660;margin-bottom:10px}
+p {margin:10px 0;color:var(--secondary)}strong {color:var(--ink)}
+code,pre {font-family:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+p code,td code,li code {font-size:.88em;color:var(--ink);overflow-wrap:anywhere}
+.route {display:flex;align-items:center;gap:9px;margin:12px 0;background:var(--raised);border:1px solid var(--line);border-radius:10px;padding:8px 12px;width:fit-content;max-width:100%}
+.route b {font:680 11px/1.55 ui-monospace,Consolas,monospace;letter-spacing:.02em;border-radius:5px;padding:2px 6px}
+.get {color:var(--get-ink);background:var(--get-bg)}.post {color:var(--post-ink);background:var(--post-bg)}
+.route code {font-size:14px;line-height:1.4;overflow-wrap:anywhere}
+.table-wrap {overflow:auto}table {width:100%;border-collapse:collapse;font-size:14px;text-align:left;margin:10px 0}
+td,th {padding:10px 12px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}td {color:var(--secondary)}th {font-size:13px;color:var(--muted);font-weight:600}th:first-child {width:29%}
+.codebox {background:var(--surface);border:1px solid var(--line);border-radius:14px;margin:14px 0;overflow:hidden}
+.codebar {padding:8px 15px;min-height:39px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:center;color:var(--muted);font-size:12px;font-weight:600;gap:10px}
+.copy {border:0;background:transparent;color:var(--blue);font:inherit;padding:3px 6px;cursor:pointer;border-radius:5px}
+.copy:hover {background:var(--selection)}pre {margin:0;padding:16px;font-size:13px;line-height:1.68;overflow-x:auto;tab-size:4;color:var(--ink)}.long pre {max-height:36rem}
+details {margin-top:13px}summary {cursor:pointer;color:var(--blue);width:fit-content;font-size:14px}summary:hover {text-decoration:underline}.sr {position:absolute;left:-9999px}
+@media(max-width:760px) {
+  .shell,.bar,.layout {padding-inline:20px}.bar {height:50px}.wordmark {font-size:19px}.identity {gap:10px}.brand-context {padding-left:10px;font-size:12px}.back {font-size:13px}
+  .hero .shell {padding-block:31px 24px}.lead {font-size:16px}.pathline {font-size:13px;gap:4px 8px;margin-top:14px}
+  .layout {display:block}aside {position:static;max-height:none;padding:0;border-bottom:1px solid var(--line);overflow:visible}
+  .toc summary {width:100%;margin:0;padding:12px 0;color:var(--blue)}.toc summary:after {float:right;margin-right:4px}
+  nav {grid-template-columns:repeat(2,minmax(0,1fr));padding-bottom:12px;gap:2px}nav a {padding:5px 6px;font-size:13px}
+  section {padding:25px 0 27px;scroll-margin-top:65px}.route {gap:6px}.route code {font-size:13px}th:first-child {width:34%}pre {padding:12px}.codebar {padding-inline:12px}
+}
+@media print {
+  header,aside,.copy {display:none}.layout,.shell {display:block;max-width:none;padding:0}.hero .shell {padding:0}.hero {border:0}
+  section {padding:14px 0}.codebox,.codebar,.route {background:white;color:black;border-color:#bbb}
+  pre {white-space:pre-wrap}.long pre {max-height:none}
+}
+
+h3 {font-size:16px;line-height:1.45;margin:20px 0 7px;letter-spacing:-.015em} .request-meta {color:var(--muted);font-size:14px}.request-meta code {color:var(--ink)}.api-params th:first-child{width:24%}.api-params td:nth-child(3){white-space:nowrap}.table-wrap table{overflow-wrap:anywhere}details.sdk[open]>summary{margin-bottom:12px}.codebox pre code[data-example="response"]{color:var(--secondary)} @media(max-width:520px){.api-params td,.api-params th{padding-right:6px;font-size:13px}.api-params td:first-child{min-width:65px}}
+</style></head><body><header><div class="bar"><div class="identity"><a class="wordmark" href="/">OpenBaud</a><span class="brand-context">开发者文档</span></div><a class="back" href="/">网关首页</a></div></header>
+<div class="hero"><div class="shell"><h1>设备数据 API</h1><p class="lead">供业务软件服务端接入 OpenBaud 0.3.3。按设备找到点位，读取实时值，再把对应的历史序列接入报表或趋势图。</p><p class="pathline"><a href="#devices">设备实例</a> <span aria-hidden="true">›</span> <a href="#points">点位 key</a> <span aria-hidden="true">›</span> <a href="#series">历史序列 ID</a> <span aria-hidden="true">›</span> <a href="#query">时间区间</a></p></div></div>
+<div class="layout"><aside><details class="toc" open><summary id="toc-title">本页目录</summary><nav aria-labelledby="toc-title"><a href="#access">连接与鉴权</a><a href="#devices">查找设备</a><a href="#points">点位与实时值</a><a href="#status">历史库状态</a><a href="#datasets">历史数据集</a><a href="#series">历史点位序列</a><a href="#latest">历史最新样本</a><a href="#query">获取点位历史数据</a><a href="#example">业务软件调用示例</a><a href="#errors">状态码与排查</a></nav></details></aside><main>
+<section id="access">
+<h2>连接与鉴权</h2>
+<p>在业务软件的服务端配置网关地址和管理员为该系统创建的第三方只读密钥。接口返回 JSON，Java、C#、Python 等语言均可使用各自的 HTTP 客户端调用。</p>
+<div class="codebox "><div class="codebar"><span>网关基础地址</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="base">http://192.0.2.10:8080</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">请求头</th><th scope="col">何时传入</th><th scope="col">取值</th></tr></thead><tbody>
+<tr><td><code>X-GW-Token</code></td><td>每个接口</td><td>该系统的第三方只读密钥，由服务端安全配置提供。</td></tr>
+<tr><td><code>Content-Type</code></td><td>带请求体的 POST</td><td>application/json，正文按 UTF-8 编码。</td></tr>
+<tr><td><code>X-GW-Setup</code></td><td>POST /api/plugins</td><td>固定为 1。用于设备与点位查询。</td></tr>
+</tbody></table></div>
+<h3>领取第三方只读密钥</h3><p>管理员登录网关，进入「设置 → 设备维护 → 第三方 API 凭据」，填写外部系统名称并选择「创建只读密钥」。新密钥仅显示一次，请复制到第三方服务端的安全配置中。每个系统可单独撤销，无需在网关安装或登记应用。</p>
+<h3>接入顺序</h3><p>实时看板使用设备实例 ID 和点位 <code>key</code>。历史报表先用 <code>sourceInstanceId</code> 找到数据集，再按 <code>key</code> 找到对应的 <code>seriesId</code>。网页或移动端可通过自己的业务后端读取，凭据保存在服务端。</p>
+<p>下文的设备、序列和读数均为示例。联调时用上一步返回的标识替换示例 ID。</p></section>
+<section id="devices">
+<h2>查找采集设备</h2><div class="route"><b class="post">POST</b><code>/api/plugins</code></div>
+<p>业务系统建立设备下拉列表时调用。返回已安装插件中有可发现点位的设备实例。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code> · <code>Content-Type: application/json</code> · <code>X-GW-Setup: 1</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>action</code></td><td>string</td><td>必填</td><td>固定为 variables。</td></tr>
+<tr><td><code>offset</code></td><td>integer</td><td>可选</td><td>从 0 开始，默认 0。</td></tr>
+<tr><td><code>limit</code></td><td>integer</td><td>可选</td><td>每页 1–128 条，默认 64。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求体 · JSON</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">{
+  "action": "variables",
+  "offset": 0,
+  "limit": 64
+}</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "sources": [
+    {
+      "id": "meter-01",
+      "name": "一号温度计",
+      "protocol": "modbus-rtu",
+      "enabled": true,
+      "running": true,
+      "pointCount": 1
+    }
+  ],
+  "total": 1,
+  "nextOffset": null
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>sources[].id</code></td><td>string</td><td>设备实例 ID。作为点位查询的 instanceId。</td></tr>
+<tr><td><code>sources[].name / protocol</code></td><td>string</td><td>显示名称和协议。名称用于展示，ID 用于关联。</td></tr>
+<tr><td><code>sources[].enabled / running</code></td><td>boolean</td><td>是否启用、实例是否正在运行。</td></tr>
+<tr><td><code>sources[].pointCount</code></td><td>integer</td><td>可发现的点位数量。</td></tr>
+<tr><td><code>total / nextOffset</code></td><td>integer / integer 或 null</td><td>总数及下页偏移量。nextOffset 为 null 时结束。</td></tr>
+</tbody></table></div>
+</section>
+<section id="points">
+<h2>读取点位与实时值</h2><div class="route"><b class="post">POST</b><code>/api/plugins</code></div>
+<p>选定设备后调用。一次返回点位定义和最近运行快照，不会触发现场轮询。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code> · <code>Content-Type: application/json</code> · <code>X-GW-Setup: 1</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>action</code></td><td>string</td><td>必填</td><td>固定为 variables。</td></tr>
+<tr><td><code>instanceId</code></td><td>string</td><td>必填</td><td>设备列表返回的 sources[].id。</td></tr>
+<tr><td><code>offset / limit</code></td><td>integer</td><td>可选</td><td>offset 默认 0；limit 为 1–128，默认 64。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求体 · JSON</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">{
+  "action": "variables",
+  "instanceId": "meter-01",
+  "offset": 0,
+  "limit": 64
+}</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "instanceId": "meter-01",
+  "points": [
+    {
+      "key": "temp",
+      "name": "温度",
+      "unit": "°C",
+      "type": "float64",
+      "hasValue": true,
+      "value": 23.6,
+      "quality": "good",
+      "timestampMs": 1796173200000,
+      "writable": false
+    }
+  ],
+  "total": 1,
+  "nextOffset": null
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>points[].key / name</code></td><td>string</td><td>key 在设备内标识点位，name 用于展示。unit 可能缺省。</td></tr>
+<tr><td><code>points[].type / writable</code></td><td>string / boolean</td><td>点位数据类型、可写能力（如有）。第三方密钥只有读取权限。</td></tr>
+<tr><td><code>points[].hasValue / value</code></td><td>boolean / number 或 boolean</td><td>hasValue 为 true 时取 value。0 和 false 都是有效值。为 false 时 value 可能缺失。</td></tr>
+<tr><td><code>points[].quality / timestampMs</code></td><td>string / integer</td><td>质量和采样时间，可缺省。时间单位为 Unix 毫秒。未知质量不能作为良好值。</td></tr>
+<tr><td><code>total / nextOffset</code></td><td>integer / integer 或 null</td><td>继续按 nextOffset 读取，直到返回 null。</td></tr>
+</tbody></table></div>
+</section>
+<section id="status">
+<h2>检查历史库状态</h2><div class="route"><b class="get">GET</b><code>/api/history/status</code></div>
+<p>业务系统可用它区分历史库未就绪、正在记录以及已经停录的状态。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code></p>
+<h3>请求参数</h3>
+<p>无路径参数、查询参数或请求体。</p>
+<div class="codebox "><div class="codebar"><span>请求示例 · 方法与路径</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">GET /api/history/status</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "state": "ready",
+  "recording": true,
+  "storageFault": false,
+  "walCorrupt": false
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>state</code></td><td>string</td><td>ready 表示历史库就绪，还可能为 disabled 或 unavailable。</td></tr>
+<tr><td><code>recording</code></td><td>boolean</td><td>是否正在记录。停录期间，已有序列的最近样本可能较早。</td></tr>
+<tr><td><code>storageFault / walCorrupt</code></td><td>boolean</td><td>存储故障或写前日志损坏标志。</td></tr>
+</tbody></table></div>
+</section>
+<section id="datasets">
+<h2>查找历史数据集</h2><div class="route"><b class="get">GET</b><code>/api/history/datasets</code></div>
+<p>在 items 中匹配 sourceInstanceId 与设备实例 ID，取对应数据集的 id。已有实时值的设备也可能尚未产生历史资料。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>offset</code></td><td>integer</td><td>可选</td><td>页起点，默认 0。</td></tr>
+<tr><td><code>limit</code></td><td>integer</td><td>可选</td><td>每页 1–200 条，默认 50。</td></tr>
+<tr><td><code>sort</code></td><td>string</td><td>可选</td><td>name（默认）或 recent。</td></tr>
+<tr><td><code>search</code></td><td>string</td><td>可选</td><td>按设备名、来源标识、点位名或 key 筛选；放入 URL 时进行编码。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求示例 · 方法与路径</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">GET /api/history/datasets?offset=0&amp;limit=50&amp;sort=name</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "items": [
+    {
+      "id": "11111111111111111111111111111111",
+      "name": "一号温度计",
+      "sourceInstanceId": "meter-01",
+      "seriesCount": 1
+    }
+  ],
+  "total": 1,
+  "offset": 0
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>items[].id</code></td><td>string</td><td>历史数据集 ID，下一步用于路径参数 datasetId。</td></tr>
+<tr><td><code>items[].sourceInstanceId</code></td><td>string 或 null</td><td>来源设备的实例 ID。</td></tr>
+<tr><td><code>items[].seriesCount</code></td><td>integer</td><td>当前历史序列数量。</td></tr>
+<tr><td><code>total / offset</code></td><td>integer</td><td>总数与本页起点。将 offset 加上本页条数，达到 total 或遇到空页时结束。</td></tr>
+</tbody></table></div>
+</section>
+<section id="series">
+<h2>匹配历史点位序列</h2><div class="route"><b class="get">GET</b><code>/api/history/datasets/{datasetId}/series</code></div>
+<p>在设备的数据集内按点位 key 匹配序列。后续读取历史数据时使用序列 ID。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>datasetId</code></td><td>string · 路径</td><td>必填</td><td>上一接口返回的 items[].id。</td></tr>
+<tr><td><code>includeRetired</code></td><td>boolean · 查询</td><td>可选</td><td>默认只返回当前序列。1 或 true 包含已退役版本。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求示例 · 方法与路径</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">GET /api/history/datasets/11111111111111111111111111111111/series</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "items": [
+    {
+      "id": "22222222222222222222222222222222",
+      "datasetId": "11111111111111111111111111111111",
+      "key": "temp",
+      "name": "温度",
+      "unit": "°C",
+      "type": "f64",
+      "retired": false,
+      "schemaRevision": 1,
+      "levels": [
+        "raw",
+        "s10",
+        "m1"
+      ]
+    }
+  ]
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>items[].id / key</code></td><td>string</td><td>id 是 seriesId；key 对应实时点位 key。</td></tr>
+<tr><td><code>items[].retired / schemaRevision</code></td><td>boolean / integer</td><td>是否已退役及结构版本。读取旧版时同时核对 unit。</td></tr>
+<tr><td><code>items[].levels</code></td><td>array of string</td><td>该序列可查询的粒度，如 raw、s10、m1。</td></tr>
+<tr><td><code>items[].lastObserved / lastGood</code></td><td>object 或 null</td><td>最近观测和最近良好样本。</td></tr>
+</tbody></table></div>
+</section>
+<section id="latest">
+<h2>批量读取历史最新样本</h2><div class="route"><b class="post">POST</b><code>/api/history/latest</code></div>
+<p>一次读取多条序列，适合仪表盘同时展示当前观测和最后一次良好值。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code> · <code>Content-Type: application/json</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>seriesIds</code></td><td>array of string</td><td>必填</td><td>1–128 个不同的历史序列 ID。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求体 · JSON</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">{
+  "seriesIds": [
+    "22222222222222222222222222222222"
+  ]
+}</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{
+  "items": [
+    {
+      "seriesId": "22222222222222222222222222222222",
+      "lastObserved": {
+        "timeMs": 1796173201000,
+        "value": null,
+        "quality": "bad",
+        "epoch": 1,
+        "seq": 42
+      },
+      "lastGood": {
+        "timeMs": 1796173200000,
+        "value": 23.6,
+        "quality": "good",
+        "epoch": 1,
+        "seq": 41
+      }
+    }
+  ]
+}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>items[].seriesId</code></td><td>string</td><td>用来把响应对应到请求的点位。</td></tr>
+<tr><td><code>lastObserved / lastGood</code></td><td>object 或 null</td><td>每个返回项的最近观测和最近良好样本。最近观测失败时，lastGood 可能有更早的值。</td></tr>
+<tr><td><code>样本 timeMs / value</code></td><td>integer / number、boolean 或 null</td><td>采样时间为 Unix 毫秒；无有效读数时 value 可为 null。</td></tr>
+<tr><td><code>样本 quality</code></td><td>string</td><td>good、bad、stale 或 uncertain。结合采样时间展示质量。</td></tr>
+</tbody></table></div>
+</section>
+<section id="query">
+<h2>获取点位历史数据（按时间区间）</h2><div class="route"><b class="post">POST</b><code>/api/history/query</code></div>
+<p>业务报表或趋势图按时间窗口读取。示例请求五分钟数据，实际调用时由业务系统传入选定的起止时间。</p>
+<p class="request-meta">请求头　<code>X-GW-Token</code> · <code>Content-Type: application/json</code></p>
+<h3>请求参数</h3>
+<div class="api-params"><div class="table-wrap"><table><thead><tr><th scope="col">字段</th><th scope="col">类型</th><th scope="col">必填</th><th scope="col">说明</th></tr></thead><tbody>
+<tr><td><code>seriesIds</code></td><td>array of string</td><td>必填</td><td>1–7 个不同的历史序列 ID。</td></tr>
+<tr><td><code>fromMs / toMs</code></td><td>integer</td><td>必填</td><td>Unix 毫秒，起点包含、终点不含。toMs 必须大于 fromMs。</td></tr>
+<tr><td><code>resolution</code></td><td>string</td><td>可选</td><td>默认 auto。指定 raw、s10、m1、m10、h1、d1 时需与点位 levels 匹配。</td></tr>
+<tr><td><code>viewportWidth</code></td><td>integer</td><td>可选</td><td>用于自动选取粒度，范围 1–8192，默认 960。</td></tr>
+<tr><td><code>maxVertices / maxInputRecords</code></td><td>integer</td><td>可选</td><td>可分别限制每序列顶点预算（4–4000）和输入记录预算（1–16777216）。</td></tr>
+<tr><td><code>schemaVersion</code></td><td>integer</td><td>可选</td><td>当前版本为 1。</td></tr>
+</tbody></table></div></div>
+<div class="codebox "><div class="codebar"><span>请求体 · JSON</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="request">{
+  "seriesIds": [
+    "22222222222222222222222222222222"
+  ],
+  "fromMs": 1796173200000,
+  "toMs": 1796173500000,
+  "resolution": "auto",
+  "viewportWidth": 960
+}</code></pre></div>
+<h3>成功响应</h3>
+<div class="codebox "><div class="codebar"><span>200 OK · JSON 节选</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="response">{"schemaVersion":1,"timeAxis":"observedAtMs","timeZone":"UTC",
+ "columns":["startMs","widthMs","level","count","good","bad","stale","uncertain","flags",
+            "firstMs","first","minMs","min","maxMs","max","lastMs","last","mean","std","lastObservedMs"],
+ "series":[{"seriesId":"22222222222222222222222222222222","status":"ok","level":"m1",
+   "truncated":false,"limitedByRetention":false,
+   "buckets":[[1796173200000,60000,"m1",2,2,0,0,0,0,1796173200000,23.5,
+               1796173200000,23.5,1796173201000,23.7,1796173201000,23.7,23.6,0.1414,1796173201000]]}]}</code></pre></div>
+<div class="table-wrap"><table><thead><tr><th scope="col">返回字段</th><th scope="col">类型</th><th scope="col">业务含义</th></tr></thead><tbody>
+<tr><td><code>columns / series[].buckets</code></td><td>array</td><td>按 columns 的顺序解释每行数组；用列名取 startMs、last、min、max、good、bad 等值。</td></tr>
+<tr><td><code>series[].seriesId / level</code></td><td>string</td><td>对应历史序列和实际返回粒度。一个聚合桶可包含多个采样。</td></tr>
+<tr><td><code>series[].status</code></td><td>string</td><td>逐序列检查 ok、partially_unreadable、busy 或 error。</td></tr>
+<tr><td><code>truncated / limitedByRetention</code></td><td>boolean</td><td>每条序列的截断和保留范围标志。截断可缩小区间重查；超出保留期的数据可能缺失。</td></tr>
+<tr><td><code>series[].intervals</code></td><td>array</td><td>采集缺口等区间。空数组和 null 不应当作数值 0。</td></tr>
+</tbody></table></div>
+</section>
+<section id="example"><h2>业务软件调用示例</h2><p>把网关地址和第三方只读密钥交给业务服务的 HTTP 客户端，返回的数据对象可直接用于仪表盘、列表或报表。</p>
+<h3>C# · 仪表盘读取最新样本</h3><p>适用于 .NET 6 及以上。传入已配置 <code>BaseAddress</code> 的 <code>HttpClient</code> 和用户选中的序列 ID；方法返回包含最近观测与最近良好值的对象列表。</p>
+<div class="codebox long"><div class="codebar"><span>C# · 服务层方法</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="csharp">using System;
+using System.Collections.Generic;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+
+public sealed record Sample(long TimeMs, JsonElement Value, string Quality);
+public sealed record LatestPoint(string SeriesId, Sample? LastObserved, Sample? LastGood);
+public sealed record LatestResponse(List&lt;LatestPoint&gt; Items);
+
+public static class GatewayReadings
+{
+    // client.BaseAddress 由服务端配置，HttpClient 由宿主复用。
+    public static async Task&lt;IReadOnlyList&lt;LatestPoint&gt;&gt; ReadLatestAsync(
+        HttpClient client, string readToken, string[] seriesIds,
+        CancellationToken cancellationToken = default)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/history/latest");
+        request.Headers.Add("X-GW-Token", readToken);
+        request.Content = new StringContent(JsonSerializer.Serialize(new { seriesIds }),
+            Encoding.UTF8, "application/json");
+        using var response = await client.SendAsync(request, cancellationToken);
+        response.EnsureSuccessStatusCode();
+        var result = await response.Content.ReadFromJsonAsync&lt;LatestResponse&gt;(
+            cancellationToken: cancellationToken);
+        return result?.Items ?? throw new JsonException("响应缺少 items");
+    }
+}</code></pre></div>
+<details class="sdk"><summary>Python · 从业务选中的设备和点位生成趋势视图</summary><p>用标准库封装网关调用。实时快照、最近样本和按列名解析的历史桶分别返回给调用方。网关返回非成功状态时，调用方可捕获 <code>urllib.error.HTTPError</code> 并按状态码处理。</p>
+<div class="codebox long"><div class="codebar"><span>Python · 网关客户端</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="python">import json
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+
+class GatewayClient:
+    def __init__(self, base_url, token):
+        self.base_url = base_url.rstrip("/")
+        self.token = token
+
+    def _request(self, path, body=None):
+        headers = {"X-GW-Token": self.token}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        if path == "/api/plugins":
+            headers["X-GW-Setup"] = "1"
+        req = Request(self.base_url + path, data=data, headers=headers)
+        with urlopen(req, timeout=15) as response:
+            return json.load(response)
+
+    def variables(self, instance_id=None):
+        offset = 0
+        while offset is not None:
+            body = {"action": "variables", "offset": offset, "limit": 64}
+            if instance_id is not None:
+                body["instanceId"] = instance_id
+            page = self._request("/api/plugins", body)
+            yield from page["points" if instance_id is not None else "sources"]
+            offset = page["nextOffset"]
+
+    def datasets(self):
+        offset = 0
+        while True:
+            page = self._request("/api/history/datasets?" +
+                                 urlencode({"offset": offset, "limit": 50}))
+            yield from page["items"]
+            offset += len(page["items"])
+            if not page["items"] or offset &gt;= page["total"]:
+                return
+
+    def series_for_point(self, instance_id, key):
+        for dataset in self.datasets():
+            if dataset.get("sourceInstanceId") == instance_id:
+                path = "/api/history/datasets/" + quote(dataset["id"], safe="") + "/series"
+                for series in self._request(path)["items"]:
+                    if series["key"] == key:
+                        return series["id"]
+        return None
+
+    def latest(self, series_ids):
+        return self._request("/api/history/latest", {"seriesIds": series_ids})["items"]
+
+    def trend(self, series_id, from_ms, to_ms):
+        result = self._request("/api/history/query", {
+            "seriesIds": [series_id], "fromMs": from_ms, "toMs": to_ms,
+            "resolution": "auto", "viewportWidth": 960
+        })
+        series = result["series"][0]
+        rows = [dict(zip(result["columns"], row)) for row in series.get("buckets", [])]
+        return {**series, "buckets": rows}</code></pre></div><div class="codebox long"><div class="codebar"><span>Python · 业务层调用</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="python-use">def load_trend_view(client, instance_id, point_key, from_ms, to_ms):
+    point = next((p for p in client.variables(instance_id) if p["key"] == point_key), None)
+    series_id = client.series_for_point(instance_id, point_key)
+    return {
+        "live": point,
+        "latest": client.latest([series_id])[0] if series_id else None,
+        "trend": client.trend(series_id, from_ms, to_ms) if series_id else None
+    }
+
+# 在服务端请求处理函数中，传入应用配置的网关地址和只读凭据。
+# client = GatewayClient(settings.gateway_url, settings.gateway_read_token)
+# model = load_trend_view(client, selected_device_id, selected_point_key, from_ms, to_ms)</code></pre></div></details></section>
+<section id="errors"><h2>状态码与排查</h2><div class="table-wrap"><table><thead><tr><th>HTTP 状态</th><th>处理方式</th></tr></thead><tbody><tr><td><code>400</code></td><td>检查 JSON、ID 数量、毫秒时间范围与分辨率。历史接口若返回 level_unavailable，请检查序列的 levels。</td></tr><tr><td><code>401</code></td><td>凭据缺失、无效或已轮换。检查 X-GW-Token 请求头。</td></tr><tr><td><code>403</code></td><td>检查 /api/plugins 的 X-GW-Setup: 1 和 action=variables。第三方密钥仅开放上述读取操作。</td></tr><tr><td><code>404</code></td><td>设备、数据集或序列已不存在。重新发现对应 ID。</td></tr><tr><td><code>409</code></td><td>历史库未启用或不可用时，先读取 /api/history/status 确认状态。</td></tr><tr><td><code>413 / 503</code></td><td>请求过大时拆分；服务繁忙时退避后重试。</td></tr></tbody></table></div><div class="codebox "><div class="codebar"><span>404 · 历史序列已不存在</span><button type="button" class="copy" hidden>复制</button></div><pre><code data-example="error">{
+  "code": "series_not_found",
+  "error": "点位不存在或已删除"
+}</code></pre></div></section>
+</main></div><div id="notice" class="sr" aria-live="polite"></div>
+<script>
+(() => {
+  if (location.protocol === "http:" || location.protocol === "https:") {
+    const sample = document.querySelector('[data-example="base"]');
+    sample.textContent = sample.textContent.replace("http://192.0.2.10:8080",location.origin);
+  }
+  for (const btn of document.querySelectorAll(".copy")) {
+    btn.hidden=false;
+    btn.onclick = async () => {
+      const code = btn.closest(".codebox").querySelector("code");
+      try {
+        if (navigator.clipboard && window.isSecureContext) await navigator.clipboard.writeText(code.textContent);
+        else {
+          const selection = getSelection(), range = document.createRange();
+          range.selectNodeContents(code); selection.removeAllRanges(); selection.addRange(range);
+          if (!document.execCommand("copy")) throw Error();
+          selection.removeAllRanges();
+        }
+        btn.textContent = "已复制";
+      } catch { btn.textContent = "请选中文本复制"; }
+      document.getElementById("notice").textContent = btn.textContent;
+      setTimeout(() => {btn.textContent = "复制";}, 1800);
+    };
+  }
+  const links = [...document.querySelectorAll("nav a")];
+  const toc = document.querySelector(".toc"), mobile = matchMedia("(max-width:760px)");
+  const fitToc = () => { toc.open = !mobile.matches; };
+  fitToc(); mobile.addEventListener("change",fitToc);
+  for (const link of links) link.addEventListener("click",() => { if (mobile.matches) toc.open = false; });
+
+  function mark() {
+    let selected = links[0];
+    for (const a of links) if (document.querySelector(a.hash).getBoundingClientRect().top <= 84) selected = a;
+    for (const a of links) if (a === selected) a.setAttribute("aria-current","location"); else a.removeAttribute("aria-current");
+  }
+  addEventListener("scroll", mark, {passive:true}); mark();
+})();
+</script></body></html>

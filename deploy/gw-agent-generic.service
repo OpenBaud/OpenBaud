@@ -1,0 +1,15 @@
+[Unit]
+Description=OpenBaud gateway
+After=network.target
+
+[Service]
+Type=simple
+WorkingDirectory=/usr/local/gw-agent
+Environment=CODEX_HOME=/root/.codex
+EnvironmentFile=/etc/gw-agent/auth.env
+ExecStart=/usr/local/gw-agent/gw-agent --port 8080
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

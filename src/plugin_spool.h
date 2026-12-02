@@ -31,4 +31,5 @@ void plugin_spool_rewind(plugin_spool *);                    /* connection lost:
 void plugin_spool_sync(plugin_spool *, uint64_t now_ms, int force);
 void plugin_spool_stats_get(plugin_spool *, plugin_spool_stats *);
 int plugin_spool_remove(const char *directory);
+int plugin_spool_make_dirs(const char *directory);
 #endif

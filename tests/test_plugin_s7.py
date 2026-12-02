@@ -23,7 +23,7 @@ def ack(reference,function,data=b'',params=None,error=0):
 class PLC:
     def __init__(self):
         self.socket=socket.socket();self.socket.bind(('127.0.0.1',0));self.port=self.socket.getsockname()[1];self.socket.listen();self.socket.settimeout(.1)
-        self.stop=threading.Event();self.hold=threading.Event();self.read_held=threading.Event();self.clients=[];self.memory={};self.requests=[];self.handshakes=[];self.failures=[];self.mode='';self.handshake_mode='';self.write_mode='';self.fragment=0;self.segment=False
+        self.stop=threading.Event();self.hold=threading.Event();self.read_held=threading.Event();self.clients=[];self.memory={};self.requests=[];self.handshakes=[];self.failures=[];self.mode='';self.read_modes={};self.handshake_mode='';self.write_mode='';self.fragment=0;self.segment=False
         self.thread=threading.Thread(target=self.run);self.thread.start()
     def put(self,address,data,area=0x84,db=1):
         for i,value in enumerate(data):self.memory[area,db,address+i]=value
@@ -84,7 +84,7 @@ class PLC:
                     transport=spec[3];count,db=struct.unpack('>HH',spec[4:8]);area=spec[8];address=int.from_bytes(spec[9:12],'big');writing=function==5
                     assert transport in (1,2) and 1<=count<=128 and area in (0x81,0x82,0x83,0x84) and (area==0x84 or db==0)
                     payload=job[24:];self.requests.append(dict(command=function,area=area,db=db,address=address//8,bit=address%8,transport=transport,count=count,reference=reference,payload=payload.hex()))
-                    mode=self.write_mode if writing else self.mode
+                    mode=self.write_mode if writing else self.read_modes.get(address//8,self.mode)
                     if writing:
                         assert area!=0x81 and payload[0]==0 and payload[1]==(3 if transport==1 else 4) and int.from_bytes(payload[2:4],'big')==(1 if transport==1 else count*8)
                         assert len(payload)==4+(1 if transport==1 else count)
@@ -153,7 +153,7 @@ def main():
         passed('lost write acknowledgement stays uncertain despite actual readback and never automatically resends')
         for mode in ('reference','function','tpkt','length','extra','short','cotp','overflow','bits_length','item','header','drip'):
             plc.mode=mode;rt.wait('s7',lambda s:bool(s.get('error')));plc.mode='';good()
-        passed('wrong reference/function/length/COTP, unsolicited packets, reassembly overflow, PLC errors and slow fragments close and recover')
+        passed('wrong reference/function/length/COTP, unsolicited packets, reassembly overflow, PLC errors and slow fragments are reported and recover')
         plc.hold.clear();plc.read_held.clear();plc.mode='hold';assert plc.read_held.wait(3);before=len(plc.writes());call([dict(key='value',value=777)]);state('not_sent');assert len(plc.writes())==before
         plc.mode='';plc.hold.set();good();assert len(plc.writes())==before
         passed('a failed read cancels its queued unsent write without extending the read deadline or replaying the command')

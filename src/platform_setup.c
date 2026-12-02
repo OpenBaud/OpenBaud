@@ -19,21 +19,22 @@ typedef struct {
 } ap_profile;
 static struct {
     sd_bus *bus;
+    sd_bus_message *profile_paths;
     sd_bus_slot *time_slot, *ap_slot;
     int fd, epfd;
     long long reconnect, clock_due, ap_due, ap_scan_due, offline_since, time_deadline;
     int time_phase, ap_phase, time_available, ntp_available, ntp_running, synced, time_action, resume_ntp,
         ap_active, ap_available, time_failed, ntp_reload_pending, ap_start;
-    int count, index, selected, internet;
+    int count, found_count, internet;
     unsigned rescue_revision, ap_revision;
     int64_t manual_usec;
     long long manual_at;
     char unit_path[192], ntp_unit[64], timezone[80], time_message[256], ap_message[256], device[192], ap_connection[192];
-    ap_profile profiles[MAX_PROFILES];
+    ap_profile profiles[MAX_PROFILES], found[MAX_PROFILES], reading;
 } p;
 enum { T_CLOCK, T_UNIT, T_STATE, T_ENABLE, T_START, T_DISABLE, T_STOP, T_WAIT_STOP, T_SET, T_WAIT_START,
        T_RESTORE, T_WAIT_RESTORE, T_RELOAD };
-enum { A_LIST, A_PROFILE, A_DEVICE, A_STATE, A_ACTIVE, A_ACTIVATE, A_VERIFY };
+enum { A_LIST, A_PROFILE, A_LOOKUP, A_TARGET, A_DEVICE, A_STATE, A_ACTIVE, A_ACTIVATE, A_VERIFY };
 enum { AP_INSPECT, AP_MANUAL, AP_AUTOMATIC };
 static int time_reply(sd_bus_message *, void *, sd_bus_error *);
 static int ap_reply(sd_bus_message *, void *, sd_bus_error *);
@@ -337,19 +338,45 @@ static void read_profile(sd_bus_message *m, ap_profile *a)
     }
     sd_bus_message_exit_container(m);
 }
-static int profile_next(void)
+static void keep_profile(void)
 {
-    if (p.index >= p.count) {
-        p.ap_phase = A_LIST;
-        p.ap_due = gw_now_ms() + 10000;
+    ap_profile *a = &p.reading;
+    if (!a->ap || !a->secure || !a->iface[0] || !a->uuid[0]) return;
+    if (p.found_count < MAX_PROFILES) {
+        p.found[p.found_count++] = *a;
+    } else {
         rescue_settings cfg;
         rescue_copy(&cfg);
-        if (select_ap(&cfg) >= 0)
-            return inspect_ap(automatic_due(&cfg, gw_now_ms()) ? AP_AUTOMATIC : AP_INSPECT, &cfg);
-        return 0;
+        if (!strcmp(cfg.profile, a->uuid)) p.found[MAX_PROFILES - 1] = *a;
     }
-    p.ap_phase = A_PROFILE;
-    return call(1, NM, p.profiles[p.index].path, NM ".Settings.Connection", "GetSettings", NULL);
+}
+static void profile_next(void)
+{
+    const char *path;
+    if (p.profile_paths && sd_bus_message_read(p.profile_paths, "o", &path) > 0) {
+        memset(&p.reading, 0, sizeof(p.reading));
+        cp(p.reading.path, sizeof(p.reading.path), path);
+        p.ap_phase = A_PROFILE;
+        if (call(1, NM, path, NM ".Settings.Connection", "GetSettings", NULL) >= 0) return;
+        p.profile_paths = sd_bus_message_unref(p.profile_paths);
+        p.ap_phase = A_LIST;
+        p.ap_due = gw_now_ms() + 3000;
+        return;
+    }
+    p.profile_paths = sd_bus_message_unref(p.profile_paths);
+    p.count = p.found_count;
+    memcpy(p.profiles, p.found, p.count * sizeof(p.profiles[0]));
+    p.ap_available = 1;
+    p.ap_phase = A_LIST;
+    p.ap_due = gw_now_ms() + 10000;
+    rescue_settings cfg;
+    rescue_copy(&cfg);
+    if (select_ap(&cfg) >= 0)
+        inspect_ap(automatic_due(&cfg, gw_now_ms()) ? AP_AUTOMATIC : AP_INSPECT, &cfg);
+    else {
+        p.ap_active = 0;
+        p.ap_message[0] = 0;
+    }
 }
 static int automatic_due(const rescue_settings *cfg, long long now)
 {
@@ -365,7 +392,6 @@ static int ap_reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
     const char *path = NULL;
     if (bad) {
         if (p.ap_phase == A_PROFILE) {
-            p.index++;
             profile_next();
             return 0;
         }
@@ -380,20 +406,37 @@ static int ap_reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
         return 0;
     }
     if (p.ap_phase == A_LIST) {
-        p.ap_available = 1;
         p.ap_scan_due = gw_now_ms() + 30000;
-        p.count = p.index = 0;
+        p.found_count = 0;
         if (sd_bus_message_enter_container(m, 'a', "o") > 0)
-            while (p.count < MAX_PROFILES && sd_bus_message_read(m, "o", &path) > 0) {
-                ap_profile *a = &p.profiles[p.count++];
-                memset(a, 0, sizeof(*a));
-                cp(a->path, sizeof(a->path), path);
-            }
+            p.profile_paths = sd_bus_message_ref(m);
         profile_next();
     } else if (p.ap_phase == A_PROFILE) {
-        read_profile(m, &p.profiles[p.index]);
-        p.index++;
+        read_profile(m, &p.reading);
+        keep_profile();
         profile_next();
+    } else if (p.ap_phase == A_LOOKUP || p.ap_phase == A_TARGET) {
+        if (p.ap_phase == A_LOOKUP) {
+            if (sd_bus_message_read(m, "o", &path) > 0) {
+                memset(&p.reading, 0, sizeof(p.reading));
+                cp(p.reading.path, sizeof(p.reading.path), path);
+                p.ap_phase = A_TARGET;
+                if (call(1, NM, path, NM ".Settings.Connection", "GetSettings", NULL) >= 0) return 0;
+            }
+        } else {
+            rescue_settings cfg;
+            rescue_copy(&cfg);
+            read_profile(m, &p.reading);
+            if (p.ap_revision == cfg.revision && !strcmp(p.reading.uuid, cfg.profile) &&
+                p.reading.ap && p.reading.secure && p.reading.iface[0]) {
+                p.ap_phase = A_DEVICE;
+                if (call(1, NM, NP, NM, "GetDeviceByIpIface", "s", p.reading.iface) >= 0) return 0;
+            }
+        }
+        p.ap_active = 0;
+        p.ap_phase = A_LIST;
+        p.ap_due = gw_now_ms() + 3000;
+        cp(p.ap_message, sizeof(p.ap_message), "热点状态未确认");
     } else if (p.ap_phase == A_DEVICE) {
         if (sd_bus_message_read(m, "o", &path) > 0) {
             cp(p.device, sizeof(p.device), path);
@@ -417,10 +460,10 @@ static int ap_reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
             rescue_copy(&cfg);
             long long now = gw_now_ms();
             p.ap_active = 0;
-            if (p.ap_revision == cfg.revision && select_ap(&cfg) == p.selected &&
+            if (p.ap_revision == cfg.revision && !strcmp(cfg.profile, p.reading.uuid) &&
                 (p.ap_start == AP_MANUAL || automatic_due(&cfg, now))) {
                 p.ap_phase = A_ACTIVATE;
-                if (call(1, NM, NP, NM, "ActivateConnection", "ooo", p.profiles[p.selected].path, p.device, "/") >= 0)
+                if (call(1, NM, NP, NM, "ActivateConnection", "ooo", p.reading.path, p.device, "/") >= 0)
                     return 0;
                 cp(p.ap_message, sizeof(p.ap_message), "热点状态未确认");
             } else {
@@ -438,7 +481,7 @@ static int ap_reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
     } else if (p.ap_phase == A_ACTIVE) {
         if (sd_bus_message_enter_container(m, 'v', "o") > 0)
             sd_bus_message_read(m, "o", &path);
-        if(path && !strcmp(path,p.profiles[p.selected].path)){
+        if(path && !strcmp(path,p.reading.path)){
             p.ap_phase=A_VERIFY;
             if(call(1,NM,p.ap_connection,PR,"Get","ss",NM ".Connection.Active","State")>=0)return 0;
             cp(p.ap_message,sizeof(p.ap_message),"热点状态未确认");
@@ -487,9 +530,8 @@ static int inspect_ap(int mode, const rescue_settings *cfg)
         return -1;
     p.ap_start = mode;
     p.ap_revision = cfg->revision;
-    p.selected = i;
-    p.ap_phase = A_DEVICE;
-    return call(1, NM, NP, NM, "GetDeviceByIpIface", "s", p.profiles[i].iface);
+    p.ap_phase = A_LOOKUP;
+    return call(1, NM, NP "/Settings", NM ".Settings", "GetConnectionByUuid", "s", cfg->profile);
 }
 void platform_ntp_saved(void)
 {
@@ -631,7 +673,6 @@ void platform_setup_init(int epfd)
     memset(&p, 0, sizeof(p));
     p.fd = -1;
     p.epfd = epfd;
-    p.selected = -1;
     p.internet = -1;
     cp(p.ntp_unit, sizeof(p.ntp_unit), getenv("GW_NTP_UNIT") ? getenv("GW_NTP_UNIT") : "ntp.service");
     if (!getenv("GW_DISABLE_NETWORK_SETUP"))
@@ -673,8 +714,8 @@ long long platform_setup_step(int internet)
                 p.clock_due = now;
             }
             p.ap_phase = A_LIST;
-            p.count = p.index = 0;
-            p.selected = -1;
+            p.profile_paths = sd_bus_message_unref(p.profile_paths);
+            p.count = 0;
             p.ap_due = p.ap_scan_due = now;
             p.reconnect = now + 5000;
             return p.reconnect;
@@ -748,6 +789,7 @@ long long platform_setup_step(int internet)
 }
 void platform_setup_close(void)
 {
+    p.profile_paths = sd_bus_message_unref(p.profile_paths);
     p.time_slot = sd_bus_slot_unref(p.time_slot);
     p.ap_slot = sd_bus_slot_unref(p.ap_slot);
     if (p.bus)

@@ -25,7 +25,7 @@ def exact(s,n):
 class PLC:
     def __init__(self):
         self.socket=socket.socket();self.socket.bind(('127.0.0.1',0));self.port=self.socket.getsockname()[1];self.socket.listen();self.socket.settimeout(.1)
-        self.stop=threading.Event();self.clients=[];self.memory={};self.requests=[];self.failures=[];self.mode='';self.fragment=0;self.write_mode='';self.hold=threading.Event()
+        self.stop=threading.Event();self.clients=[];self.memory={};self.requests=[];self.failures=[];self.mode='';self.read_modes={};self.fragment=0;self.write_mode='';self.hold=threading.Event();self.read_held=threading.Event()
         self.thread=threading.Thread(target=self.run);self.thread.start()
     def words(self,address,*values,code=0xa8):
         for i,v in enumerate(values):self.memory[code,address+i]=v
@@ -49,7 +49,7 @@ class PLC:
                     body=exact(peer,size);monitor,command,sub=struct.unpack('<HHH',body[:6]);address=int.from_bytes(body[6:9],'little');code=body[9];count=struct.unpack('<H',body[10:12])[0]
                     assert monitor>0 and command in (0x0401,0x1401) and sub in (0,1) and 1<=count<=64
                     payload=body[12:];writing=command==0x1401;self.requests.append(dict(command=command,code=code,address=address,count=count,payload=payload.hex()))
-                    mode=self.write_mode if writing else self.mode;end=0xc051 if mode=='end' else 0
+                    mode=self.write_mode if writing else self.read_modes.get(address,self.mode);end=0xc051 if mode=='end' else 0
                     if writing:
                         assert len(payload)==((count+1)//2 if sub else count*2)
                         if not end:
@@ -63,6 +63,7 @@ class PLC:
                         assert not payload;data=b''.join(struct.pack('<H',self.memory.get((code,address+i),0)) for i in range(count))
                     if mode=='drop':break
                     if mode=='hold':
+                        if not writing:self.read_held.set()
                         while not self.stop.is_set() and not self.hold.wait(.05):pass
                         if self.stop.is_set():break
                     if end:data=bytes.fromhex('00ffff030001040000')
@@ -123,7 +124,7 @@ def main():
         plc.fragment=0
         for mode in ('route','length','extra','short','end','nibble'):
             plc.mode=mode;rt.wait('mc',lambda s:bool(s.get('error')));plc.mode='';good()
-        passed('wrong route, oversized/short/unsolicited frames, PLC errors and invalid bit nibbles close and recover cleanly')
+        passed('wrong route, oversized/short/unsolicited frames, PLC errors and invalid bit nibbles are reported and recover cleanly')
         start('trial',d=definition(points),trial=True);s=rt.wait('trial',lambda s:s.get('phase')=='trial_success');assert s['data']['ok'];call([dict(key='value',value=1)],expected=409,id='trial');rt.request('remove',id='trial')
         passed('trial verifies real read transactions and cannot write to the PLC')
         mirror=server_config();p=mapping('mirror',area='input',writable=False);p.update(source='instance',sourceInstance='mc',sourceKey='value',maxAgeMs=500);mirror['mappings']=[p];rt.start('mirror',mirror);rt.ready('mirror');wire=Client(mirror['port'])

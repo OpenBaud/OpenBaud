@@ -515,6 +515,7 @@ static void disconnect(plugin_mqtt *n)
 {
     if (n->handle>0) n->io.close(n->owner,n->handle);
     n->handle=0; n->sending=n->sent_mqtt=0; n->pending_job=NULL;
+    for (unsigned i=0;i<n->write.count;i++) n->write.entries[i].packet=0;
     pc_tls_free(n->tls); n->tls=NULL; pc_mqtt_free(n->mqtt); n->mqtt=NULL;
     if(n->controls) memset(n->controls->packets,0,sizeof(n->controls->packets));
 }
@@ -555,9 +556,11 @@ static int mqtt_event(void *context,const pc_mqtt_event *event)
         if (event->code==128) { snprintf(n->error,sizeof(n->error),"MQTT 服务器拒绝主题订阅"); return 0; }
         for (unsigned i=0;i<SUBSCRIPTIONS;i++) if (n->subscribe_id[i]==event->id) { n->subscribe_id[i]=0; n->confirmed++; break; }
     } else if (event->type==PC_MQTT_PUBLISHED) {
-        n->acknowledged++; if (event->id==n->last_publish_id) n->last_acked=n->urgent=1;
-        for (unsigned i=0;event->id&&n->write.active&&i<n->write.count;i++) {
-            mqtt_write_entry *e=&n->write.entries[i];if (e->sent&&e->qos&&e->packet==event->id) e->acked=1;
+        n->acknowledged++;
+        if (event->id&&n->last_publish_qos&&!n->last_uncertain&&!n->last_acked&&event->id==n->last_publish_id) n->last_acked=n->urgent=1;
+        for (unsigned i=0;event->id&&i<n->write.count;i++) {
+            mqtt_write_entry *e=&n->write.entries[i];
+            if (e->packet==event->id) { e->acked=n->urgent=1; e->packet=0; }
         }
         write_update(n,(uint64_t)gw_now_ms(),0);reports_acknowledged(n,event->id);
     } else if (event->type==PC_MQTT_REFUSED) snprintf(n->error,sizeof(n->error),"MQTT 服务器拒绝连接，返回码 %u",event->code);
@@ -762,7 +765,7 @@ plugin_mqtt *plugin_mqtt_new(const cJSON *definition,const cJSON *config,plugin_
         uint8_t digest[32]; (void)pc_sha256_hash(id,strlen(id),digest); strcpy(n->client_id,"gw-");
         for (unsigned i=0;i<10;i++) (void)snprintf(n->client_id+3+2*i,3,"%02x",digest[i]);
     }
-    n->reports=reports_new(n->config,id,trial);n->controls=controls_new(n->config,trial);
+    n->reports=reports_new(n->config,id,trial);n->controls=controls_new(n->config,id,trial);
     if (!trial&&((cJSON_GetArraySize(get(n->config,"reports"))&&!n->reports)||(cJSON_GetArraySize(get(n->config,"controls"))&&!n->controls))) { plugin_mqtt_free(n); return NULL; }   /* not without them */
     n->backoff=number(config,"reconnectMinMs",1000); state(n,"idle"); return n;
 }
@@ -906,7 +909,7 @@ int plugin_mqtt_write_status(plugin_mqtt *n,uint64_t id,pc_device_write *out)
 {
     if (!n||!id||n->write.id!=id) return 0;
     const char *d=n->write.delivery;
-    *out=(pc_device_write){id,!strcmp(d,"device_confirmed")?PC_DELIVERY_ACKNOWLEDGED:!strcmp(d,"pending_puback")||!strcmp(d,"awaiting_readback")?PC_DELIVERY_PENDING:PC_DELIVERY_UNCERTAIN,0};
+    *out=(pc_device_write){.id=id,.delivery=!strcmp(d,"device_confirmed")?PC_DELIVERY_ACKNOWLEDGED:!strcmp(d,"pending_puback")||!strcmp(d,"awaiting_readback")?PC_DELIVERY_PENDING:PC_DELIVERY_UNCERTAIN};
     return 1;
 }
 void plugin_mqtt_write_complete(plugin_mqtt *n,uint64_t id,const pc_device_write *result)

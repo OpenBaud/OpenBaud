@@ -146,7 +146,11 @@ void plugin_native_dialin(plugin_native *n,const dialin_result *r)
     case DIALIN_OFFLINE:
         n->online=0;n->offline_at=r->wall_ms;snprintf(n->reason,sizeof(n->reason),"%s",r->text);
         dialin_rows(n,"设备未连入",1);n->io.status(n->owner,dialin_waiting(n));n->io.report(n->owner,master_sample(n),0);return;
-    case DIALIN_HEARTBEAT_SEEN: n->heartbeat_at=r->wall_ms;return;
+    case DIALIN_HEARTBEAT_SEEN:
+        n->heartbeat_at=r->wall_ms;
+        if(n->io.heartbeat) n->io.heartbeat(n->owner,r->wall_ms);
+        else master_report(n);
+        return;
     case DIALIN_PORT:
         snprintf(n->port_error,sizeof(n->port_error),"%s",r->text);n->io.status(n->owner,dialin_waiting(n));n->io.report(n->owner,master_sample(n),0);return;
     case DIALIN_WRITE_SENT:

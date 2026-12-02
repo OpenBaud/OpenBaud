@@ -2,7 +2,7 @@
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path');
 const acorn=require('acorn'),{JSDOM}=require('jsdom');
 const root=path.resolve(__dirname,'..'), phrases=new Set(), cjk=s=>/[\u3400-\u9fff]/u.test(s);
-const untranslated=new Set(), literalNames=new Set(['Codex','English','Enter','APN','PAP','CHAP','QoS']);
+const untranslated=new Set(), literalNames=new Set(['Codex','OpenBaud','English','Enter','APN','PAP','CHAP','QoS']);
 function checkSourceLabel(value) {
   if(typeof value==='string' && /^[A-Za-z][A-Za-z ]+$/.test(value.trim()) && !literalNames.has(value.trim()))untranslated.add(value.trim());
 }

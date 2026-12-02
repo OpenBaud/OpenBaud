@@ -23,7 +23,8 @@ void pc_mc_invalidate(pc_mc *);
 int pc_mc_response_length(const unsigned char *,size_t);
 size_t pc_mc_read(pc_mc *,size_t,unsigned,unsigned char *,size_t);
 /* 1=accepted, -1=malformed, -2=PLC end code. Entire read batch is checked
- * before updating values. Write acknowledgements never fabricate readback. */
+ * before updating values. A read refusal marks the requested batch bad;
+ * non-finite readings mark only their own points bad. */
 int pc_mc_accept(pc_mc *,size_t,int writing,const unsigned char *,size_t,uint64_t,uint64_t,unsigned *);
 size_t pc_mc_write(pc_mc *,const size_t *,const double *,size_t,unsigned,unsigned char *,size_t);
 void pc_mc_write_state(pc_mc *,const size_t *,size_t,enum pc_value_write,uint64_t);

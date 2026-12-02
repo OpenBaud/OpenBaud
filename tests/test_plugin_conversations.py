@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import time
 from test_plugin_creation import Meter
+from test_plugin_lifecycle import create_registry_cli
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,7 +29,7 @@ def main():
                    GW_UPLOAD_DIR=str(home / 'uploads'), GW_PLUGIN_SDK=str(ROOT / 'sdk'),
                    GW_PERMISSIONS_PATH=str(home / 'permissions.json'),
                    GW_PLUGIN_URL='http://127.0.0.1:%d/api/plugins' % port,
-                   GW_TOKEN='conversation-fixture', FAKE_MODE='plugin_context', FAKE_STATE=str(home / 'peer'))
+                   GW_CODEX_BIN=create_registry_cli(home), GW_TOKEN='conversation-fixture', FAKE_MODE='plugin_context', FAKE_STATE=str(home / 'peer'))
         log = (home / 'gateway.log').open('w+')
         process = None
         meter = Meter()

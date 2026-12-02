@@ -30,7 +30,7 @@ typedef struct {
     char warning[192];   /* model rules: devices whose messages land on the same topic */
 } report_state;
 typedef struct { uint16_t packet; unsigned report; plugin_spool_message message; uint8_t *copy; } live_flight;
-typedef struct { uint16_t packet; uint64_t sequence; } backlog_flight;
+typedef struct { uint16_t packet; uint64_t sequence; unsigned live_report; } backlog_flight;
 struct mqtt_reports {
     report_state items[REPORTS]; unsigned count;
     plugin_spool *spool; char dir[PATH_MAX]; uint64_t capacity, started, resend_at, resent; int spool_failed, drained;   /* drained: nothing left to resend */
@@ -271,7 +271,31 @@ static int spool_put(plugin_mqtt *n, const plugin_spool_message *m, report_state
     if (kept == 1 && r) r->error[0] = 0;
     return kept == 1;
 }
-/* Live first: straight out when online and there is room in flight, otherwise to disk. */
+/* At most one live retained publication per topic is outstanding outside the
+ * spool. When a newer snapshot arrives, give the older one a FIFO position first.
+ * Its original PUBACK can commit that position without republishing it. */
+static int retained_to_spool(plugin_mqtt *n,const plugin_spool_message *next)
+{
+    mqtt_reports *R=n->reports;
+    for(unsigned i=0;i<R->live_count;i++) {
+        live_flight *flight=&R->live[i];
+        if(!flight->message.retain||flight->message.topic_size!=next->topic_size||
+           memcmp(flight->message.topic,next->topic,next->topic_size)) continue;
+        int at_tail=!plugin_spool_waiting(R->spool)&&R->backlog_count<BACKLOG_FLIGHT;
+        report_state *r=&R->items[flight->report];
+        if(!spool_put(n,&flight->message,r)) return -1;
+        plugin_spool_message stored;
+        uint64_t sequence;
+        if(at_tail&&plugin_spool_next(R->spool,&stored,&sequence,R->buffer,sizeof(R->buffer)))
+            R->backlog[R->backlog_count++]=(backlog_flight){flight->packet,sequence,flight->report+1};
+        free(flight->copy);
+        R->live[i]=R->live[--R->live_count];
+        return 1;
+    }
+    return 0;
+}
+/* Non-retained telemetry keeps live priority. Retained snapshots follow the
+ * queued publications, including any still waiting for acknowledgement. */
 static void deliver(plugin_mqtt *n, unsigned index, const plugin_model_device *device, const char *payload, size_t size, uint64_t wall)
 {
     mqtt_reports *R = n->reports; report_state *r = &R->items[index]; char topic[300];
@@ -285,7 +309,16 @@ static void deliver(plugin_mqtt *n, unsigned index, const plugin_model_device *d
     }
     plugin_spool_message m = {wall, qos, retain, topic, strlen(topic), (const uint8_t *)payload, size};
     r->last_wall = wall; n->dirty = 1;
-    if (n->ready && !n->stopping && n->mqtt && (!qos || R->live_count < LIVE_FLIGHT)) {
+    int queued=0;
+    if(retain) {
+        queued=retained_to_spool(n,&m);
+        if(queued<0) {
+            r->failed++;snprintf(r->result,sizeof(r->result),"not_sent");
+            snprintf(r->error,sizeof(r->error),"无法缓存尚未确认的保留消息");return;
+        }
+        queued=queued||R->backlog_count||plugin_spool_waiting(R->spool);
+    }
+    if (!queued && n->ready && !n->stopping && n->mqtt && (!qos || R->live_count < LIVE_FLIGHT)) {
         uint8_t *copy = qos ? malloc(m.topic_size + size) : NULL; uint16_t id = 0;
         if ((!qos || copy) && mqtt_publish_local(n, span(topic), (pc_span){(const uint8_t *)payload, size}, qos, retain, &id) == 1) {
             r->sent++; r->minute_sent++; if (!device) r->error[0] = 0;
@@ -418,7 +451,7 @@ static void reports_resend(plugin_mqtt *n, uint64_t now)
         if (mqtt_publish_local(n, (pc_span){(const uint8_t *)m.topic, m.topic_size}, (pc_span){m.payload, m.payload_size}, m.qos, m.retain, &id) != 1) {
             plugin_spool_unget(R->spool); R->resend_at = now + 200; return;
         }
-        if (m.qos) R->backlog[R->backlog_count++] = (backlog_flight){id, sequence};
+        if (m.qos) R->backlog[R->backlog_count++] = (backlog_flight){id, sequence, 0};
         else plugin_spool_done(R->spool, sequence);
         R->resent++; n->dirty = 1;
     }
@@ -434,6 +467,10 @@ static void reports_acknowledged(plugin_mqtt *n, uint16_t id)
         R->live[i] = R->live[--R->live_count]; n->dirty = 1; return;
     }
     for (unsigned i = 0; i < R->backlog_count; i++) if (R->backlog[i].packet == id) {
+        if(R->backlog[i].live_report) {
+            report_state *r=&R->items[R->backlog[i].live_report-1];
+            snprintf(r->result,sizeof(r->result),"broker_acknowledged");
+        }
         plugin_spool_done(R->spool, R->backlog[i].sequence); R->backlog[i] = R->backlog[--R->backlog_count]; n->dirty = 1; return;
     }
 }

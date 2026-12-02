@@ -24,7 +24,7 @@ jobs:
             python3 tests/test_http.py
             python3 tests/test_third_party_keys.py
             ./tests/test_modbus_acquisition
-            ./tests/test_lanbridge_config
+            ./tests/test_lanbridge_config "$(mktemp -d)"
             python3 tests/test_plugin_dialin.py
             python3 tests/test_plc_quality.py s7
             python3 tests/test_plc_quality.py mc

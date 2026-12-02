@@ -23,20 +23,23 @@ flock -n 9 || die "Another installation is running."
 health() {
     /usr/bin/python3 - "$auth" "$version" <<'PY'
 import json, pathlib, subprocess, sys, time
-from urllib.request import ProxyHandler, Request, build_opener
+from http.client import HTTPConnection
 token = next(line.split("=", 1)[1] for line in pathlib.Path(sys.argv[1]).read_text().splitlines() if line.startswith("GW_TOKEN="))
-client = build_opener(ProxyHandler({}))
-request = Request("http://127.0.0.1:8080/api/status", headers={"X-GW-Token": token})
 for _ in range(25):
+    conn = HTTPConnection("127.0.0.1", 8080, timeout=2)
     try:
-        with client.open(request, timeout=2) as response:
-            status = json.load(response)
         pid = int(subprocess.check_output(["systemctl", "show", "-p", "MainPID", "--value", "gw-agent.service"]))
-        if (status.get("app") == "gw-agent" and status.get("version") == sys.argv[2]
-                and pathlib.Path("/proc/%d/exe" % pid).samefile("/usr/local/gw-agent/gw-agent")):
-            break
+        if pid and pathlib.Path("/proc/%d/exe" % pid).samefile("/usr/local/gw-agent/gw-agent"):
+            conn.request("GET", "/api/status", headers={"X-GW-Token": token})
+            response = conn.getresponse()
+            if response.status == 200:
+                status = json.load(response)
+                if status.get("app") == "gw-agent" and status.get("version") == sys.argv[2]:
+                    break
     except (OSError, ValueError, subprocess.CalledProcessError):
         pass
+    finally:
+        conn.close()
     time.sleep(1)
 else:
     sys.exit("Service health check failed. Inspect journalctl -u gw-agent.service, then retry.")

@@ -40,6 +40,43 @@ guest bash -euc 'cd /release; sha256sum -c SHA256SUMS; tar -C /opt -xzf openbaud
     test ! -e /usr/local/bin/codex
     systemctl is-enabled --quiet gw-agent.service
     ! systemctl show -p ExecStart gw-agent.service | grep -q -- --manage-hardware'
+probe() {
+    docker exec -i "$name" python3 - "$1" <<'PY'
+import json, os, sys
+from http.client import HTTPConnection
+from pathlib import Path
+
+os.umask(0o077)
+admin = Path("/etc/gw-agent/auth.env").read_text().strip().split("=", 1)[1]
+record = Path("/root/ci-readonly-key.json")
+keys = "/api/settings/api-keys"
+
+def api(path, credential, body=None, expected=200):
+    client = HTTPConnection("127.0.0.1", 8080, timeout=4)
+    try:
+        headers = {"X-GW-Token": credential, "Content-Type": "application/json", "X-GW-Setup": "1"}
+        client.request("POST" if body is not None else "GET", path, json.dumps(body) if body is not None else None, headers)
+        response = client.getresponse()
+        assert response.status == expected, (path, response.status, expected)
+        return response.read()
+    finally:
+        client.close()
+
+assert json.loads(api("/api/settings/gateway-update", admin))["configured"]
+assert b"OpenBaud" in api("/api-docs.html", admin)
+if sys.argv[1] == "before":
+    result = json.loads(api(keys + "/create", admin, {"name": "CI integration"}))
+    record.write_text(json.dumps(result))
+created = json.loads(record.read_text())
+api("/api/history/status", created["token"])
+if sys.argv[1] == "after":
+    api(keys + "/revoke", admin, {"id": created["id"]})
+    api("/api/history/status", created["token"], expected=401)
+    record.unlink()
+    print("PASS fresh installation, login after a second boot, update helper and persistent read-only key with revocation")
+PY
+}
+probe before
 previous=$(guest sha256sum /etc/gw-agent/auth.env)
 docker stop -t 30 "$name" >/dev/null
 docker start "$name" >/dev/null
@@ -47,15 +84,4 @@ ready
 # install.sh on a completed installation only verifies the existing process and HTTP login.
 guest bash -euc 'cd /opt/openbaud-*-linux-arm64; ./install.sh'
 test "$previous" = "$(guest sha256sum /etc/gw-agent/auth.env)"
-docker exec -i "$name" python3 - <<'PY'
-import json
-from pathlib import Path
-from urllib.request import Request, urlopen
-token = Path("/etc/gw-agent/auth.env").read_text().strip().split("=",1)[1]
-def get(path):
-    with urlopen(Request("http://127.0.0.1:8080"+path, headers={"X-GW-Token":token}),timeout=5) as response:
-        return response.read()
-assert json.loads(get("/api/settings/gateway-update"))["configured"]
-assert b"OpenBaud" in get("/api-docs.html")
-print("PASS clean ARM64 install, authenticated console after a second boot, persistent credentials and active update helper")
-PY
+probe after

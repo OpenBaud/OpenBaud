@@ -213,7 +213,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.3-20261202";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.4-20261203";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -730,7 +730,7 @@ export function init(ctx) {
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.3-20261202";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.4-20261203";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });

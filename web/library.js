@@ -248,7 +248,7 @@ export function init(ctx) {
   const catalog = collection(page, {toolsHost:headerActions, storage:renderStorage, error:value => note(value, true)});
   async function ensureStyles() {
     if (!styles) {
-      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=0.3.3-20261202";
+      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=0.3.4-20261203";
       styles = new Promise((resolve, reject) => {
         const done = failed => {clearTimeout(timer); sheet.onload = sheet.onerror = null; if (failed) {sheet.remove(); styles = null; reject(new Error(tr("资料库加载失败")));} else resolve();};
         const timer = setTimeout(() => done(true), 15000); sheet.onload = () => done(false); sheet.onerror = () => done(true); document.head.append(sheet);

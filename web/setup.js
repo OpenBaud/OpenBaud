@@ -486,7 +486,7 @@ function acceptSetup(data, revision, modelReadGeneration, rescueReadGeneration) 
   const net=data.network || {};
   const matchingApply=!!networkAttempt && net.requestId===networkAttempt.requestId;
   // An authoritative snapshot of this apply can arrive before its POST response.
-  if(revision!==networkRevision || (networkRequest && !(networkRequest==="apply" && matchingApply))){
+  if(revision!==networkRevision || (networkRequest && !(matchingApply && (networkRequest==="apply" || networkRequest==="disconnect")))){
     data={...data,network:store.setup?.network};
   }else if(matchingApply){
     acceptNetworkApply(net);
@@ -519,7 +519,10 @@ function networkApplyState() {
   const net=store.setup?.network || {}, d=net.devices?.find(d=>d.name===networkEditing);
   const busy=!!networkRequest || ["confirm","applying"].includes(net.phase) || store.networkAttemptUntil>Date.now();
   const conflict=d && JSON.stringify(d.current)!==networkCurrent;
-  const changed=networkBaseline!==normalizedNetwork() || (d?.state===30 && d.kind!=="wifi");
+  const offline=d?.current?.offline;
+  const changed=networkBaseline!==normalizedNetwork() || (offline ? !d.current.profile : d?.state===30 && d.kind!=="wifi");
+  setupText("btn-apply-network", tr(offline ? "保存离线配置" : "应用更改"));
+  $("#network-apply-note").hidden=!!offline;
   $("#btn-apply-network").disabled = !networkEditing || !net.available || net.refreshing || !d?.current?.known || !d.current.supported || !changed || conflict || busy || !!store.setup?.lanbridge?.pending;
   for(const node of $("#network-form").elements) if(node.id!=="btn-apply-network") node.disabled=busy;
   const manual=value("network-method")==="manual", local=value("network-purpose")==="local";
@@ -535,7 +538,7 @@ function networkApplyState() {
     : value("network-purpose")==="keep" ? tr("保留此接口现有的上网限制。")
       : tr("允许作为上网出口；实际出口取决于连通状态和优先级，其他连接不会停用。"));
   setupText("network-change-hint", conflict ? tr("当前配置已变化，请取消修改后重新读取。")
-    : networkEditing ? networkAccessNote(networkEditing) : "");
+    : offline ? tr("网线未接入。保存后，此接口将在接入网线时使用该配置自动连接。") : networkEditing ? networkAccessNote(networkEditing) : "");
 }
 function networkAccessNote(interfaceName) {
   const accessInterface=store.deviceStatus?.net?.ifs?.find(entry=>entry.ip===location.hostname)?.name;
@@ -546,6 +549,8 @@ function networkAccessNote(interfaceName) {
     : tr("只在网页连接中断时尝试其他访问地址。"));
 }
 function networkLostConnection() {
+  if ((networkAttempt || store.setup?.network)?.disconnect) return tr("未能确认 Wi-Fi 已断开，请刷新查看连接状态。");
+  if ((networkAttempt || store.setup?.network)?.offline) return tr("未能确认离线配置已保存，请重新读取。");
   return tr("网页连接中断，接口最新状态未知。请重试当前地址，或用可达的接口地址打开设置；未确认的修改会由设备自动撤销。");
 }
 function editNetwork(name) {
@@ -574,7 +579,8 @@ function renderNetwork() {
   const net=store.setup?.network || {}, devices=net.devices || [], status=store.deviceStatus || {}, ifs=status.net?.ifs || [];
   const awaitingApply=networkAwaitingApply();
   const pending=!!networkRequest || ["confirm","applying"].includes(net.phase) || awaitingApply;
-  const signature=JSON.stringify([devices,ifs.map(i=>[i.name,i.ip,i.state]),networkEditing,pending,net.available,net.refreshing,uiLocale()]);
+  const bridgePending=!!store.setup?.lanbridge?.pending;
+  const signature=JSON.stringify([devices,ifs.map(i=>[i.name,i.ip,i.state]),networkEditing,pending,net.available,net.refreshing,bridgePending,uiLocale()]);
   if(signature!==deviceRowsSignature) {
     deviceRowsSignature=signature;
     for(const kind of ["wired","wifi"]) {
@@ -585,12 +591,23 @@ function renderNetwork() {
       root.replaceChildren(...group.map(d=>{
         const row=el("div","network-device"), line=el("div","setting-inline"), c=d.current || {};
         line.append(el("strong","",d.name));
-        const edit=el("button","text-btn",networkEditing===d.name ? tr("正在修改") : d.state===100 ? tr("修改") : tr("连接"));edit.type="button";
+        const edit=el("button","text-btn",networkEditing===d.name ? tr("正在修改") : c.offline ? tr("配置") : d.state===100 ? tr("修改") : tr("连接"));edit.type="button";
         edit.disabled=pending || net.refreshing || !!networkEditing || !net.available || !c.known || !c.supported;edit.onclick=()=>editNetwork(d.name);line.append(edit);row.append(line);
+        if(d.kind==="wifi" && d.state===100 && d.canDisconnect){
+          const disconnect=el("button","text-btn",tr("断开 Wi-Fi"));disconnect.type="button";
+          disconnect.disabled=pending || net.refreshing || !!networkEditing || !net.available || bridgePending;
+          disconnect.onclick=()=>{
+            const target=c.ssid ? d.name+" · "+c.ssid : d.name;
+            if(!disconnect.disabled && window.confirm(tr("断开 Wi-Fi 连接？")+"\n"+target+"\n"+tr("连接配置将保留。如果当前网页通过此 Wi-Fi 访问，确认后网页会断线。")))
+              submitNetwork("disconnect",{interface:d.name},c);
+          };
+          line.append(disconnect);
+        }
         if(!c.known || !c.supported) row.append(el("p","settings-note",!c.known ? tr("当前配置尚未读取，暂不能修改。") : tr(c.unsupportedReason || "此连接使用特殊配置，请通过设备管理工具修改。")));
-        else if(d.state===100) {
-          const dl=el("dl"), ip=ifs.find(i=>i.name===d.name)?.ip || c.address;
-          const pairs=[[tr("IP 地址"),ip || tr("暂无地址")],[tr("地址分配"),c.method==="manual" ? tr("手动设置") : tr("自动获取（DHCP）")],
+        else if(d.state===100 || c.offline) {
+          if(c.offline) row.append(el("p","settings-note",c.profile ? tr("网线未接入。已保存配置：")+c.profile : tr("网线未接入，可预先设置 IP。")));
+          const dl=el("dl"), ip=c.offline ? (c.method==="manual" ? c.address+"/"+c.prefix : "") : ifs.find(i=>i.name===d.name)?.ip || c.address;
+          const pairs=[[tr(c.offline ? "预设 IP 地址" : "IP 地址"),ip || tr("暂无地址")],[tr("地址分配"),c.method==="manual" ? tr("手动设置") : tr("自动获取（DHCP）")],
             [tr("连接用途"),c.purpose==="local" ? tr("仅连接现场设备") : c.purpose==="keep" ? tr("沿用当前上网设置") : tr("允许用于上网")]];
           if(c.purpose!=="local") pairs.push([tr("DNS 服务器"),(c.dns || []).join(", ") || tr("自动")]);
           for(const [key,v] of pairs) dl.append(el("dt","",key),el("dd","",v));row.append(dl);
@@ -616,28 +633,29 @@ function renderNetwork() {
   const interfaceName=operation.interface || "", purpose=operation.purpose || "internet";
   const interfaceLabel=devices.find(device=>device.name===interfaceName)?.kind==="wifi" || interfaceName.startsWith("wl") ? "Wi-Fi · "+interfaceName : interfaceName;
   setupText("network-confirm-title", interfaceName ? interfaceLabel+" · "+tr(pending ? "本次接口修改" : "接口设置结果") : "");
-  const operationMessage=pending && !serverPending ? "正在提交接口设置…" : net.message || "";
+  const operationMessage=pending && !serverPending ? (operation.disconnect ? "正在断开 Wi-Fi…" : "正在提交接口设置…") : net.message || "";
   const briefMessage = serverPending && operationMessage === "正在应用此接口设置；90 秒内未确认将撤销本次修改"
     ? "正在应用此接口设置…" : serverPending && operationMessage === "此接口已激活，等待确认保留；请按连接用途检查通信"
       ? "此接口已激活，等待确认保留。" : operationMessage;
   setupText("network-result", !net.available ? tr("网络管理不可用，请稍后重新检查。") : networkError || tr(briefMessage));
-  const showCountdown = net.available && serverPending && !networkError;
+  const livePending=pending && !operation.offline && !operation.disconnect;
+  const showCountdown = net.available && serverPending && livePending && !networkError;
   $("#network-countdown").hidden = !showCountdown;
   setupText("network-countdown", !showCountdown ? "" : net.remainingSec > 0
     ? tr("剩余 ") + net.remainingSec + tr(" 秒，未确认将撤销本次修改")
     : tr("未确认的修改会自动撤销（确认时限 90 秒）。"));
-  $("#btn-confirm-network").hidden=$("#btn-cancel-network").hidden=!pending;
+  $("#btn-confirm-network").hidden=$("#btn-cancel-network").hidden=!livePending;
   setupText("btn-confirm-network", interfaceName ? tr("保留 ")+interfaceLabel+tr(" 设置") : tr("保留接口设置"));
   $("#btn-confirm-network").disabled=!!networkRequest || awaitingApply || !net.canConfirm || networkConnectionUncertain;
   $("#btn-cancel-network").disabled=!!networkRequest || awaitingApply || net.phase!=="confirm" || networkConnectionUncertain;
-  $("#network-access-note").hidden=$("#network-validation-note").hidden=!pending;
+  $("#network-access-note").hidden=$("#network-validation-note").hidden=!livePending;
   setupText("network-access-note", pending && interfaceName ? networkAccessNote(interfaceName) : "");
   setupText("network-validation-note", !pending ? "" : purpose==="local"
     ? tr("请检查此接口与现场设备的通信后再保留。网页可访问不代表现场设备已连通。")
     : purpose==="keep" ? tr("请确认此接口连接符合预期后再保留。网页可访问不代表此接口已连通。")
       : tr("请按用途检查此连接后再保留。接口激活不代表互联网可用，其他接口联网也不能验证此连接。"));
   const links=$("#network-address-hint");links.replaceChildren();
-  if(pending) {
+  if(livePending) {
     const ip=operation.address || (net.canConfirm && (!networkStarted || status.sampledAt*1000>networkStarted) ? ifs.find(entry=>entry.name===interfaceName)?.ip : "");
     const accessInterface=ifs.find(entry=>entry.ip===location.hostname)?.name;
     const currentLabel=tr("当前网页访问地址")+(accessInterface ? " · "+accessInterface : "");
@@ -821,15 +839,21 @@ $("#network-form").onsubmit = async (event) => {
   networkApplyState();
   if (networkRequest || $("#btn-apply-network").disabled) return;
   const body=JSON.parse(normalizedNetwork());
+  const current=store.setup.network.devices.find(d=>d.name===body.interface)?.current;
+  await submitNetwork("apply",body,current);
+};
+async function submitNetwork(action,body,current) {
+  if(networkRequest || networkAwaitingApply())return;
   const requestId=Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("");
-  const baseRevision=store.setup.network.devices.find(d=>d.name===body.interface)?.current?.revision;
-  const attempt={interface:body.interface,purpose:body.purpose,method:body.method,address:body.address,requestId};
-  networkRequest="apply";networkRevision++;
+  const baseRevision=current?.revision;
+  const attempt={interface:body.interface,purpose:body.purpose,method:body.method,address:body.address,requestId,
+    offline:!!current?.offline,disconnect:action==="disconnect"};
+  networkRequest=action;networkRevision++;
   networkStarted=Date.now();networkError="";networkErrorState="";networkConnectionUncertain=false;
   networkAttempt=attempt;store.networkAttemptUntil=Date.now()+110000;
   renderNetwork();scheduleNetworkPoll();
   try{
-    const network=await setupPost("network/apply",{...body,baseRevision,requestId});
+    const network=await setupPost("network/"+action,{...body,baseRevision,requestId});
     if(networkAttempt!==attempt)return;
     store.setup.network=network;acceptNetworkApply(network);
   }catch(error){
@@ -839,7 +863,7 @@ $("#network-form").onsubmit = async (event) => {
     networkFailure(error);
   }
   renderSetup();scheduleNetworkPoll();
-};
+}
 for (const action of ["confirm", "cancel"]) $("#btn-" + action + "-network").onclick = async (event) => {
   const button = event.currentTarget;
   if (networkRequest || button.disabled) return;

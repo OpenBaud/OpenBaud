@@ -293,6 +293,67 @@ with tempfile.TemporaryDirectory(prefix='gw-setup-test-') as tmp:
         until(lambda:nm_state()['events'].count('auto-rollback')>count)
         assert not json.loads(nm_log.read_text())['active']
         print('PASS private-bus DHCP/static/DNS serialization, AP/RNDIS protection, explicit confirmation, and daemon rollback after web shutdown',flush=True)
+        network_faults(offline=True)
+        app=launch()
+        def offline_current():
+            return next((d['current'] for d in snapshot()['network']['devices'] if d['name']=='eth1'), None)
+        current=until(offline_current)
+        assert current['offline'] and current['known'] and current['supported'],current
+        assert (current['profile'],current['address'],current['prefix'])==('primary','192.168.88.222',24)
+        checkpoints=nm_state()['events'].count('checkpoint')
+        change={'interface':'eth1','method':'manual','purpose':'internet','address':'192.168.88.223','prefix':24,'gateway':'192.168.88.1'}
+        submission=apply_body(change)
+        assert request('/api/settings/network/apply',submission)[0]==200
+        saved=settle_config()
+        assert saved['phase']=='saved' and saved['offline'] and not saved['canConfirm'],saved
+        assert offline_current()['address']==change['address']
+        assert request('/api/settings/network/apply',submission)[0]==200
+        assert nm_state()['events'].count('offline-update')==1
+        network_faults(offline=True,externalAddress='192.168.88.225')
+        assert apply(change)[0]==200
+        assert settle_config()['phase']=='error' and offline_current()['address']=='192.168.88.225'
+        network_faults(offline=True,carrier=True)
+        assert apply(change)[0]==200
+        assert settle_config()['phase']=='error' and nm_state()['events'].count('offline-update')==1
+        network_faults(offline=True,noProfile=True)
+        until(lambda:request('/api/settings/network/refresh',{'interface':'eth1'})[0]==200)
+        until(lambda: (c:=offline_current()) and c.get('offline') and c['known'] and not c['profile'])
+        assert apply(change)[0]==200 and settle_config()['phase']=='saved'
+        assert nm_state()['events'].count('offline-add')==1 and nm_state()['events'].count('checkpoint')==checkpoints
+        print('PASS unplugged Ethernet profile priority, durable update/add, stale edit, cable race, request replay and no activation',flush=True)
+        network_faults(station=True)
+        app.terminate();app.wait(timeout=6);app=launch()
+        def station():
+            return next((d for d in snapshot()['network']['devices'] if d['name']=='wlan0'),{})
+        until(lambda:station().get('canDisconnect'))
+        route='/api/settings/network/disconnect'
+        cmd=apply_body({'interface':'wlan0'})
+        for iface in ('p2p0','eth-test','usb1'):
+            assert request(route,{**cmd,'interface':iface})[0]==409
+        assert request(route,cmd,auth=False)[0]==401 and request(route,cmd,setup=False)[0]==403
+        assert request(route,{**cmd,'baseRevision':'stale'})[0]==409
+        network_faults(station=True,stationId=8)
+        until(lambda:request(route,cmd)[0]==200)
+        assert settle_config()['phase']=='error' and 'wifi-disconnect' not in nm_state()['events']
+        cmd=apply_body({'interface':'wlan0'})
+        network_faults(station=True,stationId=8,stationMode=3)
+        assert request(route,cmd)[0]==200 and settle_config()['phase']=='error'
+        assert 'wifi-disconnect' not in nm_state()['events']
+        network_faults(station=True)
+        until(lambda:request('/api/settings/network/refresh',{'interface':'eth-test'})[0]==200)
+        until(lambda:station().get('canDisconnect'))
+        cmd=apply_body({'interface':'wlan0'})
+        assert request(route,cmd)[0]==200
+        result=settle_config()
+        assert result['phase']=='saved' and result['disconnect'] and not result['canConfirm']
+        assert station()['state']==30 and not station().get('canDisconnect')
+        assert request(route,cmd)[0]==200 and nm_state()['events'].count('wifi-disconnect')==1
+        assert nm_state()['events'].count('checkpoint')==checkpoints
+        assert until(lambda:apply({'interface':'wlan0','ssid':'Fixture Wi-Fi','method':'auto','open':True})[0]==200)
+        pending=confirmable()
+        until(lambda:request('/api/settings/network/confirm',{'actionId':pending['actionId']})[0]==200)
+        assert settle_config()['phase']=='saved' and station()['canDisconnect']
+        print('PASS Wi-Fi client disconnect, hotspot and stale-connection protection, idempotence and manual reconnect',flush=True)
     except BaseException:
         log.flush(); log.seek(0); print(log.read()[-6000:]); raise
     finally:

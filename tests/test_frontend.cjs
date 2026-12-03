@@ -1772,6 +1772,56 @@ test("network setup displays a rollback countdown, requires confirmation and kee
   } finally {h.close();}
 });
 
+test("connected Wi-Fi can be disconnected after confirmation and reconnected from the same row", async () => {
+  const h=await harness();
+  try {
+    const wifi={name:"wlan0",kind:"wifi",state:100,canDisconnect:true,current:{known:true,supported:true,ssid:"Office",revision:"wifi-1",method:"auto"}};
+    const net={available:true,phase:"idle",devices:[wifi]};
+    h.routes.set("GET /api/settings",()=>response({network:net}));
+    h.$("#btn-settings").click();await settle();
+    const buttons=()=>Array.from(h.$("#network-wifi-devices").querySelectorAll("button"));
+    const disconnect=()=>buttons().find(b=>b.textContent==="断开 Wi-Fi");
+    let accepted=false,calls=0;
+    h.w.confirm=msg=>{assert.match(msg,/Office/);return accepted;};
+    h.routes.set("POST /api/settings/network/disconnect",opts=>{
+      const cmd=JSON.parse(opts.body);assert.equal(cmd.interface,"wlan0");assert.equal(cmd.baseRevision,"wifi-1");
+      assert.match(cmd.requestId,/^[0-9a-f]{32}$/);calls++;
+      return response({...net,phase:"applying",disconnect:true,requestId:cmd.requestId,interface:"wlan0",message:"正在断开 Wi-Fi…"});
+    });
+    disconnect().click();await settle();assert.equal(calls,0);
+    accepted=true;disconnect().click();await settle();assert.equal(calls,1);
+    assert.equal(h.$("#network-countdown").hidden,true);assert.equal(h.$("#btn-confirm-network").hidden,true);
+    wifi.state=30;wifi.canDisconnect=false;
+    h.t.store.setup.network={...net,phase:"saved",disconnect:true,message:"Wi-Fi 已断开，连接配置已保留。"};
+    h.t.syncSettings();
+    assert.equal(disconnect(),undefined);assert.equal(buttons()[0].textContent,"连接");
+  } finally {h.close();}
+});
+
+test("unplugged Ethernet displays the saved profile and saves without an activation countdown", async () => {
+  const h=await harness();
+  try {
+    const current={offline:true,profile:"primary",known:true,supported:true,method:"manual",address:"192.168.88.222",prefix:24,gateway:"192.168.88.1",revision:"offline-1"};
+    const net={available:true,phase:"idle",devices:[{name:"eth1",kind:"wired",state:20,current}]};
+    h.routes.set("GET /api/settings",()=>response({network:net}));
+    h.$("#btn-settings").click();await settle();
+    assert.match(h.$("#network-wired-devices").textContent,/primary.*192\.168\.88\.222\/24/);
+    h.$("#network-wired-devices button").click();
+    assert.equal(h.$("#network-gateway").value,"192.168.88.1");
+    assert.equal(h.$("#network-apply-note").hidden,true);
+    const button=h.$("#btn-apply-network");assert.equal(button.disabled,true);
+    assert.equal(button.textContent,"保存离线配置");
+    const input=h.$("#network-address");input.value="192.168.88.223";input.dispatchEvent(new h.w.Event("input",{bubbles:true}));
+    let body;
+    h.routes.set("POST /api/settings/network/apply",opts=>{
+      body=JSON.parse(opts.body);return response({...net,offline:true,phase:"applying",requestId:body.requestId});
+    });
+    button.click();await settle();
+    assert.equal(body.address,input.value);assert.equal(body.baseRevision,"offline-1");
+    assert.equal(h.$("#network-countdown").hidden,true);assert.equal(h.$("#btn-confirm-network").hidden,true);
+  } finally {h.close();}
+});
+
 test("network editing starts with effective settings, blocks unchanged values and detects conflicts", async () => {
   const h=await harness();
   try {

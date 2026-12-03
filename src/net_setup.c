@@ -26,10 +26,14 @@
 typedef struct { char ssid[33]; unsigned flags, wpa, rsn; unsigned char strength; } wifi_ap;
 typedef struct {
     char path[192], iface[32], method[24], address[16], gateway[16], ssid[33], security[32], owner[64];
-    uint64_t applied_version, revision;
+    uint64_t applied_version;
+    char active_connection[192];
     unsigned type, state, mode, prefix, dns[3];
+    int offline, profile_blocked;
+    char profile_path[192], profile_uuid[37], profile_name[128];
     int dns_n, known, ap_count, enterprise_auth, local4, local6, ignore_dns4, ignore_dns6, manual_dns6, multiple_ipv4, extra_dns4;
     wifi_ap aps[MAX_AP];
+    uint64_t revision;
 } device_info;
 typedef struct {
     char iface[32], ssid[33], password[65], address[16], gateway[16], uuid[37], purpose[16];
@@ -37,12 +41,17 @@ typedef struct {
 } network_config;
 static struct {
     sd_bus *bus; sd_bus_slot *slot;
-    sd_bus_message *applied, *ap_paths;
+    sd_bus_message *applied, *ap_paths, *profile_paths, *best_profile;
+    device_info offline_check;
+    const char *profile_cursor;
+    int best_priority, profile_tied, profile_disabled, offline_operation, disconnect_operation;
+    uint64_t best_timestamp;
     int epfd, fd, available, count, index, phase, active, error, guarded, published_count;
     uint64_t revision, expected_version;
     unsigned expected_state;
     int result_phase, refresh_required, journal_present;
     long long refresh_at, poll_at, rollback_at, reconcile_at;
+    long long disconnect_deadline;
     char epoch[37], request_id[33], owner[64], bus_id[33], candidate_owner[64], expected_owner[64], journal_path[512];
     char checkpoint[192], connection[192], active_path[192], device[192];
     char message[256];
@@ -50,12 +59,16 @@ static struct {
     network_config cfg;
 } n;
 enum { IDLE, DISCOVER, DEVICE, DEVICE_WIFI, DEVICE_CONFIG, DEVICE_APS, DEVICE_AP, SCAN,
-       CHECK_CURRENT, CHECKPOINT, ACTIVATE, WAIT, RECORD, SAVE, RECOVER_FIND, RECOVER_STATUS,
+       CARRIER, PROFILE_LIST, PROFILE_READ,
+       CHECK_CURRENT, CHECK_CARRIER, CHECK_PROFILE_LIST, CHECK_PROFILE_READ, CHECK_WRITE_CARRIER, OFFLINE_SAVE,
+       DISCONNECT_MODE, DISCONNECT_DEVICE, DISCONNECT_SEND, DISCONNECT_VERIFY,
+       CHECKPOINT, ACTIVATE, WAIT, RECORD, SAVE, RECOVER_FIND, RECOVER_STATUS,
        DESTROY, ROLLBACK, VERIFY_DESTROY, VERIFY_DEVICE, VERIFY_ACTIVE_PATH,
        VERIFY_UUID, VERIFY_ACTIVE_STATE, VERIFY_ROLLBACK, DONE, ERROR };
 static int reply(sd_bus_message *, void *, sd_bus_error *);
 static int eligible(const device_info *d);
 static void inspect_config(void);
+static const device_info *find_device(const char *iface);
 static int send_method_to(const char *dest, const char *path, const char *iface, const char *method, const char *sig, ...)
 {
     sd_bus_message *m = NULL;
@@ -195,10 +208,31 @@ static int copy_ethernet(sd_bus_message *out)
 fail:
     return r;
 }
-static int connection_data(sd_bus_message *m, int persist)
+/* Retain the saved profile identity, Ethernet options and other settings.
+ * The two IP sections below replace only properties editable in the form. */
+static int copy_saved_sections(sd_bus_message *out)
+{
+    sd_bus_message *in = n.applied;
+    int r;
+    TRY(sd_bus_message_rewind(in, 1));
+    TRY(sd_bus_message_enter_container(in, 'a', "{sa{sv}}"));
+    while ((r = sd_bus_message_enter_container(in, 'e', "sa{sv}")) > 0) {
+        const char *name;
+        TRY(sd_bus_message_read(in, "s", &name));
+        if (strcmp(name, "ipv4") && strcmp(name, "ipv6")) {
+            TRY(open_c(out, 'e', "sa{sv}"));
+            TRY(sd_bus_message_append(out, "s", name));
+            TRY(sd_bus_message_copy(out, in, 0));
+            TRY(close_c(out));
+        } else TRY(sd_bus_message_skip(in, "a{sv}"));
+        TRY(sd_bus_message_exit_container(in));
+    }
+fail: return r;
+}
+static int connection_link_data(sd_bus_message *m, int persist)
 {
     int r; char id[64]; snprintf(id, sizeof(id), "gw-setup-%s", n.cfg.iface);
-    TRY(open_c(m, 'a', "{sa{sv}}"));
+    if (n.phase == OFFLINE_SAVE && n.applied) return copy_saved_sections(m);
     TRY(section(m, "connection"));
     TRY(entry(m, "id", "s", id));
     TRY(entry(m, "uuid", "s", n.cfg.uuid));
@@ -222,6 +256,13 @@ static int connection_data(sd_bus_message *m, int persist)
         }
     }
     if (!n.cfg.wifi) TRY(copy_ethernet(m));
+fail: return r;
+}
+static int connection_data(sd_bus_message *m, int persist)
+{
+    int r;
+    TRY(open_c(m, 'a', "{sa{sv}}"));
+    TRY(connection_link_data(m, persist));
     TRY(section(m, "ipv4"));
     TRY(copy_applied_ip(m, 1));
     TRY(entry(m, "method", "s", n.cfg.manual ? "manual" : "auto"));
@@ -481,9 +522,14 @@ static void config_revision(const device_info *d, char out[64])
 { snprintf(out,64,"%s-%" PRIu64,n.epoch,d->revision); }
 static int device_supported(const device_info *d)
 {
-    return !d->enterprise_auth && !d->multiple_ipv4 && !d->extra_dns4 && !d->manual_dns6 &&
+    return !d->profile_blocked && !d->enterprise_auth && !d->multiple_ipv4 && !d->extra_dns4 && !d->manual_dns6 &&
            (!strcmp(d->method,"auto") || !strcmp(d->method,"manual")) &&
            (!d->security[0] || !strcmp(d->security,"wpa-psk"));
+}
+static int same_offline_config(const device_info *a, const device_info *b)
+{
+    /* Both snapshots start zeroed and contain no APs for a wired device. */
+    return !memcmp(a, b, offsetof(device_info, aps));
 }
 static void publish_devices(void)
 {
@@ -493,7 +539,9 @@ static void publish_devices(void)
             const device_info *old=&n.published[j];
             if(strcmp(d->path,old->path) || strcmp(d->iface,old->iface))continue;
             if(d->state==old->state && d->known==old->known && d->applied_version==old->applied_version &&
-               !strcmp(d->owner,old->owner) && device_supported(d)==device_supported(old) && !(n.refresh_required && !strcmp(n.cfg.iface,d->iface)))
+               !strcmp(d->owner,old->owner) && d->mode==old->mode && !strcmp(d->active_connection,old->active_connection) &&
+               device_supported(d)==device_supported(old) &&
+               (!(d->offline || old->offline) || same_offline_config(d,old)) && !(n.refresh_required && !strcmp(n.cfg.iface,d->iface)))
                 d->revision=old->revision;
             break;
         }
@@ -523,6 +571,10 @@ static void read_device(sd_bus_message *m, device_info *d)
                 if (sd_bus_message_read(m, "s", &s) > 0) snprintf(d->iface, sizeof(d->iface), "%s", s);
                 sd_bus_message_exit_container(m);
             }
+        } else if (key && !strcmp(key,"ActiveConnection")) {
+            const char *path = NULL;
+            if (sd_bus_message_read(m,"v","o",&path)>0 && strlen(path)<sizeof(d->active_connection))
+                strcpy(d->active_connection,path);
         } else if (key && (!strcmp(key, "DeviceType") || !strcmp(key, "State"))) {
             unsigned v = 0;
             if (sd_bus_message_enter_container(m, 'v', "u") > 0) {
@@ -657,7 +709,7 @@ static void read_applied(sd_bus_message *m, device_info *d)
         sd_bus_message_exit_container(m); sd_bus_message_exit_container(m);
     }
     sd_bus_message_exit_container(m);
-    d->known = sd_bus_message_read(m,"t",&d->applied_version)>0 && d->method[0] &&
+    d->known = (d->offline || sd_bus_message_read(m,"t",&d->applied_version)>0) && d->method[0] &&
         (strcmp(d->method,"manual") || (d->address[0] && d->prefix));
 }
 static void read_ap(sd_bus_message *m, wifi_ap *a)
@@ -714,12 +766,160 @@ static void inspect_aps(void)
     }
     n.index++; next_device();
 }
+static void clear_profile_scan(void)
+{
+    n.best_profile = sd_bus_message_unref(n.best_profile);
+    n.profile_paths = sd_bus_message_unref(n.profile_paths);
+    n.profile_cursor = NULL;
+    n.profile_tied = n.profile_disabled = 0;
+}
+
+static void consider_profile(sd_bus_message *m, device_info *d)
+{
+    const char *iface = "", *type = "", *uuid = "", *id = "";
+    int enabled = 1, priority = 0, restricted = 0;
+    uint64_t timestamp = 0;
+    if (sd_bus_message_enter_container(m, 'a', "{sa{sv}}") <= 0) return;
+    while (sd_bus_message_enter_container(m, 'e', "sa{sv}") > 0) {
+        const char *group;
+        sd_bus_message_read(m, "s", &group);
+        if (strcmp(group, "connection")) {
+            sd_bus_message_skip(m, "a{sv}");
+            sd_bus_message_exit_container(m);
+            continue;
+        }
+        sd_bus_message_enter_container(m, 'a', "{sv}");
+        while (sd_bus_message_enter_container(m, 'e', "sv") > 0) {
+            const char *key;
+            sd_bus_message_read(m, "s", &key);
+            if (!strcmp(key, "interface-name")) sd_bus_message_read(m, "v", "s", &iface);
+            else if (!strcmp(key, "type")) sd_bus_message_read(m, "v", "s", &type);
+            else if (!strcmp(key, "id")) sd_bus_message_read(m, "v", "s", &id);
+            else if (!strcmp(key, "uuid")) sd_bus_message_read(m, "v", "s", &uuid);
+            else if (!strcmp(key, "autoconnect")) sd_bus_message_read(m, "v", "b", &enabled);
+            else if (!strcmp(key, "autoconnect-priority")) sd_bus_message_read(m, "v", "i", &priority);
+            else if (!strcmp(key, "timestamp")) sd_bus_message_read(m, "v", "t", &timestamp);
+            else {
+                if (!strcmp(key, "master") || !strcmp(key, "controller") || !strcmp(key, "port-type") || !strcmp(key, "slave-type"))
+                    restricted = 1;
+                sd_bus_message_skip(m, "v");
+            }
+            sd_bus_message_exit_container(m);
+        }
+        break;
+    }
+    if (strcmp(iface, d->iface) || strcmp(type, "802-3-ethernet")) return;
+    if (!enabled) { n.profile_disabled = 1; return; }
+    if (n.best_profile) {
+        if (priority < n.best_priority || (priority == n.best_priority && timestamp < n.best_timestamp)) return;
+        if (priority == n.best_priority && timestamp == n.best_timestamp) { n.profile_tied = 1; return; }
+    }
+    n.profile_tied = 0;
+    n.best_priority = priority;
+    n.best_timestamp = timestamp;
+    sd_bus_message_unref(n.best_profile);
+    n.best_profile = sd_bus_message_ref(m);
+    d->profile_blocked = restricted || !valid_uuid(uuid);
+    snprintf(d->profile_uuid, sizeof(d->profile_uuid), "%s", uuid);
+    snprintf(d->profile_name, sizeof(d->profile_name), "%s", id);
+    snprintf(d->profile_path, sizeof(d->profile_path), "%s", n.profile_cursor);
+}
+
+static void finish_profile_scan(device_info *d, int checking, int success)
+{
+    if (success) {
+        if (n.best_profile) {
+            sd_bus_message_rewind(n.best_profile, 1);
+            read_applied(n.best_profile, d);
+            d->profile_blocked |= n.profile_tied;
+        } else {
+            d->known = 1;
+            strcpy(d->method, "auto");
+            d->profile_blocked = n.profile_disabled;
+        }
+    }
+    if (checking) {
+        const device_info *previous = find_device(d->iface);
+        if (!success || !previous || !d->known || !device_supported(d) || !same_offline_config(d, previous)) {
+            finish_action(ERROR, "接口配置已变化，请重新读取后修改。", 1);
+        } else {
+            n.applied = sd_bus_message_ref(n.best_profile);
+            n.phase = CHECK_WRITE_CARRIER;
+            if (send_method_to(d->owner, d->path, PROP, "Get", "ss", DEV ".Wired", "Carrier") < 0)
+                finish_action(ERROR, "无法读取当前接口配置，未更改网络。", 1);
+        }
+    }
+    clear_profile_scan();
+    if (!checking) inspect_aps();
+}
+
+static void profile_reply(sd_bus_message *m, int bad)
+{
+    int checking = n.phase == CHECK_PROFILE_LIST || n.phase == CHECK_PROFILE_READ;
+    device_info *d = checking ? &n.offline_check : &n.devices[n.index];
+    if (!bad && (n.phase == PROFILE_LIST || n.phase == CHECK_PROFILE_LIST)) {
+        if (sd_bus_message_enter_container(m, 'a', "o") > 0) n.profile_paths = sd_bus_message_ref(m);
+        else bad = 1;
+    } else if (!bad) consider_profile(m, d);
+    if (!bad) {
+        int next = sd_bus_message_read(n.profile_paths, "o", &n.profile_cursor);
+        if (next > 0) {
+            n.phase = checking ? CHECK_PROFILE_READ : PROFILE_READ;
+            if (send_method_to(d->owner, n.profile_cursor, CON, "GetSettings", NULL) >= 0) return;
+        }
+        bad = next != 0;
+    }
+    finish_profile_scan(d, checking, !bad);
+}
+
+static int save_offline(device_info *d)
+{
+    sd_bus_message *call = NULL;
+    int r;
+    n.phase = OFFLINE_SAVE;
+    if (d->profile_path[0]) {
+        TRY(sd_bus_message_new_method_call(n.bus, &call, d->owner, d->profile_path, CON, "Update"));
+    } else {
+        TRY(sd_bus_message_new_method_call(n.bus, &call, d->owner, SETTINGS, SETTINGS_IFACE, "AddConnection"));
+    }
+    TRY(connection_data(call, 1));
+    TRY(sd_bus_call_async(n.bus, &n.slot, call, reply, NULL, 8000000));
+fail:
+    sd_bus_message_unref(call);
+    return r;
+}
+
+static void carrier_reply(sd_bus_message *m, int bad)
+{
+    int checking = n.phase != CARRIER;
+    device_info *d = checking ? &n.offline_check : &n.devices[n.index];
+    int carrier;
+    if (!bad && sd_bus_message_read(m, "v", "b", &carrier) > 0) {
+        if (!carrier) {
+            if (n.phase == CHECK_WRITE_CARRIER) {
+                if (save_offline(d) < 0) finish_action(ERROR, "离线配置保存失败，请重新读取后重试。", 1);
+                return;
+            }
+            d->offline = 1;
+            n.phase = checking ? CHECK_PROFILE_LIST : PROFILE_LIST;
+            if (send_method_to(d->owner, SETTINGS, SETTINGS_IFACE, "ListConnections", NULL) >= 0) return;
+        } else if (!checking && d->state == 30) {
+            d->known = 1;
+            strcpy(d->method, "auto");
+        }
+    }
+    if (checking) finish_action(ERROR, "接口配置已变化，请重新读取后修改。", 1);
+    else inspect_aps();
+}
 static void inspect_config(void)
 {
     device_info *d=&n.devices[n.index];
     if (eligible(d) && d->state==100) {
         n.phase=DEVICE_CONFIG;
         if (send_method(d->path, DEV, "GetAppliedConnection", "u", 0U) >= 0) return;
+    } else if (eligible(d) && d->type == 1 && (d->state == 20 || d->state == 30)) {
+        n.phase = CARRIER;
+        if (send_method_to(d->owner, d->path, PROP, "Get", "ss", DEV ".Wired", "Carrier") >= 0) return;
     } else if (eligible(d) && d->state==30) { d->known=1; snprintf(d->method,sizeof(d->method),"auto"); }
     inspect_aps();
 }
@@ -728,6 +928,43 @@ static int reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
     (void)userdata; (void)error; n.slot = sd_bus_slot_unref(n.slot);
     int bad = sd_bus_message_is_method_error(m, NULL);
     const char *path = NULL;
+    if (n.phase >= DISCONNECT_MODE && n.phase <= DISCONNECT_VERIFY) {
+        unsigned value;
+        if (n.phase == DISCONNECT_MODE || n.phase == DISCONNECT_DEVICE) {
+            if (n.phase == DISCONNECT_MODE && !bad && sd_bus_message_read(m,"v","u",&value)>0 && value==2) {
+                n.phase=DISCONNECT_DEVICE;
+                if (send_method_to(n.expected_owner,n.device,PROP,"GetAll","s",DEV)>=0) return 0;
+            } else if (n.phase == DISCONNECT_DEVICE && !bad) {
+                device_info current={0};
+                read_device(m,&current);
+                if (current.type==2 && current.state==100 && !strcmp(current.iface,n.cfg.iface) &&
+                    !strcmp(current.active_connection,n.active_path) && !strcmp(current.owner,n.expected_owner)) {
+                    n.phase=DISCONNECT_SEND;
+                    if (send_method_to(n.expected_owner,n.device,DEV,"Disconnect",NULL)>=0) return 0;
+                }
+            }
+            finish_action(ERROR,"Wi-Fi 连接已变化，请刷新后重试。",1);
+        } else if (n.phase == DISCONNECT_SEND && !bad) {
+            n.phase=DISCONNECT_VERIFY;
+            n.disconnect_deadline=gw_now_ms()+10000;
+            n.poll_at=gw_now_ms();
+        } else if (n.phase == DISCONNECT_VERIFY && !bad && sd_bus_message_read(m,"v","u",&value)>0) {
+            if (value==20 || value==30)
+                finish_action(DONE,"Wi-Fi 已断开，连接配置已保留。",1);
+            else n.poll_at=gw_now_ms()+250;
+        } else finish_action(ERROR,"未能确认 Wi-Fi 已断开，请刷新查看连接状态。",1);
+        return 0;
+    }
+    if (n.phase == CARRIER || n.phase == CHECK_CARRIER || n.phase == CHECK_WRITE_CARRIER) {
+        carrier_reply(m, bad); return 0;
+    }
+    if (n.phase == PROFILE_LIST || n.phase == PROFILE_READ || n.phase == CHECK_PROFILE_LIST || n.phase == CHECK_PROFILE_READ) {
+        profile_reply(m, bad); return 0;
+    }
+    if (n.phase == OFFLINE_SAVE) {
+        finish_action(bad ? ERROR : DONE, bad ? "未能确认离线配置已保存，请重新读取。" : "离线配置已保存，接入网线后自动连接。", 1);
+        return 0;
+    }
     if (n.phase == DISCOVER) {
         n.available = !bad; n.count = n.index = 0;
         if (!bad && sd_bus_message_enter_container(m, 'a', "o") > 0) {
@@ -784,6 +1021,12 @@ static int reply(sd_bus_message *m, void *userdata, sd_bus_error *error)
                    !check.known || !device_supported(&check) || check.applied_version!=n.expected_version :
                    check.state!=n.expected_state || strcmp(check.iface,n.cfg.iface))){
             finish_action(ERROR,"接口配置已变化，请重新读取后修改。",1);
+        }else if(n.offline_operation){
+            n.offline_check=check;
+            strcpy(n.offline_check.path,n.device);
+            n.phase=CHECK_CARRIER;
+            if(send_method_to(check.owner,n.device,PROP,"Get","ss",DEV ".Wired","Carrier")<0)
+                finish_action(ERROR,"无法读取当前接口配置，未更改网络。",1);
         }else{
             if(n.expected_state==100)n.applied=sd_bus_message_ref(m);
             n.phase=CHECKPOINT;
@@ -902,6 +1145,11 @@ static const char *device_purpose(const device_info *device)
         (device->ignore_dns4 && !device->dns_n)) return "keep";
     return "internet";
 }
+static int can_disconnect_wifi(const device_info *d)
+{
+    return eligible(d) && d->type==2 && d->mode==2 && d->state==100 &&
+           d->active_connection[0]=='/' && d->active_connection[1] && d->owner[0];
+}
 cJSON *net_setup_snapshot(void)
 {
     cJSON *o = cJSON_CreateObject(), *devices = cJSON_CreateArray();
@@ -912,6 +1160,8 @@ cJSON *net_setup_snapshot(void)
     cJSON_AddStringToObject(o,"actionId",n.cfg.uuid);
     cJSON_AddStringToObject(o,"requestId",n.request_id);
     cJSON_AddBoolToObject(o,"refreshing",n.refresh_required);
+    cJSON_AddBoolToObject(o,"offline",n.offline_operation);
+    cJSON_AddBoolToObject(o,"disconnect",n.disconnect_operation);
     cJSON_AddBoolToObject(o, "canConfirm", n.phase == WAIT && n.active && n.rollback_at > gw_now_ms() + 10000);
     cJSON_AddNumberToObject(o, "remainingSec", n.rollback_at > gw_now_ms() ? (n.rollback_at - gw_now_ms()) / 1000 : 0);
     cJSON_AddStringToObject(o, "interface", n.cfg.iface);
@@ -924,10 +1174,16 @@ cJSON *net_setup_snapshot(void)
         cJSON_AddStringToObject(one, "name", d->iface);
         cJSON_AddStringToObject(one, "kind", d->type == 2 ? "wifi" : "wired");
         cJSON_AddNumberToObject(one, "state", d->state);
+        if (can_disconnect_wifi(d)) cJSON_AddTrueToObject(one,"canDisconnect");
         cJSON *cfg=cJSON_AddObjectToObject(one,"current"), *dns=cJSON_AddArrayToObject(cfg,"dns");
         char revision[64];config_revision(d,revision);
         cJSON_AddStringToObject(cfg,"revision",revision);
         cJSON_AddBoolToObject(cfg,"known",d->known);
+        if(d->offline){
+            cJSON_AddTrueToObject(cfg,"offline");
+            cJSON_AddStringToObject(cfg,"profile",d->profile_name);
+            if(d->profile_blocked)cJSON_AddStringToObject(cfg,"unsupportedReason","此接口的自动连接配置无法唯一确定或由其他连接管理。");
+        }
         if(d->multiple_ipv4)cJSON_AddStringToObject(cfg,"unsupportedReason","此接口有多个 IPv4 地址，请通过设备管理工具修改。");
         cJSON_AddStringToObject(cfg,"method",d->method); cJSON_AddStringToObject(cfg,"address",d->address);
         cJSON_AddNumberToObject(cfg,"prefix",d->prefix); cJSON_AddStringToObject(cfg,"gateway",d->gateway);
@@ -1015,16 +1271,24 @@ int net_setup_action(const char *action, const cJSON *req, cJSON **result)
                 break;
             }
         }
-    } else if(!strcmp(action,"apply")){
+    } else if(!strcmp(action,"apply") || !strcmp(action,"disconnect")){
+        int disconnect=!strcmp(action,"disconnect");
         const char *request=jstr(req,"requestId");
-        if(valid_hex(request,32) && !strcmp(request,n.request_id))goto result;
+        if(valid_hex(request,32) && !strcmp(request,n.request_id)){
+            if(disconnect!=n.disconnect_operation || strcmp(jstr(req,"interface"),n.cfg.iface)){
+                code=409;error="接口提交标识无效，请刷新页面重试。";
+            }
+            goto result;
+        }
         if(n.slot || network_busy() || n.refresh_required){code=409;error="正在处理网络配置，请稍候";}
         else{
             const device_info *device=find_device(jstr(req,"interface"));
             network_config cfg={0};
-            if(!device || !parse_config(req,device,&cfg)){
+            if(disconnect && (!device || !can_disconnect_wifi(device))){
+                code=409;error="仅可断开已连接的 Wi-Fi 客户端。";
+            }else if(!device || (disconnect ? !make_uuid(cfg.uuid) : !parse_config(req,device,&cfg))){
                 code=400;error="网络参数无效；请检查接口、IPv4、前缀长度、DNS 或 Wi-Fi 密码";
-            }else if(!device->known || !device_supported(device) || !device->owner[0]){
+            }else if(!disconnect && (!device->known || !device_supported(device) || !device->owner[0])){
                 code=409;error=device->multiple_ipv4?"此接口有多个 IPv4 地址，请通过设备管理工具修改。":
                     "无法完整读取或保留当前接口配置。";
             }else if(!valid_hex(request,32)){
@@ -1036,14 +1300,23 @@ int net_setup_action(const char *action, const cJSON *req, cJSON **result)
                 }else if(n.guarded || !net_guard_acquire(NET_GUARD_SETUP)){
                     code=409;error="设备正在更改网络，请先完成或恢复。";
                 }else{
-                    n.guarded=1;n.cfg=cfg;
+                    if(disconnect){strcpy(cfg.iface,device->iface);cfg.wifi=1;}
+                    n.guarded=1;n.cfg=cfg;n.disconnect_operation=disconnect;
                     strcpy(n.request_id,request);strcpy(n.device,device->path);strcpy(n.expected_owner,device->owner);
                     n.expected_version=device->applied_version;n.expected_state=device->state;
+                    n.offline_operation=device->offline;
                     n.active=n.error=n.result_phase=0;
                     n.checkpoint[0]=n.connection[0]=n.owner[0]=0;n.rollback_at=0;
-                    n.phase=CHECK_CURRENT;message("正在核对当前接口配置。");
-                    int r=device->state==100?send_method(n.device,DEV,"GetAppliedConnection","u",0U):
-                        send_method(n.device,PROP,"GetAll","s",DEV);
+                    int r;
+                    if(disconnect){
+                        strcpy(n.active_path,device->active_connection);
+                        n.phase=DISCONNECT_MODE;message("正在断开 Wi-Fi…");
+                        r=send_method_to(n.expected_owner,n.device,PROP,"Get","ss",DEV ".Wireless","Mode");
+                    }else{
+                        n.phase=CHECK_CURRENT;message("正在核对当前接口配置。");
+                        r=device->state==100?send_method(n.device,DEV,"GetAppliedConnection","u",0U):
+                            send_method(n.device,PROP,"GetAll","s",DEV);
+                    }
                     if(r<0){finish_action(ERROR,"无法读取当前接口配置，未更改网络。",1);code=503;error=n.message;}
                 }
             }
@@ -1112,6 +1385,7 @@ long long net_setup_step(void)
         int r = sd_bus_process(n.bus, NULL);
         if (r == 0) break;
         if (r < 0) {
+            clear_profile_scan();
             n.ap_paths = sd_bus_message_unref(n.ap_paths);
             n.available = 0; n.slot = sd_bus_slot_unref(n.slot);
             n.applied = sd_bus_message_unref(n.applied);
@@ -1120,14 +1394,19 @@ long long net_setup_step(void)
                 n.phase=RECOVER_FIND;n.reconcile_at=now+5000;
                 message("正在核对中断的接口配置。");
                 explicit_bzero(n.cfg.password,sizeof(n.cfg.password));
-            }else if(network_busy())finish_action(ERROR,"网络管理连接已中断；未确认的配置将由 NetworkManager 自动回退",0);
+            }else if(network_busy() && n.disconnect_operation)finish_action(ERROR,"未能确认 Wi-Fi 已断开，请刷新查看连接状态。",1);
+            else if(network_busy() && n.offline_operation)finish_action(ERROR,"未能确认离线配置已保存，请重新读取。",1);
+            else if(network_busy())finish_action(ERROR,"网络管理连接已中断；未确认的配置将由 NetworkManager 自动回退",0);
             else n.phase=IDLE;
             n.refresh_at=now+5000;
             return n.refresh_at;
         }
     }
     if (!n.slot) {
-        if(n.phase==RECOVER_FIND && now>=n.reconcile_at){
+        if(n.phase==DISCONNECT_VERIFY && now>=n.poll_at){
+            if(now>=n.disconnect_deadline || send_method_to(n.expected_owner,n.device,PROP,"Get","ss",DEV,"State")<0)
+                finish_action(ERROR,"未能确认 Wi-Fi 已断开，请刷新查看连接状态。",1);
+        }else if(n.phase==RECOVER_FIND && now>=n.reconcile_at){
             if(send_method(SETTINGS,SETTINGS_IFACE,"GetConnectionByUuid","s",n.cfg.uuid)<0)n.reconcile_at=now+2000;
         }else if(n.phase==WAIT && now>=n.rollback_at){
             n.phase=ROLLBACK;message("确认超时，正在撤销本次接口修改");
@@ -1148,12 +1427,14 @@ long long net_setup_step(void)
     long long tick = n.phase == WAIT ? (n.slot ? n.rollback_at : n.poll_at) :
                      n.phase == IDLE || n.phase == DONE || n.phase == ERROR ? n.refresh_at : now + 30000;
     if(n.phase==RECOVER_FIND && !n.slot && n.reconcile_at<tick)tick=n.reconcile_at;
+    if(n.phase==DISCONNECT_VERIFY && !n.slot && n.poll_at<tick)tick=n.poll_at;
     if(n.guarded && !network_busy() && n.rollback_at>now && n.rollback_at<tick)tick=n.rollback_at;
     if (tick < due) due = tick;
     return due > now ? due : now + 1;
 }
 void net_setup_close(void)
 {
+    clear_profile_scan();
     n.ap_paths = sd_bus_message_unref(n.ap_paths);
     n.applied = sd_bus_message_unref(n.applied);
     net_guard_release(NET_GUARD_SETUP);

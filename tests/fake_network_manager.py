@@ -56,7 +56,9 @@ class Manager(dbus.service.Object):
         return ROOT+'/ActiveConnection/2'
     @dbus.service.method(NM, in_signature='', out_signature='ao')
     def GetDevices(self):
-        return [ROOT+'/Devices/1', ROOT+'/Devices/2', ROOT+'/Devices/3', ROOT+'/Devices/4']
+        devices = [ROOT+'/Devices/1', ROOT+'/Devices/2', ROOT+'/Devices/3', ROOT+'/Devices/4']
+        if faults().get('offline'): devices.append(ROOT+'/Devices/5')
+        return devices
 
     @dbus.service.method(NM, in_signature='aouu', out_signature='o')
     def CheckpointCreate(self, devices, timeout, flags):
@@ -76,6 +78,8 @@ class Manager(dbus.service.Object):
         assert state['checkpoint'] and device == state['checkpointDevice'] and specific == '/'
         assert options['persist'] == 'volatile'
         assert not connection['connection']['autoconnect']
+        if faults().get('station') and str(device).endswith('/4'):
+            state['wifiDisconnected']=False
         assert connection['connection']['uuid']
         verify_ip_properties(connection)
         assert connection['ipv4']['method'] in ('auto', 'manual')
@@ -114,10 +118,24 @@ class Device(dbus.service.Object):
         super().__init__(bus, ROOT+'/Devices/'+str(index))
         self.iface, self.kind = iface, kind
 
+    def station_connected(self):
+        return self.iface=='wlan0' and faults().get('station') and not state.get('wifiDisconnected')
+
+    @dbus.service.method(NM+'.Device', in_signature='', out_signature='')
+    def Disconnect(self):
+        assert self.station_connected() and not state['checkpoint']
+        record('wifi-disconnect',wifiDisconnected=True)
+
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='s', out_signature='a{sv}')
     def GetAll(self, interface):
         assert interface == NM+'.Device'
-        return {'Interface': self.iface, 'DeviceType': dbus.UInt32(self.kind), 'State': dbus.UInt32(30 if self.iface=='wlan0' else 100)}
+        state = 20 if self.iface == 'eth1' else 30 if self.iface == 'wlan0' else 100
+        active='/'
+        if self.station_connected():
+            state=100
+            active=ROOT+'/ActiveConnection/'+str(faults().get('stationId',7))
+        return {'Interface': self.iface, 'DeviceType': dbus.UInt32(self.kind), 'State': dbus.UInt32(state),
+                'ActiveConnection':dbus.ObjectPath(active)}
 
     @dbus.service.method(NM+'.Device', in_signature='u', out_signature='a{sa{sv}}t')
     def GetAppliedConnection(self, flags):
@@ -160,7 +178,9 @@ class Device(dbus.service.Object):
 
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
     def Get(self, interface, prop):
-        if prop=='Mode': return dbus.UInt32(2 if self.iface=='wlan0' else 3)
+        if self.iface=='eth1' and prop=='Carrier': return dbus.Boolean(faults().get('carrier',False))
+        if prop=='Mode': return dbus.UInt32(faults().get('stationMode',2) if self.iface=='wlan0' else 3)
+        if prop=='State' and self.iface=='wlan0': return dbus.UInt32(100 if self.station_connected() else 30)
         if prop=='ActiveConnection':
             if self.iface=='p2p0': return dbus.ObjectPath(ROOT+'/ActiveConnection/2' if state['hotspot'] else '/')
             active=state['active'] and self.__dbus_object_path__==state.get('checkpointDevice')
@@ -193,12 +213,30 @@ class Active(dbus.service.Object):
 class Connection(dbus.service.Object):
     @dbus.service.method(NM+'.Settings.Connection', in_signature='', out_signature='a{sa{sv}}')
     def GetSettings(self):
+        num = self.__dbus_object_path__.rsplit('/',1)[1]
+        if faults().get('offline') and num in ('40','41') and not faults().get('noProfile'):
+            primary = num == '41'
+            address = faults().get('externalAddress',state.get('offlineAddress','192.168.88.222'))
+            return {'connection':{'type':'802-3-ethernet','id':'primary' if primary else 'fallback',
+                    'interface-name':'eth1','uuid':'00000000-0000-4000-8000-0000000000'+num,
+                    'autoconnect-priority':dbus.Int32(100 if primary else 0),'zone':'test-zone'},
+                    '802-3-ethernet':{'mtu':dbus.UInt32(1430)},
+                    'ipv6':{'method':'ignore'},
+                    'ipv4':{'method':'manual','gateway':'192.168.88.1',
+                    'address-data':dbus.Array([dbus.Dictionary({'address':address,'prefix':dbus.UInt32(24)},signature='sv')],signature='a{sv}')}}
         if int(self.__dbus_object_path__.rsplit('/',1)[1]) >= 10:
             return {'connection':{'type':'802-3-ethernet','id':'ordinary'}}
         return {'connection': {'uuid':'00000000-0000-4000-8000-000000000002','id':'fixture-rescue','interface-name':'p2p0'},
                 '802-11-wireless':{'mode':'ap','ssid':dbus.ByteArray(b'Fixture Rescue')},
                 '802-11-wireless-security':{'key-mgmt':'wpa-psk'},
                 'ipv4':{'method':'shared','address-data':dbus.Array([dbus.Dictionary({'address':'192.0.2.1','prefix':dbus.UInt32(24)},signature='sv')],signature='a{sv}')}}
+    @dbus.service.method(NM+'.Settings.Connection', in_signature='a{sa{sv}}', out_signature='')
+    def Update(self, settings):
+        assert self.__dbus_object_path__.endswith('/41')
+        assert settings['connection']['uuid'].endswith('41') and settings['connection']['zone']=='test-zone'
+        assert settings['802-3-ethernet']['mtu']==1430 and settings['ipv6']['method']=='ignore'
+        record('offline-update',offlineAddress=str(settings['ipv4']['address-data'][0]['address']))
+
     @dbus.service.method('org.freedesktop.DBus.Properties', in_signature='ss', out_signature='v')
     def Get(self, interface, prop):
         assert interface==NM+'.Settings.Connection' and prop=='Unsaved'
@@ -227,6 +265,12 @@ class Connection(dbus.service.Object):
             ack({})
 
 class Settings(dbus.service.Object):
+    @dbus.service.method(NM+'.Settings', in_signature='a{sa{sv}}', out_signature='o')
+    def AddConnection(self, settings):
+        assert faults().get('noProfile') and settings['connection']['autoconnect']
+        assert settings['connection']['interface-name']=='eth1'
+        record('offline-add')
+        return ROOT+'/Settings/41'
     @dbus.service.method(NM+'.Settings', in_signature='', out_signature='ao')
     def ListConnections(self):
         return [ROOT+'/Settings/'+str(i) for i in range(10,42)]+[ROOT+'/Settings/2']
@@ -298,6 +342,7 @@ objects = [Manager(bus, ROOT), Device(1,'eth-test',1), Device(2,'p2p0',2), Devic
            Active(bus,ROOT+'/ActiveConnection/1'), Active(bus,ROOT+'/ActiveConnection/2'), Connection(bus,ROOT+'/Settings/1'),
            Connection(bus,ROOT+'/Settings/2'),Settings(bus,ROOT+'/Settings'),Time(bus,'/org/freedesktop/timedate1'),
            System(bus,'/org/freedesktop/systemd1'),Unit(bus,'/org/freedesktop/systemd1/unit/ntp_2eservice')]
+objects.append(Device(5,'eth1',1))
 objects.extend(AccessPoint(bus,ROOT+'/AccessPoint/'+str(i)) for i in range(3,34))
 objects.extend(Connection(bus,ROOT+'/Settings/'+str(i)) for i in range(10,42))
 record('ready')

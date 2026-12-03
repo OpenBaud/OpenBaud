@@ -1,6 +1,23 @@
 /* Optional UI dictionary. Embedded in the C executable; loaded only for English.
  * Keys are application-owned text. Conversation content never enters this map. */
 export default Object.freeze({
+  "保存离线配置": "Save offline settings",
+  "断开 Wi-Fi": "Disconnect Wi-Fi",
+  "断开 Wi-Fi 连接？": "Disconnect Wi-Fi?",
+  "连接配置将保留。如果当前网页通过此 Wi-Fi 访问，确认后网页会断线。": "Your saved network will be kept. If you are using this Wi-Fi to access this page, the page will lose its connection.",
+  "正在断开 Wi-Fi…": "Disconnecting Wi-Fi…",
+  "Wi-Fi 已断开，连接配置已保留。": "Wi-Fi disconnected. Your network settings are saved.",
+  "未能确认 Wi-Fi 已断开，请刷新查看连接状态。": "Could not verify the Wi-Fi disconnection. Refresh to check its status.",
+  "仅可断开已连接的 Wi-Fi 客户端。": "Select a connected Wi-Fi client to disconnect.",
+  "Wi-Fi 连接已变化，请刷新后重试。": "The Wi-Fi connection changed. Refresh and try again.",
+  "网线未接入。保存后，此接口将在接入网线时使用该配置自动连接。": "Cable unplugged. This interface will use the saved settings when the cable is connected.",
+  "网线未接入。已保存配置：": "Cable unplugged. Saved profile: ",
+  "网线未接入，可预先设置 IP。": "Cable unplugged. You can configure the IP address now.",
+  "预设 IP 地址": "Configured IP address",
+  "离线配置已保存，接入网线后自动连接。": "Offline settings saved. The interface will connect when the cable is plugged in.",
+  "未能确认离线配置已保存，请重新读取。": "Could not confirm the offline settings were saved. Refresh to check.",
+  "离线配置保存失败，请重新读取后重试。": "Could not save offline settings. Refresh and try again.",
+  "此接口的自动连接配置无法唯一确定或由其他连接管理。": "This interface has no unambiguous, independently managed autoconnect profile.",
   "。消息和附件已保留，可稍后重试。": ". Your message and attachments have been kept. You can try again later.",
   "历史存储繁忙": "History storage is busy",
   "回滚结果待核对，请刷新状态。": "The rollback result is unknown. Refresh the status to check.",

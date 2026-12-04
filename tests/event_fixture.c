@@ -24,7 +24,7 @@ int main(int argc, char **argv)
     if (gw_block_signals() || httpd_init(atoi(argv[1]), "embedded")) return 1;
     if (getenv("GW_PLUGIN_HOME") && plugin_runtime_start()) {httpd_destroy();return 1;}
     if (cx_start(argv[2], argv[3], "/dev/null", codex_mode)) {plugin_runtime_stop();httpd_destroy();return 1;}
-    if (telemetry_start()) { cx_stop();plugin_runtime_stop();httpd_destroy();return 1; }
+    if (telemetry_start(0)) { cx_stop();plugin_runtime_stop();httpd_destroy();return 1; }
     if (getenv("GW_TEST_MANAGERS")) {
         /* Integrated tests must redirect every hardware/config/lock endpoint. */
         if (!getenv("GW_GPIO_ROOT") || !getenv("GW_MODEM_PORT") || !getenv("GW_WAN_CONFIG") ||

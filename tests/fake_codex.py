@@ -85,6 +85,9 @@ def receive(m):
         created_threads.add(tid)
         if mode == 'plugin_context':thread_catalog.write_text(json.dumps(sorted(created_threads)))
         result = {'thread': {'id': tid}}
+    elif mode == 'large_output' and method == 'thread/read':
+        assert p == {'threadId':'fixture','includeTurns':False}
+        result = {'thread':{'id':'fixture','status':{'type':'idle'}}}
     elif method == 'thread/resume':
         assert p == {'threadId':'fixture', 'excludeTurns':True}
         if mode == 'resume_hang': return
@@ -127,6 +130,23 @@ def receive(m):
         schedule({'method':'turn/completed','params':{'threadId':p['threadId'],'turn':{'id':p['turnId'],'status':'interrupted'}}},.01)
     elif method == 'turn/start':
         text = p['input'][0]['text']
+        if mode == 'large_output':
+            with Path(str(state)+'.starts').open('a') as log:
+                log.write('start\n')
+            turn = {'id':'big-turn','status':'inProgress'}
+            route = {'threadId':p['threadId'],'turnId':turn['id']}
+            output = ('工具 "example" \\ path\n' * 120000)
+            item = {'aggregatedOutput':output,'type':'commandExecution','id':'read','status':'completed'}
+            schedule({'id':m['id'],'result':{'turn':turn}})
+            schedule({'method':'turn/started','params':dict(route,turn=turn)},.01)
+            if text == 'unknown result':
+                schedule({'params':dict(details=output,**route),'method':'unknown/result'},.02)
+                return
+            schedule({'params':dict(delta=output,itemId='read',**route),'method':'item/commandExecution/outputDelta'},.02)
+            schedule({'params':dict(item=item,**route),'method':'item/completed'},.03)
+            schedule({'params':dict(turn={'items':[item], 'status':'completed','id':turn['id']},**route),
+                      'method':'turn/completed'},.04)
+            return
         if text == 'hold-for-task-delete':
             schedule({'id':m['id'],'result':{'turn':{'id':'turn-fixture'}}})
             schedule({'method':'turn/started','params':{'threadId':p['threadId'],'turnId':'turn-fixture'}},.01)

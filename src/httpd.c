@@ -735,6 +735,8 @@ static cJSON *normalize_history_content(const cJSON *it)
         cJSON_AddStringToObject(n, "command", cmd[0] ? cmd : jstr_of(it, "scriptPath"));
         cJSON_AddStringToObject(n, "status", jstr_of(it, "status"));
         const char *ao = jstr_of(it, "aggregatedOutput");
+        if (cJSON_IsTrue(cJSON_GetObjectItem(it, "outputTruncated")))
+            cJSON_AddBoolToObject(n, "outputTruncated", 1);
         if (ao[0]) {
             cJSON *out = cJSON_CreateArray();
             cJSON *one = cJSON_CreateObject();

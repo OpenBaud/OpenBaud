@@ -479,6 +479,23 @@ test("user/unknown SSE items cannot break completion or leave input locked", asy
     h.close();
   }
 });
+test("oversized command output keeps earlier text and a single localized notice", async () => {
+  const h = await harness();
+  try {
+    h.t.selectThread("a"); await settle();
+    const ids = {threadId:"a", turnId:"t"};
+    h.emit("turn_started", ids);
+    h.emit("cmd_delta", {...ids, itemId:"read", delta:"first line"});
+    h.emit("cmd_output_omitted", {...ids, itemId:"read"});
+    h.emit("item_completed", {...ids, item:{id:"read", type:"commandExecution", status:"completed", outputTruncated:true}});
+    assert.match(h.$(".c-out").textContent, /first line.*工具输出过大/s);
+    assert.equal(h.$(".c-out").querySelectorAll(".cmd-output-notice").length, 1);
+    h.emit("turn_completed", {...ids,status:"completed"});
+    assert.equal(h.t.store.turn, null);
+    await settle();
+  } finally { h.close(); }
+});
+
 test("interleaved command items retain correct outputs; completed-only messages render", async () => {
   const h = await harness();
   try {
@@ -1385,6 +1402,28 @@ test("startup defers the pinned Markdown parser before the application script an
     assert.equal(h.$("#settings-version").textContent, "v" + version + " · build " + build);
   } finally { h.close(); }
 });
+test("generic WAN settings show the observed uplink independently of internet reachability", async () => {
+  const h = await harness();
+  try {
+    h.$("#btn-settings").click(); await settle();
+    h.t.setPanel("network");
+    const show = (activeInterface, checked, internetOnline) =>
+      h.t.applyTelemetry({sampledAt:Date.now()/1000,net:{wan:{managed:false,activeInterface,
+        hasDefaultRoute:!!activeInterface,checked,internetOnline}}});
+    show("usb1", true, true);
+    assert.equal(h.$("#settings-wan").textContent, "当前上网：移动网络 · usb1");
+    assert.equal(h.$("#settings-internet").textContent, "互联网可用");
+    show("wlan0", true, false);
+    assert.equal(h.$("#settings-wan").textContent, "当前上网：Wi-Fi · wlan0");
+    assert.equal(h.$("#settings-internet").textContent, "暂时无法访问互联网");
+    show("", true, false);
+    assert.equal(h.$("#settings-wan").textContent, "当前上网方式未确认");
+    assert.equal(h.$("#ready-network").textContent, "没有外网出口，请配置网络");
+    show("", false, false);
+    assert.equal(h.$("#settings-internet").textContent, "互联网状态未检测");
+  } finally { h.close(); }
+});
+
 test("settings use sampled device status and redact credentials and SIM identifiers from diagnostics", async () => {
   const h = await harness();
   try {
@@ -2979,6 +3018,58 @@ function pluginCreate(h) {
   h.$('#pl-add > button').click();
   [...h.w.document.querySelectorAll('#pl-add [role=menuitem]')].find(n=>/创建插件|Create plugin/.test(n.textContent)).click();
 }
+
+test("local I/O prepares its fixed points with no connection parameters or model turn",async()=>{
+  const h=await harness({state:"dead"});
+  try {
+    const data=pluginData(),calls=[];
+    data.protocols=[{id:"local-io",name:"本机数字量 I/O",connection:"local"}];
+    await openPluginFixture(h,data);pluginCreate(h);
+    const protocol=h.$("[data-protocol]");protocol.value="local-io";protocol.dispatchEvent(new h.w.Event("change"));
+    const submit=h.$(".pl-create-send");
+    assert.equal(submit.disabled,false);assert.equal(submit.getAttribute("aria-label"),"配置本机 I/O");
+    const task={id:"onboard",protocol:"local-io",goal:"本机数字量 I/O",phase:"draft"};
+    h.routes.set("POST /api/plugins",opts=>{
+      const body=JSON.parse(opts.body);calls.push(body);
+      return response(body.action==="task.create"?task:{...task,phase:"review",nativeDraft:{name:task.goal,points:[]}});
+    });
+    h.$(".pl-create-form").dispatchEvent(new h.w.Event("submit",{cancelable:true}));await settle();
+    assert.deepEqual(calls.map(c=>c.action),["task.create","native.prepare"]);
+    assert.equal(calls[0].goal,task.goal);assert.deepEqual(calls[0].answers,{});
+    assert.deepEqual(calls[1].definition,{protocol:"local-io"});assert.equal(calls[1].taskId,task.id);
+    assert.equal(h.calls.some(c=>c.key.endsWith("/turns")),false);
+  } finally {h.close();}
+});
+
+test("local I/O shows fixed permissions and sends only an explicitly chosen output level",async()=>{
+  const h=await harness();
+  try {
+    const points=["DI1","DI2","DO1","DO2"].map((key,i)=>({key,name:key,type:"bool",writable:i>=2}));
+    const pkg={...packageFixture("local-board"),runtime:"native",protocol:"local-io",points};
+    const data=pluginData([pkg]);
+    data.instances=[{id:"board",plugin:pkg.id,enabled:true}];
+    data.runtime=[{id:"board",phase:"running",data:{protocol:"local-io",channels:points.map(p=>({...p,value:!p.writable,quality:"good"}))}}];
+    const calls=[];
+    h.routes.set("POST /api/plugins",opts=>{
+      const body=JSON.parse(opts.body);calls.push(body);
+      return response({accepted:true,delivery:"output_verified",...body.arguments.values[0]});
+    });
+    await openPluginFixture(h,data);
+    h.$(".pl-row").click();
+    h.$(".pl-data").open=true;h.$(".pl-data").dispatchEvent(new h.w.Event("toggle"));
+    const rows=[...h.$(".pl-data tbody").rows].map(row=>[...row.cells].map(c=>c.textContent));
+    assert.deepEqual(rows.map(c=>[c[0],c[1],c[3]]),points.map(p=>[p.key,p.writable?"低电平（0）":"高电平（1）",p.writable?"可写":"只读"]));
+    [...h.$(".pl-instance").querySelectorAll("button")].find(b=>b.textContent==="设置输出电平").click();
+    const form=h.$(".pl-editor form"),[key,value]=form.querySelectorAll("select");
+    assert.deepEqual([...key.options].map(o=>o.value),["DO1","DO2"]);
+    assert.equal(value.required,true);assert.equal(value.value,"");
+    form.dispatchEvent(new h.w.Event("submit",{cancelable:true}));await settle();assert.equal(calls.length,0);
+    key.value="DO2";value.value="0";
+    form.dispatchEvent(new h.w.Event("submit",{cancelable:true}));await settle();
+    assert.deepEqual(calls,[{action:"call",id:"board",tool:"local_io_write",arguments:{values:[{key:"DO2",value:0}]}}]);
+    assert.match(form.textContent,/DO2 · 低电平（0） · 输出电平已读回/);
+  } finally {h.close();}
+});
 
 test("plugin search is local, retains rows and filters when returning from a detail",async()=>{
   const h=await harness();

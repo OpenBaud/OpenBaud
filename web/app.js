@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=0.3.4-20261203")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.5-20261204")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -1214,7 +1214,7 @@ const itemType = (type) =>
   String(type || "").replace(/[A-Z]/g, (c) => "_" + c.toLowerCase());
 function pluginContextText(text, context) {
   if (!context || typeof context !== "object") return text;
-  const protocols = {"modbus-rtu":"Modbus RTU", "modbus-tcp":"Modbus TCP", "mqtt-client":"MQTT Client",
+  const protocols = {"local-io":tr("本机数字量 I/O"), "modbus-rtu":"Modbus RTU", "modbus-tcp":"Modbus TCP", "mqtt-client":"MQTT Client",
     "mqtt-broker":"MQTT Broker", "modbus-tcp-server":"Modbus TCP Server", "modbus-rtu-slave":"Modbus RTU Slave",
     "melsec-mc":"MELSEC MC", "siemens-s7":"Siemens S7", "opcua-client":"OPC UA Client", "opcua-server":"OPC UA Server"};
   const protocol = context.protocol === "auto" ? tr("自动识别") : context.protocol === "custom" ? tr("自定义协议（开发）") : protocols[context.protocol];
@@ -1304,7 +1304,9 @@ function historyRow(item, parent) {
       item.command || item.arguments || "",
       item.status || (type.endsWith("error") ? "failed" : "completed"),
     );
-    card.querySelector(".c-out").textContent = cmdOutput(item);
+    const output = card.querySelector(".c-out");
+    output.textContent = cmdOutput(item);
+    if (item.outputTruncated) appendOutputNotice(output);
     presentItem(historyBody(parent, item), {node:card, type:"command_execution"});
   } else if (Array.isArray(item.items)) {
     for (const child of item.items) historyRow(child, parent);
@@ -1649,6 +1651,10 @@ function ensureItem(turn, id, type, command, phase) {
   turn.body.append(turn.status);
   return item;
 }
+function appendOutputNotice(target) {
+  if (target.querySelector(".cmd-output-notice")) return;
+  target.append(el("span", "cmd-output-notice", () => "\n" + tr("工具输出过大，部分内容已省略。") + "\n"));
+}
 function finishItem(item, data = {}) {
   if (!item || item.done) return;
   if (item.type === "agent_message") {
@@ -1666,6 +1672,7 @@ function finishItem(item, data = {}) {
     state.className = "c-state " + cls;
     const output = cmdOutput(data);
     if (output) item.target.textContent = output;
+    if (data.outputTruncated) appendOutputNotice(item.target);
     item.node.open = false;
   }
   item.done = true;
@@ -2059,6 +2066,16 @@ async function connectSse() {
     if (data.turnId && !store.turn.id) store.turn.id = data.turnId;
     return store.turn;
   };
+  on("cmd_output_omitted", (data) => {
+    const turn = forTurn(data);
+    if (!turn) return;
+    const item = ensureItem(turn, data.itemId, "command_execution");
+    if (item) appendOutputNotice(item.target);
+  });
+  on("turn_status_uncertain", (data) => {
+    if (forTurn(data)) taskNotice(data.threadId, () => tr("正在核对任务状态"),
+      () => tr("一条状态消息过大，执行结果尚未确认。请勿重复发送控制指令。"), true);
+  });
   on("item_started", (data) => {
     const turn = forTurn(data);
     if (turn) ensureItem(turn, data.itemId, itemType(data.type), data.command, data.phase);
@@ -2555,9 +2572,10 @@ function syncSettings() {
   const model = store.setup?.model || status.model,
     health = store.setup?.codex || status.codex || {},
     stale = store.transportError || (status.sampledAt && Date.now() / 1000 - status.sampledAt > 20);
+  const wanChecked = wan.checked ?? wan.managed;
   set("ready-network", stale ? tr("状态可能已过期，请检查本地连接或重新检查")
     : !status.sampledAt ? tr("正在检测网络…")
-      : wan.internetOnline ? tr("外网探测通过") : !wan.hasDefaultRoute && wan.managed
+      : wan.internetOnline ? tr("外网探测通过") : !wan.hasDefaultRoute && wanChecked
         ? tr("没有外网出口，请配置网络") : tr("外网尚未验证，请检查网络与 DNS"));
   set("ready-model", !model ? tr("配置状态尚未读取") : model.invalid ? tr("配置文件无效，需要修复")
     : !model.configured ? tr("尚未配置模型") : model.model + tr(" · 已配置"));
@@ -2569,12 +2587,16 @@ function syncSettings() {
     : verification.tested ? tr("基础流式连接测试通过，实际对话尚待验证")
     : tr("尚未验证模型调用；服务启动不代表模型可用"));
   set("model-call-result", $("#ready-call").textContent);
-  const connectionName = name => /^wl/.test(name) ? tr("Wi-Fi") : /^usb/.test(name) ? tr("移动网络") : tr("有线网络");
-  set("settings-wan", wan.managed && wan.activeInterface
-    ? tr("当前上网：") + connectionName(wan.activeInterface) + " · " + wan.activeInterface
+  const iface = wan.activeInterface;
+  const connectionName = /^wl/.test(iface) ? tr("Wi-Fi")
+    : /^(usb|wwan|rmnet|ppp)/.test(iface) ? tr("移动网络")
+    : /^(eth|en)/.test(iface) ? tr("有线网络")
+    : /^wg/.test(iface) ? tr("加密隧道") : "";
+  set("settings-wan", iface
+    ? tr("当前上网：") + [connectionName, iface].filter(Boolean).join(" · ")
     : tr("当前上网方式未确认"));
   const staleNetwork = store.transportError || !status.sampledAt || Date.now() / 1000 - status.sampledAt > 20;
-  set("settings-internet", staleNetwork ? tr("连接状态待刷新") : wan.managed
+  set("settings-internet", staleNetwork ? tr("连接状态待刷新") : wanChecked
     ? wan.internetOnline ? tr("互联网可用") : tr("暂时无法访问互联网") : tr("互联网状态未检测"));
   const management = $("#network-management-address");
   management.textContent = location.host; management.href = location.origin + "/";
@@ -2620,7 +2642,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "0.3.4-20261203"));
+    + "build " + (status.build || "0.3.5-20261204"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2742,7 +2764,7 @@ async function continueCardConversation(view,{id,requestId,message}) {
   }
 }
 async function loadCards() {
-  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.4-20261203").then(module=>{
+  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.5-20261204").then(module=>{
     const cards=module.init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
       const epoch=store.authEpoch;
       const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id})});
@@ -2772,7 +2794,7 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.4-20261203")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.5-20261204")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
@@ -2800,7 +2822,7 @@ async function refreshPluginTaskView() {
   finally{view.pluginTaskRequest=false;}
 }
 async function loadLibrary() {
-  if (!libraryModule) libraryModule = import("/library.js?v=0.3.4-20261203")
+  if (!libraryModule) libraryModule = import("/library.js?v=0.3.5-20261204")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile,
       validFileId, uploadRequestId, openThread:selectThread, openAppCreation,
       openTask:async id => {await (await loadPlugins())(); store.showPluginTask?.(id);}}));
@@ -2811,8 +2833,8 @@ async function pickLibrary(options) {return (await loadLibrary()).pick(options);
  * Entering pushes a browser entry; leaving through other pages drops the hash. */
 let historyModule;
 async function loadHistoryPages() {
-  if (!historyModule) historyModule = import("/history.js?v=0.3.4-20261203")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.4-20261203",
+  if (!historyModule) historyModule = import("/history.js?v=0.3.5-20261204")
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.5-20261204",
       addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
   return historyModule;
 }
@@ -2858,7 +2880,7 @@ async function resolveAppThread(app) {
 }
 async function loadApps() {
   if (!appsModule) appsModule = import("/apps.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.4-20261203",
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.5-20261204",
       create: {start:startAppCreation, canStart:canStartAppCreation, files:appCreationFiles, addLibrary:addAppCreationLibraryFiles,
         addFiles:files => {
           if (!store.uploadLimits?.chunkBytes) return [tr("附件上传暂不可用")];
@@ -2928,7 +2950,7 @@ async function openAppCreation(source) {
  * only for conversations that have some; 403/404 (apps off, limited roles) leave the conversation as it is. */
 let appCardsModule;
 function loadAppCards() {
-  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.4-20261203")
+  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.5-20261204")
     .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", refresh:readAppCards, openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
     .catch(error => {appCardsModule = null; throw error;});
   return appCardsModule;
@@ -3073,7 +3095,7 @@ $("#btn-plugins").onclick = async () => {
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=0.3.4-20261203")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.5-20261204")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();

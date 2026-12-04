@@ -31,6 +31,7 @@ void wan_prepare(struct pollfd fds[3]);
 void wan_dispatch(const struct pollfd fds[3]);
 long long wan_deadline(void);
 int wan_internet_state(void);
+void wan_observe(void); /* Generic mode, telemetry thread only. */
 cJSON *wan_snapshot(void);
 void led_init(int wake_fd);
 void led_close(void);

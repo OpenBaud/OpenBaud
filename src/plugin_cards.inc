@@ -100,7 +100,7 @@ static int cards_digest(const char *instance,char digest[65])
 static const char *cards_write_tool(const char *instance)
 {
     const cJSON *in=find("instances",instance),*m=field(find("plugins",js(in,"plugin")),"manifest");if(strcmp(js(m,"runtime"),"native"))return "";
-    const char *p=js(m,"protocol");return !strcmp(p,"modbus-tcp")||!strcmp(p,"modbus-rtu")?"modbus_write":!strcmp(p,"melsec-mc")?"mc_write":!strcmp(p,"siemens-s7")?"s7_write":!strcmp(p,"opcua-client")?"opcua_write":!strcmp(p,"mqtt-client")?"mqtt_write":"";
+    const char *p=js(m,"protocol");return !strcmp(p,"local-io")?"local_io_write":!strcmp(p,"modbus-tcp")||!strcmp(p,"modbus-rtu")?"modbus_write":!strcmp(p,"melsec-mc")?"mc_write":!strcmp(p,"siemens-s7")?"s7_write":!strcmp(p,"opcua-client")?"opcua_write":!strcmp(p,"mqtt-client")?"mqtt_write":"";
 }
 static int cards_bind(cJSON *bindings,const char *instance,const char *key,int writable,const cJSON *snapshot)
 {
@@ -181,7 +181,7 @@ static int cards_refresh_operations(cJSON *card,const cJSON *snapshot)
             if(field(last,"exceptionCode"))put(op,"exceptionCode",cJSON_Duplicate(field(last,"exceptionCode"),1));
             if(field(last,"statusCodes"))put(op,"statusCodes",cJSON_Duplicate(field(last,"statusCodes"),1));
         }
-        if(!strcmp(delivery,"plc_acknowledged")||!strcmp(delivery,"server_acknowledged"))delivery="acknowledged";
+        if(!strcmp(delivery,"output_verified")||!strcmp(delivery,"plc_acknowledged")||!strcmp(delivery,"server_acknowledged"))delivery="acknowledged";
         else if(!strcmp(delivery,"plc_rejected")||!strcmp(delivery,"server_rejected"))delivery="rejected";
         else if(strcmp(delivery,"queued")&&strcmp(delivery,"pending_response")&&strcmp(delivery,"not_sent"))delivery="uncertain";
         if(strcmp(js(op,"delivery"),delivery)){text(op,"delivery",delivery);put(op,"updatedAt",cJSON_CreateNumber((double)time(NULL)));changed=1;}

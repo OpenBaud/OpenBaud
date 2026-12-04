@@ -101,15 +101,16 @@ int main(int argc, char **argv)
     if (cx_start(getenv("GW_CODEX_BIN") ? getenv("GW_CODEX_BIN") : "/usr/local/bin/codex", "/root", stderr_log, codex_mode) != 0) {
         gw_log("codex worker 启动失败，本地设置继续服务");
     }
-    if (telemetry_start()) {
+    if (hardware && managers_start()) {
+        gw_log("硬件管理启动失败，本地设置继续服务"); hardware = 0;
+    }
+    if (telemetry_start(!hardware)) {
         gw_log("telemetry worker 启动失败");
+        managers_stop();
         cx_stop(); plugin_runtime_stop(); httpd_destroy();
         return 1;
     }
 
-    if (hardware && managers_start()) {
-        gw_log("硬件管理启动失败，本地设置继续服务"); hardware = 0;
-    }
     if (hardware) {
         g_reload = managers_reload;
         g_modem_reload = managers_reload_modem;

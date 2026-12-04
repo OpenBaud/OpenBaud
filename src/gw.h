@@ -58,8 +58,8 @@ extern int        (*g_wan_internet)(void); /* -1 before a WAN result, 0 offline,
 /* Gateway apps attached to a message (docs/95 §7); they share the GW_HISTORY_REFS_MAX references. */
 #define GW_APP_CONTEXT_MAX 6144
 #define GW_APP_CONTEXT_PREFIX "[GW-AGENT gateway apps v1]\n"
-#define GW_VERSION "0.3.4"
-#define GW_BUILD "0.3.4-20261203"
+#define GW_VERSION "0.3.5"
+#define GW_BUILD "0.3.5-20261204"
 
 /* ── 日志:一行一条,补时间戳,留 systemd journal ── */
 void gw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -126,7 +126,7 @@ int       gw_valid_security_id(const char *id);
 enum gw_save_result { GW_SAVED, GW_SAVE_FAILED, GW_SAVE_RESTORED, GW_SAVE_UNCERTAIN };
 enum gw_save_result gw_save_private(const char *path, const char *text, int *new_visible);
 enum gw_save_result gw_save_text(const char *path, const char *text, unsigned mode, int *new_visible);
-int       telemetry_start(void);
+int       telemetry_start(int observe_wan);
 void      telemetry_stop(void);
 
 /* ── 只读快照 ── */

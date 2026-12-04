@@ -1877,7 +1877,8 @@ static cJSON *native_manifest(const cJSON *definition)
         put(m,"subscriptions",field(definition,"subscriptions")?cJSON_Duplicate(field(definition,"subscriptions"),1):cJSON_CreateArray());
         put(m,"publications",field(definition,"publications")?cJSON_Duplicate(field(definition,"publications"),1):cJSON_CreateArray());
         if(cJSON_GetArraySize(field(definition,"points")))put(m,"points",cJSON_Duplicate(field(definition,"points"),1));   /* southbound: points parsed from messages */
-    } else if(strcmp(js(m,"protocol"),"opcua-server")&&strcmp(js(m,"protocol"),"mqtt-broker")&&strcmp(js(m,"protocol"),"modbus-tcp-server")&&strcmp(js(m,"protocol"),"modbus-rtu-slave")) put(m,"points",cJSON_Duplicate(field(definition,"points"),1));
+    } else if(!strcmp(js(m,"protocol"),"local-io")&&!field(definition,"points")) put(m,"points",plugin_local_io_points());
+    else if(strcmp(js(m,"protocol"),"opcua-server")&&strcmp(js(m,"protocol"),"mqtt-broker")&&strcmp(js(m,"protocol"),"modbus-tcp-server")&&strcmp(js(m,"protocol"),"modbus-rtu-slave")) put(m,"points",cJSON_Duplicate(field(definition,"points"),1));
     put(m,"configSchema",plugin_native_schema(js(m,"protocol")));
     put(m,"tools",plugin_native_tools(js(m,"protocol")));
     return m;
@@ -1905,14 +1906,15 @@ static int native_action(const cJSON *req,cJSON **out)
         if(!task) { cJSON_Delete(m);return error(out,404,"创建任务不存在"); }
         if(!strcmp(js(task,"protocol"),"auto")) { cJSON_Delete(m);return error(out,409,"请先识别并确认任务协议"); }
         if(!*js(m,"protocol"))text(m,"protocol",js(task,"protocol"));
+        if(!strcmp(js(m,"protocol"),"local-io")&&!field(field(req,"definition"),"points"))put(m,"points",plugin_local_io_points());
         if(strcmp(js(task,"protocol"),js(m,"protocol"))) { cJSON_Delete(m);return error(out,400,"任务协议不一致"); }
         if(!*js(m,"id")) {
             const char *existing=js(field(task,"nativeDraft"),"id");
-            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
+            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
             text(m,"id",*existing?existing:generated);
         }
         if(!*js(m,"version"))text(m,"version",*js(field(task,"nativeDraft"),"version")?js(field(task,"nativeDraft"),"version"):"1.0.0");
-        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
+        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
         if(!strcmp(js(m,"protocol"),"opcua-server")||!strcmp(js(m,"protocol"),"mqtt-broker")||(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))) cJSON_DeleteItemFromObjectCaseSensitive(m,"points");
         /* Protocol may have been supplied by the task rather than by the model. */
         if(!strcmp(js(m,"protocol"),"mqtt-client")) {

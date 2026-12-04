@@ -10,6 +10,14 @@ void telemetry_request(void) {}
 int main(int argc, char **argv)
 {
     if (argc != 2 || gw_block_signals()) return 2;
+    if (!strcmp(argv[1], "observe")) {
+        wan_observe();
+        cJSON *snapshot = wan_snapshot();
+        char *json = cJSON_PrintUnformatted(snapshot);
+        if (json) puts(json);
+        free(json); cJSON_Delete(snapshot);
+        return 0;
+    }
     int network = !strcmp(argv[1], "wan"), all = !strcmp(argv[1], "all");
     unsigned components = all ? DEVICE_ALL : network ? DEVICE_WAN : DEVICE_RNDIS|DEVICE_LED;
     if (managers_start_components(components)) return 1;

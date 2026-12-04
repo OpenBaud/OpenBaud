@@ -16,7 +16,7 @@ from test_plugin_dialin import Dtu
 
 ROOT=Path(__file__).resolve().parents[1]
 PROTOCOLS={'modbus-rtu','modbus-tcp','modbus-dialin','mqtt-client','mqtt-broker','modbus-tcp-server',
-           'modbus-rtu-slave','melsec-mc','siemens-s7','opcua-client','opcua-server'}
+           'modbus-rtu-slave','melsec-mc','siemens-s7','opcua-client','opcua-server','local-io'}
 
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
@@ -77,6 +77,7 @@ class Api:
         self.env=dict(os.environ,HOME=str(home),CODEX_HOME=str(home/'.codex'),GW_PLUGIN_USER_HOME=str(home),
             GW_PLUGIN_HOME=str(home/'gateway'),GW_DEVICE_CONFIG=str(home/'device-config'),
             GW_DEVICE_TYPE=str(home/'device-type'),GW_PLUGIN_SERIAL_PORTS=':'.join(ports.values()),
+            GW_GPIO_DEBUG=str(home/'gpio-debug'),GW_GPIO_ROOT=str(home/'gpio'),
             GW_UPLOAD_DIR=str(home/'uploads'),GW_TOKEN='isolated-creation-test',GW_PLUGIN_SDK=str(root/'sdk'),
             GW_PLUGIN_URL='http://127.0.0.1:%d/api/plugins'%self.port)
         self.errors=tempfile.TemporaryFile(mode='w+t')
@@ -146,6 +147,57 @@ class Api:
             self.errors.seek(0);errors=self.errors.read();self.errors.close()
             assert self.process.returncode==0,errors
             assert 'AddressSanitizer' not in errors and 'runtime error:' not in errors,errors
+
+def check_local_io(api,home):
+    debug=home/'gpio-debug'
+    model=home/'device-type'
+    model.write_text('M150UB\n')
+    debug.write_text(' gpio-18  (                    |di2                 ) in  lo\n'
+                     ' gpio-19  (                    |di1                 ) in  hi\n')
+    outputs=[]
+    for pin,initial in [(15,'0'),(20,'1')]:
+        gpio=home/'gpio'/('gpio%d'%pin)
+        gpio.mkdir(parents=True)
+        (gpio/'direction').write_text('out\n')
+        (gpio/'active_low').write_text('0\n')
+        outputs.append(gpio/'value')
+        outputs[-1].write_text(initial+'\n')
+    stamps=lambda:[p.stat().st_mtime_ns for p in outputs]
+    before=stamps()
+    cfg={'pollInterval':.1}
+    draft=api.create('local-io',config=cfg)
+    assert [(p['key'],p['writable']) for p in draft['points']]==[('DI1',False),('DI2',False),('DO1',True),('DO2',True)]
+    forged=json.loads(json.dumps(draft));forged['points'][0]['writable']=True
+    api.action('native.validate',definition=forged,expected=400)
+    api.action('native.trial',definition=draft,config={'gpio':15},expected=400)
+    data=api.trial(draft,cfg)
+    assert [p['value'] for p in data['channels']]==[True,False,False,True]
+    device=api.save(draft,cfg)
+    api.action('instance.start',id=device['id'])
+    api.wait(device,lambda d:d.get('ok'))
+    def write(values,expected=200):
+        return api.action('call',id=device['id'],tool='local_io_write',arguments={'values':values},expected=expected)
+    for values in [[{'key':'DI1','value':1}],[{'key':'DI2','value':0}],[{'key':'DO1','value':2}],
+                   [{'key':'DO3','value':1}],[{'key':'DO1'}],[{'key':'DO1','value':1},{'key':'DI1','value':0}]]:
+        write(values,400)
+    assert before==stamps()
+    for index,key,value in [(0,'DO1',1),(1,'DO2',0),(0,'DO1',0)]:
+        receipt=write([{'key':key,'value':value}])
+        assert receipt['delivery']=='output_verified' and int(receipt['value'])==value
+        data=api.status(device)
+        assert data['lastWrite']['requestId']==receipt['requestId']
+        assert data['channels'][index+2]['value']==bool(value) and outputs[index].read_text().strip()==str(value)
+    before=stamps()
+    write([{'key':'DO1','value':0}])
+    debug.write_text(' gpio-18  (                    |other               ) in  hi\n')
+    partial=api.wait(device,lambda d:d.get('ok') is False)
+    assert [p['value'] for p in partial['channels']]==[None,None,False,False]
+    model.write_text('other\n')
+    assert all(p['value'] is None for p in api.wait(device,lambda d:all(p['quality']=='bad' for p in d.get('channels',[{}])))['channels'])
+    write([{'key':'DO1','value':1}],409)
+    api.action('instance.stop',id=device['id'])
+    assert before==stamps()
+    api.passed('local-io',fixedPermissions=True,noStartupWrite=True,outputReadback=True,partialReadFailure=True)
 
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--root',type=Path,default=ROOT);parser.add_argument('--json',type=Path);args=parser.parse_args()
@@ -265,6 +317,7 @@ def main():
         api.wait(client,lambda d:d.get('ok') and d['channels'][0]['value']==84.5)
         api.passed('opcua-client',initial=21.5,writeReadback=42.25,subscriptionUpdate=84.5,browse=True)
         api.passed('opcua-server',initial=21.5,writeReadback=42.25,localUpdate=84.5,noBindTrial=True)
+        check_local_io(api,home)
         checks=api.checks
         assert {c['protocol'] for c in checks}==PROTOCOLS
     report=dict(ok=True,protocolCount=len(checks),checks=checks,cleanup=True,physicalDeviceTested=False)

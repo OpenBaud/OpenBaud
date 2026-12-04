@@ -1,6 +1,6 @@
 /* 文件型设备接口没有可靠的变更通知:由 timerfd 触发采样,独立线程隔离文件 IO。
  * HTTP 只读最近一次完成的快照;采样期间仍可处理请求和 SSE。 */
-#include "gw.h"
+#include "device.h"
 #include <stdatomic.h>
 #include <poll.h>
 #include <sys/eventfd.h>
@@ -9,6 +9,7 @@
 static pthread_t tid;
 static int wake_fd = -1, timer_fd = -1, started;
 static atomic_int stopping;
+static int observe_system_wan;
 static pthread_mutex_t notify_lock = PTHREAD_MUTEX_INITIALIZER;
 
 void telemetry_request(void)
@@ -30,6 +31,7 @@ static void *sample_worker(void *arg)
         if ((fds[1].revents & POLLIN) || (fds[0].revents & POLLIN)) {
             if (fds[1].revents & POLLIN) gw_drain(timer_fd);
             cJSON *o = cJSON_CreateObject();
+            if (observe_system_wan) wan_observe();
             cJSON_AddItemToObject(o, "modem", modem_snapshot());
             cJSON_AddItemToObject(o, "net", netman_snapshot());
             cJSON_AddItemToObject(o, "codex", cx_health_snapshot());
@@ -44,8 +46,9 @@ static void *sample_worker(void *arg)
     return NULL;
 }
 
-int telemetry_start(void)
+int telemetry_start(int observe_wan)
 {
+    observe_system_wan = observe_wan;
     atomic_store(&stopping, 0);
     wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     timer_fd = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);

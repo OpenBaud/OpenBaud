@@ -17,6 +17,14 @@ assert {name for _,name in socket.if_nameindex()} == {'lo'}, 'Refusing to change
 def ip(*args):
     return subprocess.check_output(['ip',*map(str,args)],text=True)
 
+def check_observed(iface, online):
+    before = ip('route','show','table','all')
+    output = subprocess.check_output([str(ROOT/'tests/device_fixture'), 'observe'], timeout=6)
+    state = json.loads(output)
+    assert state == dict(managed=False, checked=True, internetOnline=online,
+                         hasDefaultRoute=bool(iface), activeInterface=iface, error=False), state
+    assert ip('route','show','table','all') == before
+
 def assert_shared_progress(device, gate):
     tasks=list(Path(f'/proc/{device.proc.pid}/task').iterdir())
     assert len(tasks)==2, 'Fixture main + exactly one shared device thread required'
@@ -47,6 +55,7 @@ with tempfile.TemporaryDirectory(prefix='gw-wan-test-') as directory:
     config.write_text('target 198.18.0.1\nwa0 p0 100\nwa1 p1 200\n')
     try:
         ip('link','set','lo','up')
+        check_observed('', False)
         for i,name in enumerate(names):
             ip('netns','add',name)
             ip('link','add',f'wa{i}','type','veth','peer','name',f'pa{i}')
@@ -58,6 +67,20 @@ with tempfile.TemporaryDirectory(prefix='gw-wan-test-') as directory:
             ip('-n',name,'addr','add',f'10.77.{i}.1/24','dev',f'pa{i}')
             ip('-n',name,'link','set',f'pa{i}','up')
             ip('route','add','default','via',f'10.77.{i}.1','dev',f'wa{i}','metric',(i+1)*100)
+        ip('-n',names[0],'addr','add','223.5.5.5/32','dev','lo')
+        ip('-n',names[1],'addr','add','1.1.1.1/32','dev','lo')
+        ip('route','add','1.1.1.1/32','via','10.77.1.1','dev','wa1')
+        check_observed('wa0', False)
+        with subprocess.Popen(['ip','netns','exec',names[1],'python3','-uc',
+                "import socket;s=socket.socket();s.bind(('1.1.1.1',443));s.listen();print('ready');s.accept()"],
+                stdout=subprocess.PIPE, text=True) as server:
+            try:
+                assert server.stdout.readline().strip() == 'ready'
+                check_observed('wa1', True)
+            finally:
+                server.terminate()
+        ip('route','del','1.1.1.1/32')
+        print('PASS generic WAN reports no route, unreachable uplink and verified fallback without changing routes',flush=True)
         ip('route','add','203.0.113.0/24','via','10.77.0.1','dev','wa0')
         ip('route','add','table','123','default','via','10.77.0.1','dev','wa0')
         policy_tables = 'default' in ip('route','show','table','123')

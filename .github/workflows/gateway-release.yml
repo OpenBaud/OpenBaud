@@ -19,11 +19,12 @@ jobs:
             export DEBIAN_FRONTEND=noninteractive
             apt-get update -qq
             apt-get install -y --no-install-recommends build-essential cmake python3 dbus python3-dbus python3-gi gir1.2-glib-2.0 libssl-dev zlib1g-dev libsystemd0 libcurl4 ca-certificates
-            make -j3 gw-agent tests/event_fixture tests/httpd_fixture tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/test_lanbridge_config tools/mqtt_broker_probe tests/bench_mqtt_spool_seed tests/test_proto_modbus tests/test_history_store PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
+            make -j3 gw-agent tests/test_codex tests/event_fixture tests/httpd_fixture tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/test_lanbridge_config tools/mqtt_broker_probe tests/bench_mqtt_spool_seed tests/test_proto_modbus tests/test_history_store PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
             python3 tests/test_gateway_update.py
             python3 tests/test_setup.py
             python3 tests/test_http.py
             python3 tests/test_third_party_keys.py
+            ./tests/test_codex
             ./tests/test_modbus_acquisition
             ./tests/test_lanbridge_config "$(mktemp -d)"
             python3 tests/test_plugin_dialin.py
@@ -49,6 +50,8 @@ jobs:
           '
       - name: Exercise restart and rollback under systemd
         run: sudo env OPENBAUD_EPHEMERAL_CI=yes python3 tests/gateway_update_systemd.py
+      - name: Verify M150UB inputs, output commands and readback on simulated GPIO
+        run: LD_LIBRARY_PATH="$GITHUB_WORKSPACE/.build" python3 tests/test_gateway_local_io.py
       - name: Check OPC UA client and server regressions
         run: |
           python3 -m venv "$RUNNER_TEMP/ua"

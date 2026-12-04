@@ -177,6 +177,7 @@ function renderOverview() {
   const model = store.setup?.model || status.model, health = store.setup?.codex || status.codex || {};
   const verification = modelHealth();
   const stale = store.transportError || !status.sampledAt || Date.now() / 1000 - status.sampledAt > 20;
+  const wanChecked = wan.checked ?? wan.managed;
   const installed = store.setup?.installer?.installed;
   setupText("ready-service", installed === false ? tr("尚未安装 Codex，需要先安装程序")
     : $("#tb-conn").textContent + (health.serviceMessage ? " · " + tr(health.serviceMessage) : ""));
@@ -196,7 +197,7 @@ function renderOverview() {
   setupText("open-network", networkPending ? tr("确认接口修改") : tr("配置网络"));
   $("#open-network").dataset.openTarget=networkPending ? "network-pending" : "section-network";
   const state = (id, value) => { const node = $("#" + id); if (node.dataset.state !== value) node.dataset.state = value; };
-  state("overview-network", stale || !status.sampledAt ? "unknown" : wan.internetOnline ? "ok" : "warning");
+  state("overview-network", stale || !wanChecked ? "unknown" : wan.internetOnline ? "ok" : "warning");
   state("overview-mobile", stale ? "unknown" : "warning");
   state("overview-codex", !store.setup ? "unknown" : installed === false || store.connState === "dead" ? "error"
     : store.connState === "ready" || store.connState === "turn_running" ? "ok" : "unknown");
@@ -205,7 +206,7 @@ function renderOverview() {
   setupText("setup-summary", store.transportError ? tr("实时连接已断开，以下设备状态可能过期。")
     : !store.setup ? tr("正在检查使用条件…")
       : networkPending || apnPending || store.setup?.lanbridge?.pending ? tr("有连接设置等待确认，请及时保留设置或撤销本次修改。")
-        : !stale && wan.managed && !wan.internetOnline ? tr("外网连接尚未恢复，请先检查网络。")
+        : !stale && wanChecked && !wan.internetOnline ? tr("外网连接尚未恢复，请先检查网络。")
           : installed === false ? tr("先安装 Codex，再开始对话。")
             : !model?.configured || model.invalid ? tr("先配置模型，再开始对话。")
               : verification.pending ? tr("新配置尚未应用，等待 Codex 重连后验证")

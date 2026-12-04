@@ -111,6 +111,28 @@ def until_event(response, wanted):
         if name == wanted: return data
     raise AssertionError('event missing: '+wanted)
 
+with server('large_output') as s:
+    child = Path(str(s.state)+'.pid').read_text()
+    conn, stream = event_stream(s)
+    assert s.request('/api/threads/fixture/turns', {'text':'read-only output'})[0] == 200
+    omitted = until_event(stream, 'cmd_output_omitted')
+    assert omitted['itemId'] == 'read' and omitted['turnId'] == 'big-turn'
+    item = until_event(stream, 'item_completed')['item']
+    assert item['outputTruncated'] and item['status'] == 'completed' and 'aggregatedOutput' not in item
+    assert until_event(stream, 'turn_completed')['status'] == 'completed'
+    assert s.request('/api/status')[1]['conn']['state'] == 'ready'
+    assert s.request('/api/threads')[0] == 200
+    assert Path(str(s.state)+'.pid').read_text() == child and s.state.read_text().strip() == '1'
+    assert Path(str(s.state)+'.starts').read_text().splitlines() == ['start']
+    assert s.request('/api/threads/fixture/turns', {'text':'unknown result'})[0] == 200
+    assert until_event(stream, 'turn_status_uncertain')['turnId'] == 'big-turn'
+    assert '未确认' in until_event(stream, 'turn_error')['message']
+    assert s.request('/api/status')[1]['conn']['state'] == 'ready'
+    assert Path(str(s.state)+'.pid').read_text() == child
+    assert Path(str(s.state)+'.starts').read_text().splitlines() == ['start','start']
+    conn.close()
+    print('PASS multi-megabyte command records retain turn completion, the original child and exactly one turn/start',flush=True)
+
 with server('pagination') as s, concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
     from urllib.parse import quote
     code, first = s.request('/api/threads')

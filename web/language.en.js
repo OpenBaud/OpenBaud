@@ -1,6 +1,14 @@
 /* Optional UI dictionary. Embedded in the C executable; loaded only for English.
  * Keys are application-owned text. Conversation content never enters this map. */
 export default Object.freeze({
+  "本机数字量 I/O": "Local digital I/O",
+  "高电平（1）": "High (1)",
+  "低电平（0）": "Low (0)",
+  "电平": "Level",
+  "设置输出电平": "Set output level",
+  "配置本机 I/O": "Configure local I/O",
+  "输出电平已读回": "Output level verified",
+  "DI1、DI2 只读。DO1、DO2 可设置高低电平。": "Read DI1 and DI2. Set DO1 and DO2 high or low.",
   "保存离线配置": "Save offline settings",
   "断开 Wi-Fi": "Disconnect Wi-Fi",
   "断开 Wi-Fi 连接？": "Disconnect Wi-Fi?",
@@ -418,6 +426,11 @@ export default Object.freeze({
   "正在处理…": "Working…",
   "正在生成回复": "Generating a reply",
   "任务未完成": "Task incomplete",
+  "工具输出过大，部分内容已省略。": "Tool output was too large. Some content was omitted.",
+  "正在核对任务状态": "Checking task status",
+  "一条状态消息过大，执行结果尚未确认。请勿重复发送控制指令。": "A status message was too large. The result is unconfirmed. Do not resend the control command.",
+  "本轮已结束，执行结果未确认": "The turn ended, but the result could not be confirmed",
+  "Codex 响应过大，结果未确认": "The Codex response was too large to confirm the result",
   "。本次回复可能不完整，请检查已有结果；需要继续时请重新提问。": ". This reply may be incomplete. Review the existing results and ask again if needed.",
   "运行结束：": "Task ended: ",
   "回合已停止": "Turn stopped",

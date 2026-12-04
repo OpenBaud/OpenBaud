@@ -27,6 +27,7 @@ struct plugin_native {
     size_t used;
     int tcp, unit, handle, index, end, address, quantity, fc, stage;
     unsigned transaction, poll_ms, timeout_ms, gap_ms;
+    int local_io;
     int trial,ready,stopped,write_pending,write_sent,write_cancelling,invalid_value;
     unsigned char write_pdu[134];size_t write_size,write_count;unsigned write_indices[POINTS];
     unsigned char write_frame[137];size_t write_frame_size;
@@ -50,9 +51,11 @@ static int fail(char *error, size_t size, const char *message) { snprintf(error,
 static int integer(const cJSON *o,const char *k,int lo,int hi) {
     const cJSON *v=get(o,k); return cJSON_IsNumber(v)&&isfinite(v->valuedouble)&&v->valuedouble>=lo&&v->valuedouble<=hi&&floor(v->valuedouble)==v->valuedouble;
 }
+#include "plugin_local_io.inc"
 static int width(const char *type) { return !strcmp(type,"int32")||!strcmp(type,"uint32")||!strcmp(type,"float32")?2:1; }
 static int native_validate(const cJSON *d,char *error,size_t size,int draft)
 {
+    if(!strcmp(str(d,"protocol"),"local-io")) return local_validate(d,error,size);
     if(!strcmp(str(d,"protocol"),"opcua-client")||!strcmp(str(d,"protocol"),"opcua-server")) return plugin_ua_validate(d,error,size);
     if(!strcmp(str(d,"protocol"),"siemens-s7")) return plugin_s7_validate(d,error,size);
     if(cJSON_IsObject(d)&&!strcmp(str(d,"protocol"),"melsec-mc")) return plugin_mc_validate(d,error,size);
@@ -104,6 +107,7 @@ int plugin_native_validate_draft(const cJSON *d,char *error,size_t size)
 int plugin_native_config(const cJSON *d,const cJSON *c,char *error,size_t size)
 {
     if(!plugin_native_validate(d,error,size))return 0;
+    if(!strcmp(str(d,"protocol"),"local-io")) return local_config(c,error,size);
     if(!strcmp(str(d,"protocol"),"opcua-client")||!strcmp(str(d,"protocol"),"opcua-server")) return plugin_ua_config(d,c,error,size);
     if(!strcmp(str(d,"protocol"),"siemens-s7")) return plugin_s7_config(d,c,error,size);
     if(!strcmp(str(d,"protocol"),"melsec-mc")) return plugin_mc_config(d,c,error,size);
@@ -134,6 +138,7 @@ int plugin_native_config(const cJSON *d,const cJSON *c,char *error,size_t size)
 }
 cJSON *plugin_native_schema(const char *protocol)
 {
+    if(!strcmp(protocol,"local-io")) return cJSON_Parse("{\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"pollInterval\":{\"type\":\"number\",\"title\":\"采集周期（秒）\",\"minimum\":0.1,\"maximum\":3600,\"default\":1}}}");
     if(!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")) return plugin_ua_schema(protocol);
     if(!strcmp(protocol,"siemens-s7")) return plugin_s7_schema();
     if(!strcmp(protocol,"melsec-mc")) return plugin_mc_schema();
@@ -153,16 +158,16 @@ cJSON *plugin_native_schema(const char *protocol)
 }
 int plugin_native_supported(const char *protocol)
 {
-    return !strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
+    return !strcmp(protocol,"local-io")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
 }
 cJSON *plugin_native_protocols(void)
 {
     cJSON *list=cJSON_CreateArray();
-    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server"};
-    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server"};
+    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server","local-io"};
+    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server","本机数字量 I/O"};
     for(unsigned i=0;i<sizeof(ids)/sizeof(*ids);i++) {
         cJSON *p=cJSON_CreateObject(); cJSON_AddStringToObject(p,"id",ids[i]); cJSON_AddStringToObject(p,"name",names[i]);
-        cJSON_AddStringToObject(p,"connection",i==0||!strcmp(ids[i],"modbus-rtu-slave")?"serial":"network");
+        cJSON_AddStringToObject(p,"connection",!strcmp(ids[i],"local-io")?"local":i==0||!strcmp(ids[i],"modbus-rtu-slave")?"serial":"network");
         cJSON_AddItemToObject(p,"configSchema",plugin_native_schema(ids[i])); cJSON_AddItemToArray(list,p);
     }
     return list;
@@ -178,6 +183,7 @@ cJSON *plugin_native_tools(const char *protocol)
     if(!strcmp(protocol,"siemens-s7")) cJSON_AddItemToArray(tools,cJSON_Parse("{\"name\":\"s7_write\",\"description\":\"向显式可写的同一区域及 DB 连续字节点位发送一次 S7 写请求；value 为换算后的数值，bool 用 0/1 且每次仅一个位点，I 区只读。accepted 仅表示排队；通过 read_status.lastWrite 核对 PLC 确认或不确定结果，超时不自动重发。\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"values\"],\"properties\":{\"values\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":32,\"items\":{\"type\":\"object\",\"required\":[\"key\",\"value\"],\"properties\":{\"key\":{\"type\":\"string\",\"maxLength\":48},\"value\":{\"type\":\"number\"}}}}}}}"));
     if(!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")) { cJSON *t=cJSON_Parse("{\"description\":\"写入显式开放的数值节点，默认只读；accepted 表示排队，须核对 read_status.lastWrite 和真实读回，断线不自动重发\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"values\"],\"properties\":{\"values\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":32,\"items\":{\"type\":\"object\",\"required\":[\"key\",\"value\"],\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":\"number\"}}}}}}}");cJSON_AddStringToObject(t,"name",!strcmp(protocol,"opcua-server")?"opcua_set_values":"opcua_write");cJSON_AddItemToArray(tools,t); }
     if(!strcmp(protocol,"opcua-client")) cJSON_AddItemToArray(tools,cJSON_Parse("{\"name\":\"opcua_browse\",\"description\":\"浏览已认证服务器的节点；结果见 read_status.browse，可继续下一页，不写入设备\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"nodeId\":{\"type\":\"string\",\"default\":\"i=85\"},\"next\":{\"type\":\"boolean\",\"default\":false}}}}"));
+    if(!strcmp(protocol,"local-io")) cJSON_AddItemToArray(tools,cJSON_Parse("{\"name\":\"local_io_write\",\"description\":\"Set one DO output level and read it back. DI1 and DI2 are read-only. output_verified confirms the GPIO level.\",\"inputSchema\":{\"type\":\"object\",\"required\":[\"values\"],\"properties\":{\"values\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":1,\"items\":{\"type\":\"object\",\"required\":[\"key\",\"value\"],\"properties\":{\"key\":{\"type\":\"string\",\"enum\":[\"DO1\",\"DO2\"]},\"value\":{\"type\":\"integer\",\"enum\":[0,1]}}}}}}}"));
     return tools;
 }
 static unsigned crc(const unsigned char *b,size_t size)
@@ -305,6 +311,11 @@ static void decode(plugin_native *n,const unsigned char *b)
 plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io io,void *owner,const char *id,int trial)
 {
     plugin_native *n=calloc(1,sizeof(*n));if(!n)return NULL;
+    if(!strcmp(str(d,"protocol"),"local-io")) {
+        n->local_io=1;n->io=io;n->owner=owner;n->trial=trial;
+        n->poll_ms=(unsigned)(number(c,"pollInterval",1)*1000);
+        return n;
+    }
     if(!strcmp(str(d,"protocol"),"opcua-client")||!strcmp(str(d,"protocol"),"opcua-server")) { n->ua=plugin_ua_new(d,c,io,owner,trial);if(!n->ua) { free(n);return NULL; }return n; }
     if(!strcmp(str(d,"protocol"),"melsec-mc")) { n->mc=plugin_mc_new(d,c,io,owner,trial);if(!n->mc) { free(n);return NULL; }return n; }
     if(!strcmp(str(d,"protocol"),"siemens-s7")) { n->s7=plugin_s7_new(d,c,io,owner,trial);if(!n->s7) { free(n);return NULL; }return n; }
@@ -331,17 +342,17 @@ plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io 
 }
 void plugin_native_free(plugin_native *n) { if(n){if(n->dialin&&n->started&&!n->trial)dialin_detach(n->token);cJSON_Delete(n->config);plugin_ua_free(n->ua);plugin_s7_free(n->s7);plugin_mc_free(n->mc);plugin_mqtt_free(n->mqtt);plugin_broker_free(n->broker);plugin_modbus_server_free(n->server);cJSON_Delete(n->definition);cJSON_Delete(n->values);cJSON_Delete(n->last);free(n);} }
 void plugin_native_complete(plugin_native *n,plugin_work_item *item) { if(n&&n->ua) plugin_ua_complete(n->ua,item);else if(n&&n->mqtt) plugin_mqtt_complete(n->mqtt,item); }
-int plugin_native_stop(plugin_native *n) { if(n&&n->ua) return plugin_ua_stop(n->ua); if(n&&n->s7) return plugin_s7_stop(n->s7); if(n&&n->mc) return plugin_mc_stop(n->mc); if(n&&n->broker) return plugin_broker_stop(n->broker);if(n&&n->definition){master_write_failed(n);n->stopped=1;if(n->dialin&&n->started&&!n->trial){dialin_detach(n->token);n->started=0;}}return n&&n->mqtt?plugin_mqtt_stop(n->mqtt):0; }
+int plugin_native_stop(plugin_native *n) { if(n&&n->local_io){n->stopped=1;return 0;} if(n&&n->ua) return plugin_ua_stop(n->ua); if(n&&n->s7) return plugin_s7_stop(n->s7); if(n&&n->mc) return plugin_mc_stop(n->mc); if(n&&n->broker) return plugin_broker_stop(n->broker);if(n&&n->definition){master_write_failed(n);n->stopped=1;if(n->dialin&&n->started&&!n->trial){dialin_detach(n->token);n->started=0;}}return n&&n->mqtt?plugin_mqtt_stop(n->mqtt):0; }
 void plugin_native_flush(plugin_native *n) { if(n&&n->mqtt) plugin_mqtt_flush(n->mqtt); }
 size_t plugin_native_goodbye(plugin_native *n,uint8_t *out,size_t cap,int *handle) { *handle=0; return n&&n->mqtt?plugin_mqtt_goodbye(n->mqtt,out,cap,handle):0; }
 int plugin_native_fd(const plugin_native *n) { return n&&n->ua?plugin_ua_fd(n->ua):n&&n->server?plugin_modbus_server_fd(n->server):-1; }
-int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,cJSON **out) { if(n&&n->ua) return plugin_ua_call(n->ua,tool,arguments,out);if(n&&n->s7) return plugin_s7_call(n->s7,tool,arguments,out);if(n&&n->mc) return plugin_mc_call(n->mc,tool,arguments,out);if(n&&n->server) return plugin_modbus_server_call(n->server,tool,arguments,out);if(n&&n->broker) return plugin_broker_call(n->broker,tool,out);if(n&&n->mqtt)return plugin_mqtt_call(n->mqtt,tool,arguments,out);return n?master_call(n,tool,arguments,out):404; }
+int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,cJSON **out) { if(n&&n->local_io)return local_call(n,tool,arguments,out);if(n&&n->ua) return plugin_ua_call(n->ua,tool,arguments,out);if(n&&n->s7) return plugin_s7_call(n->s7,tool,arguments,out);if(n&&n->mc) return plugin_mc_call(n->mc,tool,arguments,out);if(n&&n->server) return plugin_modbus_server_call(n->server,tool,arguments,out);if(n&&n->broker) return plugin_broker_call(n->broker,tool,out);if(n&&n->mqtt)return plugin_mqtt_call(n->mqtt,tool,arguments,out);return n?master_call(n,tool,arguments,out):404; }
 int plugin_native_write(plugin_native *n,const pc_device_value *values,size_t count,uint64_t *id)
 {
     if(!n||n->server||n->broker||!count||count>PC_DEVICE_WRITE_MAX)return 2;
     cJSON *args=cJSON_CreateObject(),*rows=cJSON_AddArrayToObject(args,"values"),*out=NULL;
     for(size_t i=0;i<count;i++) { cJSON *row=cJSON_CreateObject();cJSON_AddStringToObject(row,"key",values[i].key);cJSON_AddNumberToObject(row,"value",values[i].value);if(values[i].float32)cJSON_AddBoolToObject(row,"_float32",1);cJSON_AddItemToArray(rows,row); }
-    int code=plugin_native_call(n,n->mqtt?"mqtt_write":n->mc?"mc_write":n->s7?"s7_write":n->ua?"opcua_write":"modbus_write",args,&out);
+    int code=plugin_native_call(n,n->local_io?"local_io_write":n->mqtt?"mqtt_write":n->mc?"mc_write":n->s7?"s7_write":n->ua?"opcua_write":"modbus_write",args,&out);
     int accepted=(code==0||code==200)&&cJSON_IsTrue(get(out,"accepted"));
     if(accepted)*id=(uint64_t)number(out,"requestId",0);
     cJSON_Delete(args);cJSON_Delete(out);return accepted&&*id?0:code==409||code==429?6:code==404?2:3;
@@ -353,7 +364,7 @@ int plugin_native_write_status(plugin_native *n,uint64_t id,pc_device_write *out
     if(n->s7)return plugin_s7_write_status(n->s7,id,out);
     if(n->ua)return plugin_ua_write_status(n->ua,id,out);
     if(n->mqtt)return plugin_mqtt_write_status(n->mqtt,id,out);
-    if(n->definition&&id&&n->write.id==id){*out=n->write;return 1;}
+    if((n->local_io||n->definition)&&id&&n->write.id==id){*out=n->write;return 1;}
     return 0;
 }
 void plugin_native_write_complete(plugin_native *n,uint64_t id,const pc_device_write *out,const plugin_native *source)
@@ -381,6 +392,7 @@ void plugin_native_cancel_write(plugin_native *n,uint64_t id)
 }
 void plugin_native_event(plugin_native *n,int event,const void *data,size_t length)
 {
+    if(n->local_io) { if(event==4&&!n->stopped)local_sample(n,1);return; }
     if(n->ua) { plugin_ua_event(n->ua,event);return; }
     if(n->s7) { plugin_s7_event(n->s7,event,data,length);return; }
     if(n->mc) { plugin_mc_event(n->mc,event,data,length);return; }

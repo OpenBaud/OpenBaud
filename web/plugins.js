@@ -213,7 +213,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.4-20261203";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.5-20261204";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -491,7 +491,7 @@ export function init(ctx) {
   }
   function isPlcClient(protocol) { return protocol==="melsec-mc"||protocol==="siemens-s7"; }
   // Devices whose readings can be recorded as history: polled acquisition, and MQTT with message points.
-  function recordable(pkg) { return isPlcClient(pkg?.protocol)||isModbusMaster(pkg?.protocol)||(pkg?.protocol==="mqtt-client"&&(pkg.points||[]).length>0); }
+  function recordable(pkg) { return pkg?.protocol==="local-io"||isPlcClient(pkg?.protocol)||isModbusMaster(pkg?.protocol)||(pkg?.protocol==="mqtt-client"&&(pkg.points||[]).length>0); }
   function isModbusMaster(protocol) { return protocol==="modbus-tcp"||protocol==="modbus-rtu"||protocol==="modbus-dialin"; }
   const isDialin=protocol=>protocol==="modbus-dialin";
   function deviceDelivery(sample) {
@@ -610,10 +610,11 @@ export function init(ctx) {
   function writeOutput(node) {
     const sample = node.latest?.data, channels = sample?.channels;
     if(sample?.protocol==="mqtt-client"){mqttReportStatus(node,sample);mqttControlStatus(node,sample);}
-    if(isUa(sample?.protocol)){
-      const rows=(channels||[]).map(p=>[p.name+" · "+p.key,p.nodeId,p.value===null?"—":String(p.value)+(p.unit?" "+p.unit:""),tr({good:"有效",uncertain:"数据质量不确定",stale:"等待重新采集",bad:"无有效数值"}[p.quality]||"无有效数值"),tr(p.writable?"可写":"只读")]);
+    if(isUa(sample?.protocol)||sample?.protocol==="local-io"){
+      const local=sample.protocol==="local-io";
+      const rows=(channels||[]).map(p=>[...(local?[p.key]:[p.name+" · "+p.key,p.nodeId]),local?(p.value==null?"—":tr(p.value?"高电平（1）":"低电平（0）")):p.value===null?"—":String(p.value)+(p.unit?" "+p.unit:""),tr({good:"有效",uncertain:"数据质量不确定",stale:"等待重新采集",bad:"无有效数值"}[p.quality]||"无有效数值"),tr(p.writable?"可写":"只读")]);
       const signature=JSON.stringify([rows,uiLocale()]);node.table.hidden=node.raw.hidden=false;
-      if(signature!==node.sampleSignature){const head=el("thead"),heading=el("tr"),body=el("tbody");for(const title of ["点位","NodeId","数值","质量","访问权限"]){const cell=label("th","",title);cell.scope="col";heading.append(cell);}head.append(heading);for(const values of rows){const row=el("tr");for(const v of values)row.append(el("td","",v));body.append(row);}node.table.replaceChildren(head,body);node.sampleSignature=signature;}
+      if(signature!==node.sampleSignature){const head=el("thead"),heading=el("tr"),body=el("tbody");for(const title of (local?["点位","电平","质量","访问权限"]:["点位","NodeId","数值","质量","访问权限"])){const cell=label("th","",title);cell.scope="col";heading.append(cell);}head.append(heading);for(const values of rows){const row=el("tr");for(const v of values)row.append(el("td","",v));body.append(row);}node.table.replaceChildren(head,body);node.sampleSignature=signature;}
       if(node.output.parentNode!==node.raw)node.raw.append(node.output);if(node.raw.open)node.output.textContent=JSON.stringify(sample,null,2);return;
     }
     if(isModbusService(sample?.protocol)||isPlcClient(sample?.protocol)||isModbusMaster(sample?.protocol)){
@@ -703,6 +704,7 @@ export function init(ctx) {
     }));
     if (instance.enabled) toggleRuntime.classList.add("pl-stop-action");
     controls.append(button("配置", () => editInstance(pkg, instance)), toggleRuntime);
+    if(pkg.protocol==="local-io"&&instance.enabled)controls.append(button("设置输出电平",()=>showLocalIoWrite(pkg,instance)));
     if(isUa(pkg.protocol)){if(pkg.protocol==="opcua-client"){controls.append(button("浏览节点",()=>showUaBrowse(pkg,instance)));if(pkg.points?.some(p=>p.writable))controls.append(button("写入节点",()=>showUaWrite(pkg,instance)));}else if(instance.config?.mappings?.some(p=>p.source==="local"&&p.writable))controls.append(button("更新本地值",()=>showModbusValues(pkg,instance)));}
     else if(isPlcClient(pkg.protocol)||isModbusMaster(pkg.protocol)){if(pkg.points?.some(p=>p.writable))controls.append(button(isModbusMaster(pkg.protocol)?"写入设备":"写入 PLC",()=>showPlcWrite(pkg,instance)));}
     else if(pkg.protocol==="mqtt-client"&&pkg.points?.some(p=>p.writable))controls.append(button("写入设备",()=>showMqttWrite(pkg,instance)));
@@ -730,7 +732,7 @@ export function init(ctx) {
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.4-20261203";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.5-20261204";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });
@@ -867,7 +869,7 @@ export function init(ctx) {
       panel.append(points);
     }
     const controls = el("div", "pl-actions pl-package-management");
-    if (pkg.runtime === "native" && !isService(pkg.protocol)) controls.append(button(pkg.protocol==="mqtt-client"?"编辑主题":"编辑点位", () => {
+    if (pkg.runtime === "native" && pkg.protocol!=="local-io" && !isService(pkg.protocol)) controls.append(button(pkg.protocol==="mqtt-client"?"编辑主题":"编辑点位", () => {
       const target = section("配置插件", {kind:"form"}, pkg);
       target.append(buildNativeForm(pkg.protocol, pkg));
     }));
@@ -981,7 +983,7 @@ export function init(ctx) {
   }
   function buildProtocolForm() {
     const protocol=select([["auto","自动识别"]],"auto"),known=new Set();protocol.dataset.protocol="true";
-    for(const [title,ids] of [["采集设备",["modbus-rtu","modbus-tcp","modbus-dialin","melsec-mc","siemens-s7","opcua-client"]],["消息接入",["mqtt-client","mqtt-broker"]],["提供数据服务",["modbus-tcp-server","modbus-rtu-slave","opcua-server"]]]){
+    for(const [title,ids] of [["采集设备",["local-io","modbus-rtu","modbus-tcp","modbus-dialin","melsec-mc","siemens-s7","opcua-client"]],["消息接入",["mqtt-client","mqtt-broker"]],["提供数据服务",["modbus-tcp-server","modbus-rtu-slave","opcua-server"]]]){
       const group=el("optgroup");uiAttr(group,"label",title);
       for(const id of ids){const item=data.protocols.find(p=>p.id===id);if(!item)continue;known.add(id);const option=label("option","",id==="modbus-dialin"?item.name:(item.name||id).replace(/[（(].*$/,"").trim());option.value=id;group.append(option);}
       if(group.children.length)protocol.append(group);
@@ -1033,7 +1035,7 @@ export function init(ctx) {
   }
   function sourceWritable(instanceId,key) {
     const instance=data.instances.find(i=>i.id===instanceId),pkg=data.plugins.find(p=>p.id===instance?.plugin);
-    return pkg?.installed===true&&pkg.runtime==="native"&&["modbus-tcp","modbus-rtu","modbus-dialin","melsec-mc","siemens-s7","opcua-client"].includes(pkg.protocol)&&pkg.points?.some(p=>p.key===key&&p.writable===true);
+    return pkg?.installed===true&&pkg.runtime==="native"&&["local-io","modbus-tcp","modbus-rtu","modbus-dialin","melsec-mc","siemens-s7","opcua-client"].includes(pkg.protocol)&&pkg.points?.some(p=>p.key===key&&p.writable===true);
   }
   function sourcePointLabel(point) {
     if(point.source!=="instance")return tr("网关本地点位");
@@ -1088,7 +1090,7 @@ export function init(ctx) {
     if(points.length) {
       const detail=el("details","pl-task-points"),table=el("table","pl-channel-table"),body=el("tbody");detail.append(label("summary","",service?"查看服务点位与来源":"查看点位"));
       for(const point of points.slice(0,128)){
-        const row=el("tr"),address=service?(definition.protocol==="opcua-server"?"ns=2;s="+point.key:(tr({holding:"保持寄存器",input:"输入寄存器",coil:"线圈",discrete:"离散输入"}[point.area]||point.area)+" / "+point.address)):point.nodeId||point.device||String(point.address??"");
+        const row=el("tr"),address=definition.protocol==="local-io"?tr(point.writable?"可写":"只读"):service?(definition.protocol==="opcua-server"?"ns=2;s="+point.key:(tr({holding:"保持寄存器",input:"输入寄存器",coil:"线圈",discrete:"离散输入"}[point.area]||point.area)+" / "+point.address)):point.nodeId||point.device||String(point.address??"");
         row.append(el("td","",point.name||point.key),el("td","",address),el("td","",point.type||""));if(service)row.append(label("td","",()=>sourcePointLabel(point)),label("td","",point.writable?"可写":"只读"));body.append(row);
       }
       table.append(body);const viewport=el("div","pl-task-point-table");viewport.append(table);detail.append(viewport);root.append(detail);
@@ -1110,7 +1112,7 @@ export function init(ctx) {
     const more=[];
     if(task.nativeDraft&&task.phase!=="installed")more.push(["仅保存为模板",()=>runTask(async()=>{await request({action:"native.save",definition:task.nativeDraft,taskId:task.id});}),"file"]);
     if(task.plugin)more.push(["查看插件",async()=>{await ensureStyles();page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");showPackage(task.plugin);},"plugins"]);
-    if(task.nativeDraft&&!service)more.push(["高级编辑点位",()=>{const target=section("配置插件",{kind:"form"},definition);target.append(buildNativeForm(task.protocol,task.nativeDraft,task.id,read(),()=>continueTask(task)));page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");},"edit"]);
+    if(task.nativeDraft&&!service&&task.protocol!=="local-io")more.push(["高级编辑点位",()=>{const target=section("配置插件",{kind:"form"},definition);target.append(buildNativeForm(task.protocol,task.nativeDraft,task.id,read(),()=>continueTask(task)));page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");},"edit"]);
     if(more.length)root.append(menu("更多操作","more",more));
     const sample=el("details","pl-data"),table=el("table","pl-channel-table"),raw=el("details","pl-raw"),output=el("pre","pl-output");
     raw.append(label("summary","","原始数据"),output);sample.append(label("summary","","查看最新数据"),table,raw);root.append(sample);
@@ -1166,6 +1168,7 @@ export function init(ctx) {
     record.host.replaceChildren(root);record.update(task);
   }
   function buildNativeReview(task) {
+    if(task.protocol==="local-io")return localIoPoints(task.nativeDraft);
     if(isService(task.protocol)){
       const root=el("div","pl-native-review");root.append(el("h2","pl-section-title",task.nativeDraft.name),label("p","pl-field-help","服务配置由对话生成，请在确认卡中核对后启动。"),button("通过对话调整",()=>continueTask(task)));
       return root;
@@ -1352,6 +1355,7 @@ export function init(ctx) {
     if(target.childNodes.length)target.replaceChildren(label("p","pl-muted","配置已更改，请重新试读"));
   }
   function buildNativeForm(protocol, draft = {}, taskId = "", config = {}, continueConversation) {
+    if(protocol==="local-io")return localIoPoints(draft);
     if(isService(protocol))return buildServiceCreate(protocol,draft,taskId);
     if(protocol==="opcua-client")return buildUaForm(draft,taskId,continueConversation);
     if(protocol==="mqtt-client")return buildMqttForm(draft,taskId,config,continueConversation);
@@ -1560,6 +1564,7 @@ export function init(ctx) {
     root.append(form,connection);return root;
   }
   function creationGuide(protocol) {
+    if(protocol==="local-io")return {placeholder:"本机数字量 I/O",hint:"DI1、DI2 只读。DO1、DO2 可设置高低电平。"};
     if(protocol==="modbus-tcp-server")return {placeholder:"例如：把已采集的温度和湿度通过 Modbus TCP 提供给上位机。",hint:"会查找已有采集点并生成寄存器映射，核对后再启动。",address:"例如：192.168.0.159:502，填写网关的监听地址与端口。"};
     if(protocol==="modbus-rtu-slave")return {placeholder:"例如：通过 COM2 向上位机提供已采集的温度。",hint:"会关联采集点并生成从站配置，只询问缺失的串口信息。"};
     if(protocol==="opcua-server")return {placeholder:"例如：通过 OPC UA 向客户端提供已采集的温度和压力。",hint:"会关联采集点并生成业务节点，核对后再启动。",address:"例如：opc.tcp://192.168.0.159:4840，填写网关的端点地址。"};
@@ -1603,7 +1608,7 @@ export function init(ctx) {
         }));
       } catch {}
     }
-    function syncSubmit(){submit.disabled=busy||(!goal.value.trim()&&!references.length);}
+    function syncSubmit(){submit.disabled=busy||(protocol.value!=="local-io"&&!goal.value.trim()&&!references.length);}
     function renderFiles(){
       attachments.replaceChildren();
       for(const file of references){
@@ -1672,7 +1677,7 @@ export function init(ctx) {
     const mcModel = plcModelField("mcPlcModel", ["MELSEC iQ-R", "MELSEC iQ-F (FX5)", "MELSEC-Q", "MELSEC-L", "MELSEC-F (FX)"]);
     const address=field(networkFields,()=>tr(isService(protocol.value)?protocol.value==="opcua-server"?"端点地址（知道时填写）":"监听地址（知道时填写）":"设备或服务器地址（知道时填写）"),input("text",draft.address||""));address.maxLength=512;
     connectionBody.append(customConnectionWrap,serialFields,networkFields,label("p","pl-field-help","不确定的连接信息可以在对话中补齐。"));
-    function connectionMode(){return protocol.value==="modbus-dialin"?"dialin":["modbus-rtu","modbus-rtu-slave"].includes(protocol.value)?"serial":["modbus-tcp","mqtt-client","melsec-mc","siemens-s7","opcua-client","modbus-tcp-server","mqtt-broker","opcua-server"].includes(protocol.value)?"network":connection.value;}
+    function connectionMode(){return protocol.value==="local-io"?"local":protocol.value==="modbus-dialin"?"dialin":["modbus-rtu","modbus-rtu-slave"].includes(protocol.value)?"serial":["modbus-tcp","mqtt-client","melsec-mc","siemens-s7","opcua-client","modbus-tcp-server","mqtt-broker","opcua-server"].includes(protocol.value)?"network":connection.value;}
     let submit=null;
     function updateConnection(){
       closeMenu();
@@ -1680,7 +1685,10 @@ export function init(ctx) {
       customConnectionWrap.hidden=!["custom","auto"].includes(protocol.value);serialFields.hidden=mode!=="serial";networkFields.hidden=mode!=="network";
       s7Model.wrapper.hidden=protocol.value!=="siemens-s7";
       mcModel.wrapper.hidden=protocol.value!=="melsec-mc";
-      connectionDetails.hidden=connectionToggle.getAttribute("aria-expanded")!=="true";
+      connectionToggle.hidden=mode==="local";
+      connectionDetails.hidden=connectionToggle.hidden||connectionToggle.getAttribute("aria-expanded")!=="true";
+      syncSubmit();
+      uiAttr(submit,"aria-label",mode==="local"?"配置本机 I/O":"开始分析");uiAttr(submit,"title",mode==="local"?"配置本机 I/O":"开始分析");
       uiText(address.previousElementSibling,()=>tr(isService(protocol.value)?protocol.value==="opcua-server"?"端点地址（知道时填写）":"监听地址（知道时填写）":"设备或服务器地址（知道时填写）"));
       uiAttr(goal,"placeholder",guide.placeholder);uiAttr(address,"placeholder",guide.address||"");uiAttr(parameters,"placeholder","例如：9600，8E1，以设备设置为准。");
       uiText(protocolHint,()=>tr(guide.hint));
@@ -1696,11 +1704,11 @@ export function init(ctx) {
     composer.ondragleave=event=>{if(fileDrag(event)&&--dragDepth<=0){dragDepth=0;composer.classList.remove("pl-file-drag");}};
     composer.ondrop=event=>{if(fileDrag(event)){event.preventDefault();dragDepth=0;composer.classList.remove("pl-file-drag");addFiles([...event.dataTransfer.files]);}};
     submit=formAction(form,"开始分析",async()=>{
-      if(!goal.value.trim()&&!references.length){syncSubmit();return;}
+      if(protocol.value!=="local-io"&&!goal.value.trim()&&!references.length){syncSubmit();return;}
       persist();closeMenu();busy=true;for(const control of content.querySelectorAll("input,select,textarea,button"))control.disabled=true;
       renderFiles();composer.classList.remove("pl-file-drag");form.setAttribute("aria-busy","true");
       try{
-        const selectedProtocol=protocol.value, text=goal.value.trim(), mode=connectionMode(), initial={connection:mode};
+        const selectedProtocol=protocol.value, text=goal.value.trim()||(selectedProtocol==="local-io"?tr("本机数字量 I/O"):""), mode=connectionMode(), initial=mode==="local"?{}:{connection:mode};
         if(mode==="serial"){if(port.value)initial.port=port.value;if(parameters.value)initial.parameters=parameters.value;}
         if(mode==="network"&&address.value)initial.address=address.value;
         const model = selectedProtocol === "siemens-s7" ? s7Model.control.value :
@@ -1721,8 +1729,10 @@ export function init(ctx) {
           nonce=newNonce();persist();
           savedTask=await request({...submission,requestId:nonce});
         }
+        if(selectedProtocol==="local-io")savedTask=await request({action:"native.prepare",taskId:savedTask.id,definition:{protocol:selectedProtocol}});
         clearCreateDraft();
         const old=data.tasks.findIndex(t=>t.id===savedTask.id);if(old<0)data.tasks.push(savedTask);else data.tasks[old]=savedTask;
+        if(selectedProtocol==="local-io"){showSubmittedTask(savedTask);return;}
         report("任务已保存，正在打开分析对话…");
         try{
           const started=await continueTask(savedTask);
@@ -2543,6 +2553,28 @@ export function init(ctx) {
     point.onchange=redraw;redraw();form.append(host);const result=el("p","pl-feedback");result.hidden=true;result.setAttribute("role","status");
     formAction(form,"更新本地值",async()=>{await request({action:"call",id:instance.id,tool:pkg.protocol==="opcua-server"?"opcua_set_values":"set_values",arguments:{values:[{key:point.value,value:value.type==="checkbox"?Number(value.checked):Number(value.value)}]}});uiText(result,()=>tr("已更新网关本地点位。"));result.hidden=false;});
     form.append(result,button("返回服务状态",()=>showPackage(pkg.id)));root.append(form);
+  }
+  function localIoPoints(definition) {
+    const rows=el("dl","pl-info");
+    for(const point of definition.points||[])rows.append(el("dt","",point.key),label("dd","",point.writable?"可写":"只读"));
+    return rows;
+  }
+  function showLocalIoWrite(pkg,instance) {
+    const root=section("设置输出电平",{kind:"form"},pkg),form=el("form");
+    root.append(label("h1","","设置输出电平"),el("p","pl-muted",instance.name));
+    const key=field(form,"选择点位",select([["DO1","DO1"],["DO2","DO2"]],"DO1"));
+    const value=field(form,"电平",select([["","请选择"],["0","低电平（0）"],["1","高电平（1）"]],""));
+    value.required=true;
+    const result=el("p","pl-feedback");result.setAttribute("role","status");
+    key.onchange=()=>{value.value="";result.textContent="";};
+    formAction(form,"设置输出电平",async()=>{
+      if(value.value!=="0"&&value.value!=="1")return;
+      result.textContent="";
+      const receipt=await request({action:"call",id:instance.id,tool:"local_io_write",arguments:{values:[{key:key.value,value:Number(value.value)}]}});
+      const level=receipt.value?"高电平（1）":"低电平（0）";
+      uiText(result,()=>receipt.delivery==="output_verified"?receipt.key+" · "+tr(level)+" · "+tr("输出电平已读回"):tr("写入结果不确定"));
+    });
+    form.append(result,button("返回设备状态",()=>showPackage(pkg.id)));root.append(form);
   }
   function showPlcWrite(pkg,instance) {
     const points=(pkg.points||[]).filter(p=>p.writable),title=isModbusMaster(pkg.protocol)?"写入设备":"写入 PLC",root=section(title,{kind:"form"},pkg),form=el("form");

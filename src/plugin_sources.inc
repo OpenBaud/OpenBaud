@@ -24,7 +24,7 @@ static cJSON *source_points(const cJSON *in,const cJSON *snapshot)
         source_label(point,"name",js(row,"name"),96);source_label(point,"unit",js(row,"unit"),32);
         text(point,"type","float64");source_label(point,"type",js(row,"type"),16);flag(point,"hasValue",0);
         const char *protocol=js(manifest,"protocol");
-        int writer=!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"mqtt-client");
+        int writer=!strcmp(protocol,"local-io")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"mqtt-client");
         flag(point,"writable",!strcmp(js(manifest,"runtime"),"native")&&writer&&cJSON_IsTrue(field(row,"writable")));
         if((cJSON_IsNumber(field(row,"scale"))&&field(row,"scale")->valuedouble!=1)||
            (cJSON_IsNumber(field(row,"offset"))&&field(row,"offset")->valuedouble!=0))text(point,"type","float64");
@@ -97,7 +97,7 @@ static cJSON *device_context(const cJSON *refs,const cJSON *snapshot,int cap,int
         const cJSON *at=field(runtime,"receivedAt");if(!cJSON_IsNumber(at))at=field(runtime,"publishedAt");
         if(cJSON_IsNumber(at)&&at->valuedouble>0)cJSON_AddNumberToObject(d,"lastPacketMs",at->valuedouble);
         const char *protocol=js(manifest,"protocol");
-        if(!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||
+        if(!strcmp(protocol,"local-io")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||
            (!strcmp(protocol,"mqtt-client")&&cJSON_GetArraySize(field(manifest,"points"))))
             flag(d,"recordsHistory",!cJSON_IsFalse(field(in,"history")));
         cJSON *tools=cJSON_AddArrayToObject(d,"tools");

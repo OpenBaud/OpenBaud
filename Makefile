@@ -69,7 +69,7 @@ clean:
 	rm -f tests/bignum_oracle tests/bignum_oracle.san tests/ua_crypto_oracle.san
 	rm -f tests/test_ua_fairness tests/test_ua_fairness.san
 
-tests/test_codex: tests/test_codex.c src/codex_conn.c src/uploads.h src/gw.h src/gw.o src/uploads.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/disk.o $(HISTORY_SRC:.c=.o) vendor/tomlc17/tomlc17.o
+tests/test_codex: tests/test_codex.c src/codex_conn.c src/codex_frame.inc src/uploads.h src/gw.h src/gw.o src/uploads.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/disk.o $(HISTORY_SRC:.c=.o) vendor/tomlc17/tomlc17.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/test_codex.c src/gw.o src/uploads.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/disk.o $(HISTORY_SRC:.c=.o) vendor/tomlc17/tomlc17.o $(LDLIBS)
 
 tests/httpd_fixture: tests/httpd_fixture.c src/gw.h src/httpd.o src/api_keys.o src/disk.o src/uploads.o src/web_assets.o src/gw.o src/led.o src/device.o vendor/cJSON.o src/settings.o src/permissions.o src/recovery.o src/platform_setup.o src/installer.o src/net_setup.o vendor/tomlc17/tomlc17.o

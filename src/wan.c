@@ -553,10 +553,119 @@ int wan_internet_state(void)
     pthread_mutex_unlock(&state_lock);
     return internet;
 }
+
+/* Ask the kernel which interface an ordinary outbound connection would use.
+ * This also respects policy routes and point-to-point links without a gateway. */
+static int egress_index(int fd, int family, const void *address)
+{
+    size_t size = family == AF_INET ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+    struct {
+        struct nlmsghdr header;
+        struct rtmsg route;
+        struct rtattr destination;
+        unsigned char address[16];
+    } query = {
+        .header = {.nlmsg_type = RTM_GETROUTE, .nlmsg_flags = NLM_F_REQUEST,
+                   .nlmsg_len = NLMSG_LENGTH(sizeof(struct rtmsg)) + RTA_SPACE(size)},
+        .route = {.rtm_family = family, .rtm_dst_len = size * 8},
+        .destination = {.rta_type = RTA_DST, .rta_len = RTA_LENGTH(size)}
+    };
+    memcpy(query.address, address, size);
+    struct sockaddr_nl kernel = {.nl_family = AF_NETLINK};
+    if (sendto(fd, &query, query.header.nlmsg_len, 0, (struct sockaddr *)&kernel, sizeof(kernel)) < 0) return -1;
+    struct pollfd ready = {fd, POLLIN, 0};
+    if (poll(&ready, 1, 200) != 1) return -1;
+    union { struct nlmsghdr header; unsigned char bytes[8192]; } reply;
+    int len = recv(fd, &reply, sizeof(reply), MSG_TRUNC);
+    if (len <= 0 || len > (int)sizeof(reply) || !NLMSG_OK(&reply.header, len)) return -1;
+    if (reply.header.nlmsg_type == NLMSG_ERROR && reply.header.nlmsg_len >= NLMSG_LENGTH(sizeof(struct nlmsgerr))) {
+        const struct nlmsgerr *e = NLMSG_DATA(&reply.header);
+        return e->error == -ENETUNREACH || e->error == -EHOSTUNREACH || e->error == -EACCES ||
+               e->error == -EAFNOSUPPORT ? 0 : -1;
+    }
+    if (reply.header.nlmsg_type != RTM_NEWROUTE || reply.header.nlmsg_len < NLMSG_LENGTH(sizeof(struct rtmsg))) return -1;
+    const struct rtmsg *route = NLMSG_DATA(&reply.header);
+    if (route->rtm_type != RTN_UNICAST) return 0;
+    len = RTM_PAYLOAD(&reply.header);
+    for (const struct rtattr *a = RTM_RTA(route); RTA_OK(a, len); a = RTA_NEXT(a, len))
+        if (a->rta_type == RTA_OIF) return (int)attr_u32(a);
+    return -1;
+}
+
+static int connect_probe(const struct sockaddr *peer, socklen_t size)
+{
+    int fd = socket(peer->sa_family, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0) return -1;
+    int connected = connect(fd, peer, size) == 0;
+    if (!connected && errno == EINPROGRESS) {
+        struct pollfd ready = {fd, POLLOUT, 0};
+        int result = poll(&ready, 1, 1200);
+        int error = 0;
+        socklen_t len = sizeof(error);
+        if (result < 0 || (result && getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &len))) connected = -1;
+        else connected = result > 0 && !error;
+    }
+    close(fd);
+    return connected;
+}
+
+void wan_observe(void)
+{
+    /* Numeric public HTTPS endpoints keep DNS, ICMP permissions and local proxies
+     * out of the measurement. Stop after the first successful TCP handshake. */
+    static const char *const targets[] = {"223.5.5.5", "1.1.1.1", "2606:4700:4700::1111"};
+    enum { count = sizeof(targets) / sizeof(targets[0]) };
+    static int previous[count];
+    static long long next_check;
+    int indices[count];
+    struct sockaddr_storage peers[count] = {0};
+    socklen_t sizes[count];
+    for (int i = 0; i < count; ++i) {
+        int family = strchr(targets[i], ':') ? AF_INET6 : AF_INET;
+        struct sockaddr_in *v4 = (void *)&peers[i];
+        struct sockaddr_in6 *v6 = (void *)&peers[i];
+        void *address;
+        if (family == AF_INET) {
+            v4->sin_family = AF_INET; v4->sin_port = htons(443);
+            address = &v4->sin_addr; sizes[i] = sizeof(*v4);
+        } else {
+            v6->sin6_family = AF_INET6; v6->sin6_port = htons(443);
+            address = &v6->sin6_addr; sizes[i] = sizeof(*v6);
+        }
+        inet_pton(family, targets[i], address);
+        int fd = open_netlink(0);
+        indices[i] = fd < 0 ? -1 : egress_index(fd, family, address);
+        if (fd >= 0) close(fd);
+    }
+    if (gw_now_ms() < next_check && !memcmp(previous, indices, sizeof(indices))) return;
+    memcpy(previous, indices, sizeof(indices));
+    wan_state status = {0};
+    int selected = 0;
+    for (int i = 0; i < count; ++i) {
+        if (indices[i] < 0) status.error = 1;
+        if (indices[i] <= 0) continue;
+        if (!selected) selected = indices[i];
+        int result = connect_probe((const struct sockaddr *)&peers[i], sizes[i]);
+        if (result < 0) status.error = 1;
+        if (result > 0) {
+            selected = indices[i]; status.online = 1; status.error = 0;
+            break;
+        }
+    }
+    status.route = selected > 0;
+    if (selected && !if_indextoname(selected, status.iface)) status.error = 1;
+    status.checked = status.online || !status.error;
+    next_check = gw_now_ms() + (status.online ? 30000 : 5000);
+    pthread_mutex_lock(&state_lock);
+    published = status;
+    pthread_mutex_unlock(&state_lock);
+}
+
 cJSON *wan_snapshot(void)
 {
     pthread_mutex_lock(&state_lock);wan_state s=published;pthread_mutex_unlock(&state_lock);
     cJSON *o=cJSON_CreateObject();
+    cJSON_AddBoolToObject(o,"checked",s.checked);
     cJSON_AddBoolToObject(o,"managed",s.active);cJSON_AddBoolToObject(o,"internetOnline",s.online);
     cJSON_AddBoolToObject(o,"hasDefaultRoute",s.route);cJSON_AddStringToObject(o,"activeInterface",s.iface);
     cJSON_AddBoolToObject(o,"error",s.error);return o;

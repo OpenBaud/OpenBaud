@@ -431,6 +431,49 @@ static void feed_codex_pipe(int fd, const char *line)
     }
 }
 
+static void test_large_frames(void)
+{
+    int input[2];
+    assert(pipe2(input, O_NONBLOCK | O_CLOEXEC) == 0);
+    g.rfd = input[0]; g.state = CXS_READY;
+    char *bulk = malloc(FRAME_MAX + 17), *line;
+    assert(bulk); memset(bulk, 'x', FRAME_MAX + 16); bulk[FRAME_MAX + 16] = 0;
+
+    g.pending[0] = (pending_request){.id=511,.cookie=501,.op=OP_THREAD_ITEMS,.used=1};
+    assert(asprintf(&line, "{\"result\":{\"data\":[{\"item\":{\"aggregatedOutput\":\"%s\","
+        "\"id\":\"tool\",\"type\":\"commandExecution\"}}],\"nextCursor\":\"older\"},\"id\":511}\n", bulk)>0);
+    feed_codex_pipe(input[1], line); free(line);
+    assert(completion_cookie == 501 && completion_status == 200 && strstr(completion, "outputTruncated") &&
+           strstr(completion, "older") && !strstr(completion, "aggregatedOutput"));
+
+    assert(asprintf(&line, "{\"params\":{\"permissions\":{\"scope\":\"%s\"}},"
+        "\"method\":\"item/permissions/requestApproval\",\"id\":3000}\n", bulk)>0);
+    feed_codex_pipe(input[1], line); free(line);
+    cJSON *reply = read_response();
+    assert(jnum(reply,"id")==3000 && !appr_find(3000));
+    cJSON *permissions = cJSON_GetObjectItem(cJSON_GetObjectItem(reply,"result"),"permissions");
+    assert(cJSON_IsObject(permissions) && !permissions->child);
+    cJSON_Delete(reply);
+
+    g.pending[0] = (pending_request){.id=512,.cookie=502,.op=OP_THREAD_LIST,.used=1};
+    assert(asprintf(&line, "{\"result\":{\"private\":\"%s\"},\"id\":512}\n", bulk)>0);
+    feed_codex_pipe(input[1], line); free(line);
+    assert(completion_cookie==502 && completion_status==502 && !g.pending[0].used);
+    expect_no_response();
+
+    /* Whitespace counts on the wire. A frame exactly at the limit and one byte
+     * beyond it both retain the following newline and the next RPC record. */
+    for (size_t n=FRAME_MAX; n<=FRAME_MAX+1; n++) {
+        const char *m="{\"method\":\"thread/status/changed\"}";
+        memset(bulk,' ',n); memcpy(bulk,m,strlen(m)); bulk[n]='\n'; bulk[n+1]=0;
+        feed_codex_pipe(input[1],bulk);
+        assert(!strcmp(last_event,"thread_status") && !oversized.active && !g.rlen);
+    }
+    free(bulk);
+    close(input[1]); close(input[0]); g.rfd=-1;
+    puts("PASS large history retains its cursor, oversized permissions are denied, RPC errors stay local, and exact wire limits resynchronize");
+}
+
 static void exercise_tool_output(int fd, const char *quoted, size_t expected)
 {
     char *line = NULL;
@@ -550,6 +593,7 @@ int main(void)
     cJSON_Delete(p);
     puts("PASS UTF-8 messages through 16000 bytes, overflow rejection and RPC errors");
     test_plugin_context();
+    test_large_frames();
     test_tool_output_nulls();
     test_resume_expiry();
     free(last_payload);

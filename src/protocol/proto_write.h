@@ -34,7 +34,7 @@ static inline enum pc_delivery pc_delivery_parse(const char *s)
 {
     if(!strcmp(s,"queued")) return PC_DELIVERY_QUEUED;
     if(!strcmp(s,"pending_response")) return PC_DELIVERY_PENDING;
-    if(!strcmp(s,"plc_acknowledged")||!strcmp(s,"server_acknowledged")) return PC_DELIVERY_ACKNOWLEDGED;
+    if(!strcmp(s,"output_verified")||!strcmp(s,"plc_acknowledged")||!strcmp(s,"server_acknowledged")) return PC_DELIVERY_ACKNOWLEDGED;
     if(!strcmp(s,"plc_rejected")||!strcmp(s,"server_rejected")) return PC_DELIVERY_REJECTED;
     if(!strcmp(s,"partially_applied")) return PC_DELIVERY_PARTIAL;
     if(!strcmp(s,"uncertain")) return PC_DELIVERY_UNCERTAIN;

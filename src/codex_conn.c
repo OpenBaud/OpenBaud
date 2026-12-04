@@ -63,7 +63,7 @@ enum { TURN_DIRECT, TURN_LOOKUP, TURN_RESUMING, TURN_RETRY };
 typedef struct {
     long long id, deadline;
     uint64_t cookie;
-    int op, used, turn_phase, turn_started;
+    int op, used, turn_phase, turn_started, had_frame_gap;
     char deleted_thread[80];
     cJSON *turn_params; /* Bounded by the validated mailbox; one active turn. */
 } pending_request;
@@ -94,6 +94,9 @@ typedef struct {
     char applied_base_url[512];
     int applied_keyless;
     uint64_t card_turn_serial;
+    uint64_t sync_turn_serial;
+    long long sync_id, sync_until;
+    int watch_idle;
     char card_boot_id[33];
     long long pending_turn_id;
     approval appr[MAX_APPROVALS];
@@ -145,6 +148,9 @@ static double jnum(const cJSON *o, const char *k)
     const cJSON *v = o ? cJSON_GetObjectItem(o, k) : NULL;
     return (v && cJSON_IsNumber(v)) ? v->valuedouble : 0.0;
 }
+
+#include "codex_frame.inc"
+static large_frame oversized;
 
 static int command_delta_method(const char *method)
 {
@@ -565,6 +571,39 @@ static void handle_approval_resolved(const cJSON *params)
 
 /* ── 读方向:切帧 + 分发(仅 worker) ── */
 
+/* A lost result must never trigger a replay. Query only the active thread;
+ * an idle reply establishes that execution ended, not that a command succeeded. */
+static void check_turn_after_gap(void)
+{
+    if (g.state != CXS_TURN_RUNNING || !g.cur_thread[0]) return;
+    if (g.sync_id && g.sync_turn_serial == g.card_turn_serial && now_ms() < g.sync_until) return;
+    cJSON *p = triple_json(g.cur_thread, g.cur_turnId, NULL);
+    broadcast("turn_status_uncertain", p);
+    cJSON_Delete(p);
+    p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "threadId", g.cur_thread);
+    cJSON_AddBoolToObject(p, "includeTurns", 0);
+    g.sync_id = send_request("thread/read", p);
+    g.sync_turn_serial = g.card_turn_serial;
+    g.watch_idle = 1;
+    g.sync_until = now_ms() + 5000;
+    cJSON_Delete(p);
+}
+
+static void finish_uncertain_turn(const cJSON *thread)
+{
+    if (g.sync_turn_serial != g.card_turn_serial || g.state != CXS_TURN_RUNNING ||
+        strcmp(jstr(thread, "id"), g.cur_thread) ||
+        strcmp(jstr(cJSON_GetObjectItem(thread, "status"), "type"), "idle")) return;
+    cJSON *o = triple_json(g.cur_thread, g.cur_turnId, NULL);
+    cJSON_AddStringToObject(o, "message", "本轮已结束，执行结果未确认");
+    broadcast("turn_error", o);
+    cJSON_Delete(o);
+    g.state = CXS_READY;
+    set_turn_id(""); led_set_turn(0); g.interrupt_pending = 0;
+    broadcast_conn();
+}
+
 static void handle_frame(cJSON *m)
 {
     if (!cJSON_IsObject(m)) { cJSON_Delete(m); connection_die(); return; }
@@ -595,7 +634,10 @@ static void handle_frame(cJSON *m)
     } else if (id) {
         long long mid = (long long)id->valuedouble;
         const cJSON *res = cJSON_GetObjectItem(m, "result");
-        if (mid == g.boot_id && g.state == CXS_INIT) {
+        if (mid == g.sync_id && g.sync_id > 0) {
+            g.sync_id = 0;
+            if (!errj) finish_uncertain_turn(cJSON_GetObjectItem(res, "thread"));
+        } else if (mid == g.boot_id && g.state == CXS_INIT) {
             g.boot_id = -1; g.boot_deadline = 0;
             if (errj || !res) { connection_die(); cJSON_Delete(m); return; }
             if (send_notify("initialized", NULL)) { connection_die(); cJSON_Delete(m); return; }
@@ -776,6 +818,14 @@ static void handle_frame(cJSON *m)
             broadcast("thread_deleted", params);
         } else if (!strcmp(mth, "thread/status/changed")) {
             httpd_broadcast("thread_status", NULL);
+            if (g.watch_idle && g.sync_turn_serial == g.card_turn_serial && g.state == CXS_TURN_RUNNING &&
+                !strcmp(jstr(params, "threadId"), g.cur_thread) &&
+                !strcmp(jstr(cJSON_GetObjectItem(params, "status"), "type"), "idle")) {
+                /* A regular turn/completed may already follow this event in the pipe. */
+                g.sync_id = 0;
+                check_turn_after_gap();
+                g.watch_idle = 0;
+            }
         }
         /* 其余通知(initialized 等)忽略 */
     }
@@ -802,7 +852,8 @@ static void connection_die(void)
     led_set_turn(0); led_set_approval(0);
     if (g.rfd >= 0) close(g.rfd);
     if (g.wfd >= 0) close(g.wfd);
-    g.rfd = g.wfd = -1; g.rlen = 0;
+    g.rfd = g.wfd = -1; g.rlen = 0; g.sync_id = 0;
+    oversized = (large_frame){0};
     while (g.tx_head) { tx_frame *f = g.tx_head; g.tx_head = f->next; free(f); }
     g.tx_tail = NULL; g.tx_bytes = 0; g.write_deadline = 0;
     set_turn_id(""); g.pending_turn_id = -1;
@@ -960,34 +1011,125 @@ static cJSON *parse_codex_frame(const char *json, size_t length, const char **ki
     return NULL;
 }
 
+static void unknown_frame_gap(void)
+{
+    for (int i = 0; i < MAX_PENDING; ++i)
+        if (g.pending[i].used) g.pending[i].had_frame_gap = 1;
+    check_turn_after_gap();
+}
+
+static void dispatch_large_frame(cJSON *m, const char *marker)
+{
+    if (!cJSON_IsObject(m)) { cJSON_Delete(m); unknown_frame_gap(); return; }
+    cJSON *id = cJSON_GetObjectItem(m, "id");
+    const char *method = jstr(m, "method");
+    cJSON *params = cJSON_GetObjectItem(m, "params");
+    cJSON *result = cJSON_GetObjectItem(m, "result");
+    if (!id && command_delta_method(method) && omitted_value(cJSON_GetObjectItem(params, "delta"), marker)) {
+        cJSON_DeleteItemFromObject(params, "delta");
+        if (!has_omission(m, marker)) {
+            capture_turnId(params);
+            cJSON *o = triple_json(jstr(params, "threadId"), jstr(params, "turnId"), jstr(params, "itemId"));
+            broadcast("cmd_output_omitted", o);
+            cJSON_Delete(o); cJSON_Delete(m); return;
+        }
+    } else if (!id && (!strcmp(method, "item/completed") || !strcmp(method, "item/started"))) {
+        mark_command_output(cJSON_GetObjectItem(params, "item"), marker);
+    } else if (!id && (!strcmp(method, "turn/completed") || !strcmp(method, "turn/started"))) {
+        /* Lifecycle notifications use turn metadata only. Their embedded history
+         * can be longer than the entire receive buffer. */
+        cJSON_DeleteItemFromObject(cJSON_GetObjectItem(params, "turn"), "items");
+    }
+    int valid_id = cJSON_IsNumber(id) && id->valuedouble >= 0 && id->valuedouble <= 9007199254740991.0 &&
+                   (double)(long long)id->valuedouble == id->valuedouble;
+    pending_request *pending = NULL;
+    if (valid_id && !cJSON_GetObjectItem(m, "method")) {
+        for (int i = 0; i < MAX_PENDING; i++) {
+            if (g.pending[i].used && g.pending[i].id == (long long)id->valuedouble) {
+                pending = &g.pending[i]; break;
+            }
+        }
+        if (pending && pending->op == OP_THREAD_ITEMS)
+            mark_history_outputs(cJSON_IsArray(result) ? result : cJSON_GetObjectItem(result, "data"), marker);
+        if (pending && pending->op == OP_TURN_START)
+            cJSON_DeleteItemFromObject(cJSON_GetObjectItem(result, "turn"), "items");
+        if ((pending && pending->op == OP_THREAD_READ) || (long long)id->valuedouble == g.sync_id) {
+            cJSON *turns = cJSON_GetObjectItem(cJSON_GetObjectItem(result, "thread"), "turns");
+            cJSON *turn;
+            if (cJSON_IsArray(turns)) cJSON_ArrayForEach(turn, turns)
+                mark_history_outputs(cJSON_GetObjectItem(turn, "items"), marker);
+        }
+    }
+    if (!has_omission(m, marker)) { handle_frame(m); return; }
+    if (pending) {
+        complete_request_error(pending->cookie, 502, "Codex 响应过大，结果未确认", recovering_turn(pending));
+        if (pending->id == g.pending_turn_id) g.pending_turn_id = -1;
+        int verify = pending->op == OP_TURN_START;
+        pending_clear(pending);
+        if (verify) check_turn_after_gap();
+    } else if (valid_id && *method) {
+        long long n = (long long)id->valuedouble;
+        if (!strcmp(method, "item/permissions/requestApproval")) send_permission_response(n, NULL, 0);
+        else if (!strcmp(method, "item/commandExecution/requestApproval") ||
+                 !strcmp(method, "item/fileChange/requestApproval")) send_respond(n, "decline");
+        else {
+            cJSON *error = cJSON_CreateObject(), *reply = cJSON_CreateObject();
+            cJSON_AddNumberToObject(error, "code", -32600);
+            cJSON_AddStringToObject(error, "message", "Request too large");
+            cJSON_AddItemToObject(reply, "error", error);
+            cJSON_AddNumberToObject(reply, "id", (double)n);
+            char *s = cJSON_PrintUnformatted(reply); send_raw(s); free(s); cJSON_Delete(reply);
+        }
+    } else if (!id) check_turn_after_gap();
+    cJSON_Delete(m);
+}
+
+static void receive_bytes(const char *bytes, size_t n)
+{
+    if (!oversized.active && n <= sizeof(g.rbuf) - g.rlen) {
+        memcpy(g.rbuf + g.rlen, bytes, n);
+        g.rlen += n;
+        return;
+    }
+    if (!oversized.active) {
+        oversized.active = 1;
+        oversized.unusable = gw_random_id(oversized.marker) != 0;
+        gw_log("Codex 单帧超过 %d 字节，保留连接并继续接收", FRAME_MAX);
+        size_t prefix = g.rlen;
+        g.rlen = 0;
+        compact_frame(&oversized, g.rbuf, &g.rlen, g.rbuf, prefix);
+    }
+    compact_frame(&oversized, g.rbuf, &g.rlen, bytes, n);
+}
+
 static void read_and_dispatch(void)
 {
+    char buffer[16384];
     size_t budget = 256 * 1024;
     while (g.rfd >= 0 && budget) {
-        size_t avail = sizeof(g.rbuf) - g.rlen;
-        if (!avail) { gw_log("codex 单帧超过 %d 字节", FRAME_MAX); connection_die(); return; }
-        if (avail > budget) avail = budget;
-        ssize_t n = read(g.rfd, g.rbuf + g.rlen, avail);
+        ssize_t n = read(g.rfd, buffer, budget < sizeof(buffer) ? budget : sizeof(buffer));
         if (n < 0 && errno == EINTR) continue;
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
         if (n <= 0) { connection_die(); return; }
-        g.rlen += (size_t)n; budget -= (size_t)n;
-        size_t offset = 0;
-        char *p;
-        while ((p = memchr(g.rbuf + offset, '\n', g.rlen - offset))) {
-            *p = '\0';
-            size_t length = (size_t)(p - g.rbuf) - offset;
-            const char *kind, *reason;
-            cJSON *m = parse_codex_frame(g.rbuf + offset, length, &kind, &reason);
-            offset = (size_t)(p - g.rbuf) + 1;
-            if (m) handle_frame(m);
+        budget -= (size_t)n;
+        const char *start = buffer, *end = buffer + n;
+        while (start < end) {
+            const char *newline = memchr(start, '\n', (size_t)(end - start));
+            receive_bytes(start, (size_t)((newline ? newline : end) - start));
+            if (!newline) break;
+            const char *kind = "unknown", *reason = "oversized";
+            cJSON *m = oversized.unusable ? NULL : parse_codex_frame(g.rbuf, g.rlen, &kind, &reason);
+            if (oversized.active) dispatch_large_frame(m, oversized.marker);
+            else if (m) handle_frame(m);
             else {
-                gw_log("codex JSON 帧无效(type=%s,bytes=%zu,reason=%s)", kind, length, reason);
+                gw_log("codex JSON 帧无效(type=%s,bytes=%zu,reason=%s)", kind, g.rlen, reason);
                 connection_die(); return;
             }
+            oversized = (large_frame){0};
+            g.rlen = 0;
             if (g.rfd < 0) return;
+            start = newline + 1;
         }
-        if (offset) { g.rlen -= offset; memmove(g.rbuf, g.rbuf + offset, g.rlen); }
     }
 }
 
@@ -1295,11 +1437,13 @@ static void timer_dispatch(void)
     for (int i = 0; i < MAX_PENDING; i++) {
         pending_request *p = &g.pending[i];
         if (!p->used || t < p->deadline) continue;
-        int op = p->op;
+        int op = p->op, gap = p->had_frame_gap;
         complete_request_error(p->cookie, 504, "codex 请求超时", recovering_turn(p));
+        if (gap && p->id == g.pending_turn_id) g.pending_turn_id = -1;
         pending_clear(p);
         /* 未确认的写请求不能在 HTTP 超时后偷偷执行;终止连接消除歧义。 */
-        if (op == OP_TURN_START || op == OP_THREAD_NEW || op == OP_THREAD_DELETE || g.tx_head) { connection_die(); break; }
+        if ((!gap && (op == OP_TURN_START || op == OP_THREAD_NEW || op == OP_THREAD_DELETE)) || g.tx_head) { connection_die(); break; }
+        if (gap && op == OP_TURN_START) check_turn_after_gap();
     }
     if ((g.boot_deadline && t >= g.boot_deadline) || (g.write_deadline && t >= g.write_deadline)) connection_die();
     if (g.kill_at && t >= g.kill_at) { kill(-g.pid, SIGKILL); g.kill_at = 0; }

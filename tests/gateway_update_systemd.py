@@ -221,9 +221,12 @@ def verify_builder_upgrade(key, version):
     assert (inactive / relative).read_bytes() == (other / relative).read_bytes() == stale
     stable = (active / relative).stat()
     (source / relative).unlink()
+    cli.chmod(0o644)  # Offline Codex cannot identify its active cache.
     run("systemctl", "restart", "gw-agent.service")
     wait_for(lambda: api("status")["version"] == version, 30)
     assert (source / relative).read_bytes() == expected
+    assert (inactive / relative).read_bytes() == stale
+    cli.chmod(0o755)
     current = (active / relative).stat()
     assert (current.st_ino, current.st_mtime_ns) == (stable.st_ino, stable.st_mtime_ns)
     print("PASS v0.3.6 one-click upgrade syncs builder source and active cache, preserves other copies and skips identical files", flush=True)

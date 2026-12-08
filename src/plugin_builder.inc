@@ -72,12 +72,10 @@ static void sync_installed_builder(const cJSON *known_installed)
         snprintf(cache, sizeof(cache), "%s/plugins/cache/%s/" BUILDER_ID, codex_home, market);
         if (!known_installed && !access(cache, F_OK) && !native("list", NULL, NULL, &reply))
             known_installed = field(reply, "installed");
-        const char *version = js(manifest, "version");
-        if (cJSON_IsArray(known_installed)) {
-            cJSON_ArrayForEach(entry, known_installed)
-                if (!strcmp(js(entry, "name"), BUILDER_ID) && !strcmp(js(entry, "marketplaceName"), market)) break;
-            version = js(entry, "version");
-        }
+        /* If Codex is offline, its next successful inventory identifies the active copy. */
+        cJSON_ArrayForEach(entry, known_installed)
+            if (!strcmp(js(entry, "name"), BUILDER_ID) && !strcmp(js(entry, "marketplaceName"), market)) break;
+        const char *version = js(entry, "version");
         if (*version && strlen(version) <= 64 && *version != '.' &&
             strspn(version, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+") == strlen(version)) {
             char bundle[1200];

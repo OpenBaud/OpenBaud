@@ -35,6 +35,16 @@ all: gw-agent
 gw-agent: $(OBJ) $(WAMR)
 	$(CC) $(CFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
+BUILDER_GUIDE := plugins/gateway-plugin-builder/skills/gateway-plugin-builder/SKILL.md
+.build/builder_guide.inc: $(BUILDER_GUIDE)
+	mkdir -p .build
+	od -An -v -tu1 $< > $@.bytes
+	awk '{ for (i=1; i<=NF; i++) printf "%s,", $$i; print "" }' $@.bytes > $@.tmp
+	mv $@.tmp $@
+	rm -f $@.bytes
+
+src/plugins.o .build/cards-plugins.san.o: .build/builder_guide.inc src/plugin_builder.inc
+
 WEB_ASSETS := $(shell cat web/assets.list)
 src/web_assets.c: web/assets.list $(addprefix web/,$(WEB_ASSETS)) tools/gen_web_assets.sh src/web_assets.h
 	sh tools/gen_web_assets.sh $@ $(foreach name,$(WEB_ASSETS),$(name):web/$(name))
@@ -53,7 +63,7 @@ tests/test_codex tests/httpd_fixture tests/event_fixture tests/installer_child t
 tests/httpd_fixture: $(PLUGIN_OBJ) src/lanbridge.o src/lanbridge_config.o src/net_guard.o src/lanbridge_kernel.o src/lanbridge_bus.o src/model_probe.o src/buttons.o
 
 clean:
-	rm -f $(OBJ) $(DEP) src/web_assets.c gw-agent
+	rm -f $(OBJ) $(DEP) src/web_assets.c .build/builder_guide.inc gw-agent
 	rm -f tests/test_codex tests/httpd_fixture
 	rm -f tests/event_fixture
 	rm -f tests/test_status tests/test_led

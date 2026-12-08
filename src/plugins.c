@@ -366,6 +366,7 @@ static int upgrade_conversation_storage(void);
 static int workspace_scan_needed=1;
 static void clean_empty_workspaces(void);
 static void clean_unreferenced_versions(void);
+static void sync_installed_builder(const cJSON *known_installed);
 void plugins_init(void)
 {
     uploads_task_usage(task_material_in_use);
@@ -375,6 +376,7 @@ void plugins_init(void)
     snprintf(root, sizeof(root), "%s", base ? base : "/usr/local/gw-agent/plugins");
     snprintf(user_home, sizeof(user_home), "%s", home ? home : "/root");
     snprintf(codex_home, sizeof(codex_home), "%s", cx ? cx : "/root/.codex");
+    sync_installed_builder(NULL);
     snprintf(state_path, sizeof(state_path), "%s/state.json", root);
     if (pf_id(instance_revision_key) || pf_mkdir(root)) {
         initialized = -1;
@@ -433,6 +435,8 @@ static int native(const char *verb, const char *id, const char *market, cJSON **
     free(data);
     return code || !*out ? -1 : 0;
 }
+#include "plugin_builder.inc"
+
 static int installed_setting(const cJSON *pkg,int *enabled,cJSON **out)
 {
     cJSON *list=NULL;
@@ -1363,6 +1367,7 @@ static int reconcile(cJSON **out)
         cJSON_Delete(list);
         return error(out, 502, "Codex 插件列表格式不兼容");
     }
+    sync_installed_builder(installed);
     cJSON *pkg;
     int changed = 0;
     cJSON_ArrayForEach(pkg, field(state, "plugins"))

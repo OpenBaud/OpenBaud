@@ -58,8 +58,8 @@ extern int        (*g_wan_internet)(void); /* -1 before a WAN result, 0 offline,
 /* Gateway apps attached to a message (docs/95 §7); they share the GW_HISTORY_REFS_MAX references. */
 #define GW_APP_CONTEXT_MAX 6144
 #define GW_APP_CONTEXT_PREFIX "[GW-AGENT gateway apps v1]\n"
-#define GW_VERSION "0.3.6"
-#define GW_BUILD "0.3.6-20261208"
+#define GW_VERSION "0.3.7"
+#define GW_BUILD "0.3.7-20261208"
 
 /* ── 日志:一行一条,补时间戳,留 systemd journal ── */
 void gw_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));

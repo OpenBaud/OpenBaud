@@ -6,7 +6,7 @@ OpenBaud is an IoT system for edge gateways. Give the AI agent an instrument’s
 
 The gateway communicates with devices, stores readings, and runs applications locally. The agent uses a DeepSeek model and Codex to configure devices and build apps.
 
-**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.6 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.6).
+**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.7 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7).
 
 ## Video demos
 
@@ -22,12 +22,12 @@ The gateway communicates with devices, stores readings, and runs applications lo
 
 Use an AArch64 Linux gateway with systemd and ARMv8 Crypto Extensions. The package requires glibc 2.29 or later, `libcrypto.so.1.1`, `libcurl.so.4`, `libsystemd.so.0`, `libz.so.1`, Bash, Python 3 and `flock`. TCP port 8080 must be available. Build from source if your system uses a different library ABI.
 
-1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.6 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.6) to the same directory on the gateway. Run:
+1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.7 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7) to the same directory on the gateway. Run:
 
    ```sh
    sha256sum -c SHA256SUMS &&
-   tar -xzf openbaud-0.3.6-linux-arm64.tar.gz &&
-   cd openbaud-0.3.6-linux-arm64 &&
+   tar -xzf openbaud-0.3.7-linux-arm64.tar.gz &&
+   cd openbaud-0.3.7-linux-arm64 &&
    sudo ./install.sh
    ```
 
@@ -43,17 +43,17 @@ For existing installations use the upgrade procedure below. If first installatio
 
 ### One-click gateway updates
 
-If updates are already enabled on v0.3.1 through v0.3.5, check for updates in **Device maintenance** and install v0.3.6 directly.
+If updates are already enabled on v0.3.1 through v0.3.6, check for updates in **Device maintenance** and install v0.3.7 directly.
 
-If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.6 archive and run the following once from the extracted directory.
+If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.7 archive and run the following once from the extracted directory.
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.6. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
+The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.7. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
 
-For subsequent releases, open **Settings → Device maintenance → OpenBaud updates** and choose **Check for gateway updates**. Review the release notes and select **Install gateway update**. Collection continues during download and pauses briefly for the service restart. The updater verifies the package digest, architecture and executable version, then checks the console and previously running collection instances. Failed health checks restore the previous executable. After a power interruption, the boot guard restores an unconfirmed switch before starting the service. Online updates replace the gateway program and embedded UI. The SDK, installed plugins and device configuration stay in their existing locations.
+For subsequent releases, open **Settings → Device maintenance → OpenBaud updates** and choose **Check for gateway updates**. Review the release notes and select **Install gateway update**. Collection continues during download and pauses briefly for the service restart. The updater verifies the package digest, architecture and executable version, then checks the console and previously running collection instances. Failed health checks restore the previous executable. After a power interruption, the boot guard restores an unconfirmed switch before starting the service. Online updates replace the gateway program and embedded UI. On startup, the gateway refreshes the instructions for its installed Gateway Plugin Builder. The SDK, installed plugins and device configuration stay in their existing locations.
 
 ## From a temperature register to a trend chart
 

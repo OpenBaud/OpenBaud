@@ -164,10 +164,69 @@ exec /usr/local/gw-agent/gw-agent --port 18436
     confirm_release(key, version)
     print("PASS published v0.3.2 one-click upgrade to the release candidate",flush=True)
 
+    verify_builder_upgrade(key, version)
     executable(DIR/"shipped-helper",original_helper)
     shutil.copy(ROOT/".build/ci-next.tgz", DIR/"next.tgz")
     confirm_release(key, next_version)
     print("PASS candidate one-click upgrade to a test-only newer version",flush=True)
+
+
+def verify_builder_upgrade(key, version):
+    """Upgrade an installed v0.3.6 with stale source and a separately pinned Codex cache."""
+    package = "openbaud-0.3.6-linux-arm64"
+    url = "https://github.com/OpenBaud/OpenBaud/releases/download/v0.3.6/" + package + ".tar.gz"
+    with urlopen(url, timeout=30) as response:
+        previous = response.read(4 * 1024 * 1024)
+    assert hashlib.sha256(previous).hexdigest() == "2b2b77cc32840fd64e313ea8762f39f8b0af0bc7bd478fb4ae7b477e9e611459"
+    run("systemctl", "stop", "gw-agent.service")
+    name = "gateway-plugin-builder"
+    relative = Path("skills") / name / "SKILL.md"
+    expected = (ROOT / "plugins" / name / relative).read_bytes()
+    home, codex = DIR / "builder-user", DIR / "builder-codex"
+    source = home / "plugins" / name
+    active = codex / "plugins/cache/personal" / name / "1.12.0"
+    inactive = active.parent / "1.14.0"
+    other = codex / "plugins/cache/unrelated" / name / "1.12.0"
+    with tarfile.open(fileobj=io.BytesIO(previous)) as t:
+        executable(GW, t.extractfile(package + "/gw-agent").read())
+        executable(DIR / "shipped-helper", t.extractfile(package + "/openbaud-update").read())
+        entry = "/gateway-plugin-builder/.codex-plugin/plugin.json"
+        manifest = json.load(t.extractfile(package + entry))
+    stale = b"?" + expected[1:]
+    for target in (source, active, inactive, other):
+        metadata = target / ".codex-plugin/plugin.json"
+        metadata.parent.mkdir(parents=True)
+        metadata.write_text(json.dumps(dict(manifest, version=target.name if target != source else "1.14.0")))
+        (target / relative).parent.mkdir(parents=True)
+        (target / relative).write_bytes(stale)
+    catalog = home / ".agents/plugins/marketplace.json"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(json.dumps({"name": "personal", "plugins": [{"name": name, "source": {
+        "source": "local", "path": "./plugins/" + name}}]}))
+    installed = [{"name": name, "version": "1.12.0", "marketplaceName": "personal", "enabled": False},
+                 {"name": name, "version": "1.12.0", "marketplaceName": "unrelated", "enabled": True}]
+    cli = DIR / "builder-codex-list"
+    executable(cli, ("#!/bin/sh\n" + """test "$*" = "plugin list --json" || exit 1\n""" +
+                     "echo '" + json.dumps({"installed": installed}) + "'\n").encode())
+    dropin = Path(str(UNIT) + ".d/builder-fixture.conf")
+    dropin.parent.mkdir(exist_ok=True)
+    dropin.write_text(f"[Service]\nEnvironment=GW_PLUGIN_USER_HOME={home} CODEX_HOME={codex} GW_CODEX_BIN={cli}\n")
+    run("systemctl", "daemon-reload")
+    run("systemctl", "start", "gw-agent.service")
+    wait_for(lambda: api("status")["version"] == "0.3.6", 30)
+    assert all((target / relative).read_bytes() == stale for target in (source, active, inactive, other))
+    confirm_release(key, version)
+    for target in (source, active):
+        assert (target / relative).read_bytes() == expected
+    assert (inactive / relative).read_bytes() == (other / relative).read_bytes() == stale
+    stable = (active / relative).stat()
+    (source / relative).unlink()
+    run("systemctl", "restart", "gw-agent.service")
+    wait_for(lambda: api("status")["version"] == version, 30)
+    assert (source / relative).read_bytes() == expected
+    current = (active / relative).stat()
+    assert (current.st_ino, current.st_mtime_ns) == (stable.st_ino, stable.st_mtime_ns)
+    print("PASS v0.3.6 one-click upgrade syncs builder source and active cache, preserves other copies and skips identical files", flush=True)
 
 
 def confirm_release(key, expected_version):

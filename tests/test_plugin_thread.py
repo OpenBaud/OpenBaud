@@ -81,15 +81,14 @@ def run(codex=None):
                     answers = {'connection':'network', 'address':'192.0.2.10:102', 'plcModel':'S7-200 SMART'}
                 elif protocol == 'melsec-mc':
                     answers = {'connection':'network', 'address':'192.0.2.10:5000', 'plcModel':'MELSEC iQ-F (FX5)'}
-                task = action('task.create', requestId='thread-' + str(index), protocol=protocol,
+                task = action('task.create', conversationOnly=True, requestId='thread-' + str(index), protocol=protocol,
                               goal=GOAL, answers=answers, attachments=[ref])
                 task_file = Path(task['workspace']) / 'task.json'
-                before = task_file.read_bytes()
-                assert json.loads(before)['answers'] == answers
+                assert not task_file.exists()
                 thread = request('/api/threads', {'pluginTaskId':task['id']})['thread']['id']
-                assert thread and task_file.read_bytes() == before, 'Thread opening must not rewrite the saved task'
+                assert thread and not task_file.exists()
                 saved = action('task.get', id=task['id'])
-                assert saved['goal'] == GOAL and saved['answers'] == answers and not saved.get('threadId')
+                assert saved['goal'] == GOAL and saved['answers'] == answers and saved['threadId']==thread
                 assert saved['messageContext']['answers'] == answers
                 assert saved['references'][0]['fileId'] == ref
                 if not codex:

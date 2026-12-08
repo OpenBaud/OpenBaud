@@ -181,8 +181,9 @@ def main():
         passed('source configuration fingerprints prevent rebinding; per-conversation card quota fails visibly')
         http('/api/threads/'+THREAD+'/delete',body=dict(confirm=True),expected=200)
         assert api.action('card.list',threadId=THREAD)['cards']==[]
-        assert api.action('task.get',id=task_id)['id']==task_id and len(api.action('list')['instances'])==2
-        passed('deleting history clears only its cards, retaining creation tasks, installed plugins and saved instances')
+        api.action('task.get',id=task_id,expected=404)
+        assert len(api.action('list')['instances'])==2
+        passed('deleting the conversation clears its cards and setup state while the saved instances remain available')
     print('PASS %d conversation-card integration groups'%len(checks),flush=True)
 
 

@@ -53,7 +53,7 @@
 #define KEEPALIVE_SEC 15
 
 enum { CST_HEAD = 0, CST_BODY, CST_SSE, CST_WAIT, CST_RESP, CST_FILE, CST_DISK };
-enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL };
+enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL, P_PLUGIN_NEW };
 enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE, IO_API_KEYS };
 
 typedef struct {
@@ -620,6 +620,13 @@ static void device_resources(const char *json, cJSON *out)
         cJSON_AddNumberToObject(o, "pointCount", cJSON_IsNumber(n) ? n->valuedouble : 0);
         cJSON_AddItemToArray(out, o);
     }
+    cJSON_ArrayForEach(d, cJSON_GetObjectItemCaseSensitive(root, "plugins")) {
+        if (cJSON_GetArraySize(out) >= GW_HISTORY_REFS_MAX) break;
+        cJSON *o = cJSON_CreateObject();
+        cJSON_AddStringToObject(o, "kind", "plugin"); cJSON_AddStringToObject(o, "id", jstr_of(d, "pluginId"));
+        cJSON_AddStringToObject(o, "name", jstr_of(d, "name")); cJSON_AddStringToObject(o, "version", jstr_of(d, "version"));
+        cJSON_AddItemToArray(out, o);
+    }
     cJSON_Delete(root);
 }
 /* Attached gateway apps come back as references: id, name and directory (docs/95 §7). */
@@ -850,6 +857,90 @@ static void start_rpc(client *c, int pending, const char *method, const cJSON *p
     else if (result == CX_REQUEST_UNAVAILABLE) message = "codex 未就绪";
     if (pending == P_TURN) reject_turn_submission(status, message);
     else respond_error(c, status, message);
+}
+
+/* A connector start can outlive the tab that requested it. All tabs opening
+ * the same setup share one start. Bind on the storage worker before a tab is
+ * allowed to send the first message. */
+typedef struct {
+    disk_job job;
+    char id[33];
+    cJSON *peer, *result;
+} plugin_open;
+static plugin_open plugin_opens[MAX_CLIENTS];
+
+static int plugin_waiter(const client *c,const plugin_open *opening)
+{
+    return c->fd>=0 && !c->kick && c->state==CST_WAIT && c->pending==P_PLUGIN_NEW &&
+        !strcmp(c->pending_thread,opening->id);
+}
+static void plugin_open_run(disk_job *job)
+{
+    plugin_open *opening=(plugin_open *)job;
+    job->error=plugins_thread_started(opening->id,opening->peer,&opening->result);
+}
+static void plugin_open_complete(disk_job *job)
+{
+    plugin_open *opening=(plugin_open *)job;
+    client *first=NULL;
+    for(size_t i=0;i<MAX_CLIENTS;i++)if(plugin_waiter(&CL[i],opening)){
+        if(!first||CL[i].cookie==job->cookie)first=&CL[i];
+    }
+    if(!first)return;
+    if(opening->result){
+        respond_json(first,job->error?job->error:200,opening->result);
+        cJSON *bound=cJSON_DetachItemFromObjectCaseSensitive(opening->result,"boundPluginTask");
+        if(bound)cJSON_AddItemToObject(opening->result,"pluginTask",bound);
+    }else respond_error(first,503,"暂时无法打开插件对话");
+    for(size_t i=0;i<MAX_CLIENTS;i++)if(plugin_waiter(&CL[i],opening)){
+        if(opening->result)respond_json(&CL[i],job->error?job->error:200,opening->result);
+        else respond_error(&CL[i],503,"暂时无法打开插件对话");
+    }
+}
+static void plugin_open_destroy(disk_job *job)
+{
+    plugin_open *opening=(plugin_open *)job;
+    cJSON_Delete(opening->peer);cJSON_Delete(opening->result);
+    memset(opening,0,sizeof(*opening));
+}
+static void start_plugin_rpc(client *c,const char *id,cJSON *params)
+{
+    plugin_open *slot=NULL;
+    long long now=gw_now_ms();
+    snprintf(c->pending_thread,sizeof(c->pending_thread),"%s",id);
+    for(size_t i=0;i<MAX_CLIENTS;i++){
+        plugin_open *o=&plugin_opens[i];
+        if(o->id[0]&&!o->peer&&o->job.deadline<=now)plugin_open_destroy(&o->job);
+        if(!strcmp(o->id,id)){
+            c->pending=P_PLUGIN_NEW;c->state=CST_WAIT;c->deadline=o->job.deadline;
+            return;
+        }
+        if(!o->id[0]&&!slot)slot=o;
+    }
+    if(!slot){respond_error(c,503,"请稍后再打开插件对话");return;}
+    snprintf(slot->id,sizeof(slot->id),"%.32s",id);
+    slot->job=(disk_job){.cookie=c->cookie,.detached=1,.deadline=now+11000,
+        .run=plugin_open_run,.complete=plugin_open_complete,.destroy=plugin_open_destroy};
+    start_rpc(c,P_PLUGIN_NEW,"thread/start",params);
+    if(c->state!=CST_WAIT)plugin_open_destroy(&slot->job);
+}
+static int plugin_open_reply(uint64_t cookie,int status,const char *json)
+{
+    for(size_t i=0;i<MAX_CLIENTS;i++){
+        plugin_open *o=&plugin_opens[i];
+        if(o->job.cookie!=cookie||o->peer)continue;
+        if(status==200 && (o->peer=cJSON_Parse(json))){
+            o->job.deadline=gw_now_ms()+30000;o->job.charge=sizeof(*o)+2*strlen(json);
+            for(size_t j=0;j<MAX_CLIENTS;j++)if(plugin_waiter(&CL[j],o))CL[j].deadline=o->job.deadline;
+            if(!disk_submit(&o->job))return 1;
+        }
+        for(size_t j=0;j<MAX_CLIENTS;j++)if(plugin_waiter(&CL[j],o)){
+            if(status!=200)respond_json_str(&CL[j],status,json);
+            else respond_error(&CL[j],503,"无法保存插件对话，请重试");
+        }
+        plugin_open_destroy(&o->job);return 1;
+    }
+    return 0;
 }
 
 static void complete_rpc(client *c, int status, const char *json)
@@ -1128,7 +1219,7 @@ static int prepare_turn(http_io *io, const cJSON *req)
         if (!history || !devices || !apps) { cJSON_Delete(history); cJSON_Delete(devices); cJSON_Delete(apps); return 503; }
         cJSON_ArrayForEach(r, refs) {
             const char *kind = jstr_of(r, "kind");
-            cJSON_AddItemReferenceToArray(!strcmp(kind, "device") ? devices : !strcmp(kind, "app") ? apps : history, (cJSON *)r);
+            cJSON_AddItemReferenceToArray((!strcmp(kind, "device") || !strcmp(kind, "plugin")) ? devices : !strcmp(kind, "app") ? apps : history, (cJSON *)r);
         }
         if (cJSON_GetArraySize(history) && !(error = history_turn_context(io->id, history, &context))) cJSON_AddStringToObject(p, "historyContext", context);
         free(context); context = NULL;
@@ -1405,8 +1496,12 @@ static void io_complete(disk_job *job)
     } else if (io->op == IO_PLUGIN_THREAD) {
         if (cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(io->result, "thread")))
             respond_json(c, 200, io->result);
-        else
-            start_rpc(c, P_NEW, "thread/start", io->result);
+        else {
+            cJSON *pending=cJSON_DetachItemFromObjectCaseSensitive(io->result,"pendingPluginId");
+            if(cJSON_IsString(pending))start_plugin_rpc(c,pending->valuestring,io->result);
+            else start_rpc(c,P_NEW,"thread/start",io->result);
+            cJSON_Delete(pending);
+        }
     } else if (io->op == IO_PLUGIN_MCP && !cJSON_GetObjectItem(io->result, "id")) {
         respond_json_str(c, 202, "");
     } else if (io->op == IO_READ) {
@@ -1545,6 +1640,7 @@ static void bus_drain(void)
     while (m) {
         bus_message *next = m->next;
         if (m->cookie) {
+            if(plugin_open_reply(m->cookie,m->status,m->json)){free(m);m=next;continue;}
             if (m->cookie == turn_submission.cookie && turn_submission.rpc_deadline) {
                 cJSON *error = m->status == 200 ? NULL : cJSON_Parse(m->json);
                 if (m->status == 409 || cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(error, "turnRejected"))) {
@@ -1680,7 +1776,7 @@ static void route_get(client *c, int segn, char seg[5][URL_MAX], const char *qs)
         queue_io(c, IO_APPS, NULL, request, (size_t)n, 0); return;
     }
     if (segn == 2 && !strcmp(seg[0], "api") && !strcmp(seg[1], "plugins")) {
-        const char request[] = "{\"action\":\"list\"}";
+        const char request[] = "{\"action\":\"list\",\"view\":\"catalog\"}";
         queue_io(c, IO_PLUGIN, NULL, request, sizeof(request) - 1, 0); return;
     }
     if (segn >= 2 && !strcmp(seg[0], "api")) {

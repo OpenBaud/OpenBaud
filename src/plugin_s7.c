@@ -73,7 +73,7 @@ cJSON *plugin_s7_schema(void)
         "\"rack\":{\"type\":\"integer\",\"title\":\"机架号\",\"minimum\":0,\"maximum\":7,\"default\":0},"
         "\"slot\":{\"type\":\"integer\",\"title\":\"插槽号\",\"minimum\":0,\"maximum\":31,\"default\":1},"
         "\"localTsap\":{\"type\":\"integer\",\"title\":\"本地 TSAP（0 使用默认值）\",\"minimum\":0,\"maximum\":65535,\"default\":0,\"advanced\":true},"
-        "\"remoteTsap\":{\"type\":\"integer\",\"title\":\"远端 TSAP（0 按机架和插槽计算）\",\"minimum\":0,\"maximum\":65535,\"default\":0,\"advanced\":true},"
+        "\"remoteTsap\":{\"type\":\"integer\",\"title\":\"远端 TSAP（0 使用 S7 数据通信，按机架和插槽计算）\",\"minimum\":0,\"maximum\":65535,\"default\":0,\"advanced\":true},"
         "\"pollInterval\":{\"type\":\"number\",\"title\":\"采集周期（秒）\",\"minimum\":0.1,\"maximum\":3600,\"default\":10},"
         "\"timeoutMs\":{\"type\":\"integer\",\"title\":\"响应超时（毫秒）\",\"minimum\":500,\"maximum\":5000,\"default\":3000},"
         "\"channels\":{\"type\":\"object\",\"title\":\"连接设置\",\"required\":[\"device\"],\"properties\":{\"device\":{\"type\":\"object\",\"title\":\"网络\",\"required\":[\"transport\",\"host\",\"port\"],\"properties\":{"
@@ -224,7 +224,12 @@ plugin_s7 *plugin_s7_new(const cJSON *d,const cJSON *c,plugin_native_io io,void 
     pc_s7_point points[PC_S7_POINTS];int count=parse(d,points,s->error,sizeof(s->error));s->core=count?pc_s7_new(points,(size_t)count):NULL;
     if(!s->core) { free(s);return NULL; }
     s->io=io;s->owner=owner;s->trial=trial;s->poll_ms=(unsigned)(num(c,"pollInterval",10)*1000);s->timeout=(unsigned)num(c,"timeoutMs",3000);s->local_tsap=(unsigned)num(c,"localTsap",0);if(!s->local_tsap) s->local_tsap=0x0100;
-    s->remote_tsap=(unsigned)num(c,"remoteTsap",0);if(!s->remote_tsap) s->remote_tsap=0x0100|((unsigned)num(c,"rack",0)<<5)|(unsigned)num(c,"slot",1);
+    s->remote_tsap=(unsigned)num(c,"remoteTsap",0);
+    if(!s->remote_tsap) {
+        unsigned rack=(unsigned)num(c,"rack",0);
+        unsigned slot=(unsigned)num(c,"slot",1);
+        s->remote_tsap=0x0300|(rack<<5)|slot;
+    }
     for(int i=0;i<count;i++) { const cJSON *p=cJSON_GetArrayItem(get(d,"points"),i);snprintf(s->names[i],sizeof(s->names[i]),"%s",text(p,"name"));snprintf(s->units[i],sizeof(s->units[i]),"%s",text(p,"unit"));snprintf(s->devices[i],sizeof(s->devices[i]),"%s",text(p,"device")); }
     return s;
 }

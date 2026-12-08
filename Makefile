@@ -232,7 +232,7 @@ LB_HTTP_OBJ = $(PLUGIN_OBJ) src/httpd.o src/api_keys.o src/disk.o src/uploads.o 
 
 # Exercise card storage/dispatch ownership under sanitizers with the actual
 # HTTP fixture and independent loopback peers, without field device access.
-.build/cards-plugins.san.o: src/plugins.c src/plugin_cards.inc src/plugin_card_inputs.inc src/plugin_card_actions.inc src/plugin_sources.inc src/plugin_setup.inc
+.build/cards-plugins.san.o: src/plugins.c src/plugin_cards.inc src/plugin_card_inputs.inc src/plugin_card_actions.inc src/plugin_sources.inc src/plugin_setup.inc src/plugin_conversations.inc
 	mkdir -p .build
 	$(CC) $(CFLAGS) $(CPPFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -c -o $@ $<
 

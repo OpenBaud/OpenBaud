@@ -126,7 +126,12 @@ def main():
             stop()
             state_path = home / 'gateway/state.json'
             state = json.loads(state_path.read_text())
-            legacy = next(t for t in state['tasks'] if t['id'] == task['id'])
+            assert not state['tasks']
+            import hashlib
+            sidecar=home/'gateway/conversation-cards/plugin-setup'/(hashlib.sha256(b'context-thread').hexdigest()+'.json')
+            sidecar.unlink()
+            legacy=dict(task,answers=changed,threadId='context-thread')
+            state['schema']=1;state['tasks']=[legacy]
             legacy.pop('submission')
             state_path.write_text(json.dumps(state))
             Path(task['workspace'], 'task.json').write_text(json.dumps(legacy))
@@ -139,12 +144,18 @@ def main():
             print('PASS existing conversations recover retained task information without rewriting history or legacy state', flush=True)
 
             action('task.update', id=task['id'], phase='failed')
-            request('/api/library', {'action': 'delete', 'id': uploaded, 'confirm': True})
-            unavailable = request('/api/threads/context-thread/items')['items'][0]['pluginContext']['attachments'][0]
-            assert unavailable['id'] == uploaded and unavailable['name'] == 'protocol-reference.docx' and unavailable['unavailable']
-            assert 'path' not in unavailable
-            request('/api/uploads/' + uploaded, expected=404)
-            print('PASS deleted material retains its historical name and unavailable state without restoring bytes', flush=True)
+            request('/api/library', {'action': 'delete', 'id': uploaded, 'confirm': True}, expected=409)
+            assert request('/api/library',{'action':'detail','id':uploaded})['protected']
+            print('PASS historical references belong to the conversation after migration', flush=True)
+            stop()
+            start();stop();start()
+            page([initial])
+            restored=request('/api/threads/context-thread/items')
+            assert restored['pluginTask']['goal']==task['goal']
+            assert restored['items'][0]['pluginContext']['answers']==changed
+            assert not json.loads(state_path.read_text())['tasks']
+            assert not Path(task['workspace'],'task.json').exists()
+            print('PASS the transcript restores the original goal and confirmation after migration and a cold restart', flush=True)
         finally:
             stop()
 

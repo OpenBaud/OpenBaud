@@ -33,7 +33,7 @@ static void read_reply(plugin_s7 *s,owner *o,unsigned value,int segment)
 static void connect_s7(plugin_s7 *s,owner *o)
 {
     plugin_s7_event(s,4,NULL,0);plugin_s7_event(s,1,NULL,0);assert(o->size==22&&o->frame[5]==0xe0);plugin_s7_event(s,5,NULL,0);
-    const unsigned char cc[]={3,0,0,22,17,0xd0,0,1,0,2,0,0xc0,1,10,0xc1,2,1,0,0xc2,2,1,1};
+    const unsigned char cc[]={3,0,0,22,17,0xd0,0,1,0,2,0,0xc0,1,10,0xc1,2,1,0,0xc2,2,3,1};
     plugin_s7_event(s,2,cc,8);plugin_s7_event(s,2,cc+8,sizeof(cc)-8);assert(o->size==25&&o->frame[17]==0xf0);plugin_s7_event(s,5,NULL,0);
     unsigned char setup[]={3,0,0,27,2,0xf0,0x80,0x32,3,0,0,0,0,0,8,0,0,0,0,0xf0,0,0,1,0,1,0,240};setup[11]=o->frame[11];setup[12]=o->frame[12];plugin_s7_event(s,2,setup,sizeof(setup));assert(o->size==31&&o->frame[17]==4);
 }

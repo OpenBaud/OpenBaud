@@ -70,7 +70,7 @@ def main():
         delete(running,expected=409);request('/api/threads/'+tid+'/interrupt',{})
         deadline=time.monotonic()+3
         while request('/api/status')['conn']['state']!='ready':assert time.monotonic()<deadline;time.sleep(.02)
-        delete(running)
+        delete(running,expected=409);request('/api/threads/'+tid+'/delete',dict(confirm=True))
         print('PASS active build and real connector turns block task deletion; idle creation can be deleted without stopping device instances',flush=True)
 
         material=b'shared original document';ref=request('/api/uploads',dict(name='shared.txt',size=len(material),mime='text/plain'))['id']
@@ -80,27 +80,28 @@ def main():
         installed=action('native.prepare',taskId=installed['id'],definition={'points':[dict(key='temperature',name='Temperature',function=3,address=0,type='float32',byteOrder='ABCD')]})
         installed=action('task.activate',id=installed['id'],revision=installed['setup']['revision'],config=installed['setup']['config'],start=True)
         thread=bind(installed);workspace=Path(installed['workspace']);(workspace/'source.c').write_text('retained source');(workspace/'build').mkdir();(workspace/'build/temp.o').write_bytes(b'cache')
-        before=action('list');reads=meter.reads;deleted=delete(installed);after=action('list')
-        assert deleted['workspaceRetained'] and not deleted['cleanupPending']
+        before=action('list');reads=meter.reads;delete(installed,expected=409)
+        ownership=request('/api/library',dict(action='detail',id=ref))['references'];assert any(r['owner']==thread for r in ownership)
+        request('/api/threads/'+thread+'/delete',dict(confirm=True));after=action('list')
+        assert workspace.is_dir() and not (workspace/'task.json').exists()
         assert after['plugins']==before['plugins'] and after['instances']==before['instances']
         assert not any(t['id']==installed['id'] for t in after['tasks']) and not (workspace/'task.json').exists()
         assert (workspace/'source.c').read_text()=='retained source' and not (workspace/'build').exists()
-        assert request('/api/threads/'+thread+'/items')['pluginTask']['deleted'] is True
-        library=request('/api/library',dict(action='detail',id=ref));assert any(r['kind']=='thread' and r['owner']==thread for r in library['references'])
+        action('task.get',id=installed['id'],expected=404)
+        library=request('/api/library',dict(action='detail',id=ref));assert not any(r['kind']=='thread' and r['owner']==thread for r in library['references'])
         assert not any(r['kind']=='task' and r['owner']==installed['id'] for r in library['references'])
         deadline=time.monotonic()+5
         while meter.reads<=reads:assert time.monotonic()<deadline;time.sleep(.02)
         print('PASS installed plugin, device config and real loopback collection survive task deletion; history, shared document and referenced source remain while build cache and task metadata are removed',flush=True)
 
         stop();start();assert not any(t['id']==installed['id'] for t in action('list')['tasks'])
-        assert request('/api/threads/'+thread+'/items')['pluginTask']['deleted'] is True
+        action('task.get',id=installed['id'],expected=404)
         assert any(f['id']==ref for f in request('/api/library')['files'])
         action('instance.stop',id=installed['setup']['instanceId']);action('instance.remove',id=installed['setup']['instanceId']);action('uninstall',id=installed['plugin'])
         request('/api/threads',dict(pluginTaskId=running['id']),expected=404)
-        request('/api/threads/'+thread+'/delete',dict(confirm=True))
         action('refresh');assert not workspace.exists()
         assert any(f['id']==ref for f in request('/api/library')['files'])
-        print('PASS task deletion and history notice survive restart; workspace is reclaimed after its remaining conversation/plugin/device references are released and original library files remain',flush=True)
+        print('PASS deleted conversation stays deleted after restart; workspace is reclaimed after its remaining conversation/plugin/device references are released and original library files remain',flush=True)
 
         tasks=[create() for _ in range(64-len(action('list')['tasks']))]
         action('task.create',requestId='at-limit',protocol='custom',goal='Limit',expected=429)

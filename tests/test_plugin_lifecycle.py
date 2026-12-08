@@ -13,7 +13,7 @@ from test_plugin_creation import Api, port
 
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = """#!/usr/bin/python3
-import json, sys
+import json, os, sys
 from pathlib import Path
 
 registry = Path('registry.json')
@@ -25,7 +25,9 @@ if verb == 'list':
 name, market = sys.argv[3].split('@')
 if verb == 'add':
     manifest = json.loads((Path('plugins') / name / '.codex-plugin/plugin.json').read_text())
-    installed[name] = dict(name=name, marketplaceName=market, version=manifest['version'], enabled=True)
+    scratch = (Path(os.environ.get('CODEX_HOME','.')) / 'plugins/cache').is_symlink()
+    enabled = installed.get(name, {}).get('enabled', True) if scratch else True
+    installed[name] = dict(name=name, marketplaceName=market, version=manifest['version'], enabled=enabled)
 elif verb == 'remove':
     if Path('fail-remove').exists():
         sys.exit(1)
@@ -132,22 +134,20 @@ def main():
             print('PASS concurrent bindings retain the winner and repeated opens preserve protocol progress and questions', flush=True)
 
             index = root / 'state.json'
-            workspace = Path(task['workspace']) / 'task.json'
-            index_snapshot, workspace_snapshot = index.read_bytes(), workspace.read_bytes()
-            existing_workspaces = set((root / 'workspaces').iterdir())
-            blocker = root / 'state.json.tmp'
-            blocker.mkdir()
+            import hashlib
+            context=root/'conversation-cards/plugin-setup'/(hashlib.sha256(winner.encode()).hexdigest()+'.json')
+            index_snapshot,context_snapshot=index.read_bytes(),context.read_bytes()
+            blocker=context.with_suffix('.json.tmp');blocker.mkdir()
             try:
                 api.action('task.update', expected=503, id=task['id'], message='New progress')
-                api.action('task.create', expected=503, **{**submission, 'requestId':'new-after-failure'})
-                assert index.read_bytes() == index_snapshot and workspace.read_bytes() == workspace_snapshot
-                assert api.action('task.get', id=task['id']) == progressed
-                assert set((root / 'workspaces').iterdir()) == existing_workspaces
-                assert len(api.action('list')['tasks']) == 2
+                transient=api.action('task.create', **{**submission, 'requestId':'new-during-failure'})
+                assert index.read_bytes()==index_snapshot and context.read_bytes()==context_snapshot
+                assert not Path(transient['workspace'],'task.json').exists()
+                assert api.action('task.get', id=task['id'])==progressed and not api.action('list')['tasks']
             finally:
                 blocker.rmdir()
-            assert api.action('task.update', id=task['id'], message='New progress')['message'] == 'New progress'
-            print('PASS rejected registry writes roll back task creation and updates consistently', flush=True)
+            assert api.action('task.update',id=task['id'],message='New progress')['message']=='New progress'
+            print('PASS failed chat writes preserve the previous confirmation and independent submissions have no saved task',flush=True)
 
             plugin = 'lifecycle'
             first = dict(id=plugin, name='Lifecycle meter', version='1.0.0', protocol='modbus-tcp',
@@ -169,7 +169,7 @@ def main():
                             for path in ('gateway-plugin.json', '.codex-plugin/plugin.json')}
 
             second = dict(id=plugin, name='Lifecycle broker', version='2.0.0', protocol='mqtt-broker')
-            api.action('native.save', definition=second)
+            api.action('native.save', definition=second, baseHash=api.action('plugin.get',id=plugin)['baseHash'])
             mqtt = dict(transportSecurity='none', listenAddress='127.0.0.1', port=port(), maxConnections=16,
                         accounts=[dict(username='fixture', password='fixture-pass', clientPrefix='meter-',
                                        publishPrefix='local/', subscribePrefix='local/')])
@@ -212,7 +212,7 @@ def main():
             finally:
                 state.rmdir()
                 backup.rename(state)
-            api.action('native.save', definition={**second, 'version': '2.1.0'})
+            api.action('native.save', definition={**second, 'version': '2.1.0'}, baseHash=api.action('plugin.get',id=plugin)['baseHash'])
             wait_runtime(ident, 'running', '2.1.0')
             api.action('rollback', id=plugin)
             assert catalog('plugins', plugin)['version'] == '2.0.0'

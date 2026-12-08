@@ -155,12 +155,16 @@ with tempfile.TemporaryDirectory(prefix='gw-library-') as name:
         assert task['references'][0]['path'] == str(gateway.uploads / (alias + '.data'))
         assert not (Path(task['workspace']) / 'materials').exists()
         detail = gateway.action(action='detail', id=first)
-        assert detail['protected'] and detail['references'][0]['owner'] == task['id']
+        assert not detail.get('protected')
+        gateway.ok('/api/plugins',{'action':'task.update','id':task['id'],'threadId':'library-one'})
+        detail = gateway.action(action='detail', id=first)
+        assert detail['protected'] and detail['references'][0]['owner']=='library-one'
         assert gateway.request('/api/library', {'action': 'delete', 'id': first, 'confirm': True})[0] == 409
         assert gateway.request('/api/uploads/' + first + '/delete', {})[0] == 200
         assert gateway.ok('/api/uploads/' + alias + '/content') == b'device documentation\n'
         second_task = gateway.ok('/api/plugins', {'action': 'task.create', 'requestId': 'library-task-two',
                                                  'goal': 'Another device', 'attachments': [alias], 'protocol': 'custom'})
+        gateway.ok('/api/plugins',{'action':'task.update','id':second_task['id'],'threadId':'library-two'})
         assert len(gateway.action(action='detail', id=alias)['references']) == 2
         print('PASS plugin reuse without material copies, aggregate usage protection and stable alias paths after original ID removal', flush=True)
 
@@ -251,6 +255,7 @@ with tempfile.TemporaryDirectory(prefix='gw-library-') as name:
 with tempfile.TemporaryDirectory(prefix='gw-library-task-lifecycle-') as name:
     gateway = Gateway(Path(name))
     try:
+        gateway.close();gateway.env['FAKE_MODE']='plugin_context';gateway.start()
         original = gateway.upload('installed-device.txt', b'completed plugin creation reference')
         alias = gateway.upload('same-device.txt', b'completed plugin creation reference')
         task = gateway.ok('/api/plugins', {'action':'task.create', 'requestId':'completed-device',
@@ -260,43 +265,27 @@ with tempfile.TemporaryDirectory(prefix='gw-library-task-lifecycle-') as name:
         gateway.ok('/api/plugins', {'action':'native.prepare', 'taskId':task['id'], 'definition':definition})
         installed = gateway.ok('/api/plugins', {'action':'native.save', 'taskId':task['id'], 'definition':definition})
         assert gateway.ok('/api/plugins', {'action':'task.get', 'id':task['id']})['phase'] == 'installed'
-        detail = gateway.action(action='detail', id=original)
-        assert not detail.get('protected') and detail['references'][0]['blocking'] is False
-        other = gateway.ok('/api/plugins', {'action':'task.create', 'requestId':'shared-active-device',
-            'goal':'Another task', 'attachments':[alias]})
-        detail = gateway.action(action='detail', id=alias)
-        assert detail['protected'] and sorted(ref['blocking'] for ref in detail['references']) == [False, True]
-        assert gateway.request('/api/library', {'action':'delete', 'id':original, 'confirm':True})[0] == 409
-        gateway.ok('/api/plugins', {'action':'task.update', 'id':other['id'], 'phase':'failed'})
-        assert not gateway.action(action='detail', id=original).get('protected')
-        assert gateway.request('/api/library', {'action':'delete', 'id':original})[0] == 409
-        gateway.age(original); gateway.age(alias)
-        assert gateway.ok('/api/library')['storage']['expiredBytes'] == 0
-        assert gateway.action(action='cleanup', confirm=True)['removed'] == 0
-        assert gateway.ok('/api/uploads/'+original+'/content') == b'completed plugin creation reference'
-        gateway.close(); gateway.start()
-        detail = gateway.action(action='detail', id=original)
-        assert not detail.get('protected') and len(detail['references']) == 2
-        gateway.ok('/api/plugins', {'action':'task.update', 'id':task['id'], 'phase':'working'})
-        assert gateway.action(action='detail', id=alias)['protected']
-        assert gateway.request('/api/library', {'action':'delete', 'id':alias, 'confirm':True})[0] == 409
-        gateway.ok('/api/plugins', {'action':'task.update', 'id':task['id'], 'phase':'installed', 'plugin':definition['id']})
-        # A later conversation in the same task also holds the file while running.
-        gateway.ok('/api/plugins', {'action':'task.update', 'id':task['id'], 'threadId':'fixture'})
-        gateway.ok('/api/threads', {})
-        gateway.ok('/api/threads/fixture/turns', {'text':'approval-reconnect'})
-        assert gateway.action(action='detail', id=original)['protected']
-        assert gateway.request('/api/library', {'action':'delete', 'id':original, 'confirm':True})[0] == 409
-        gateway.close(); gateway.start()
-        gateway.action(action='delete', id=alias, confirm=True)
-        for ident in (original, alias):
-            assert gateway.request('/api/uploads/'+ident+'/content')[0] == 404
-        for owner in (task['id'], other['id']):
-            saved = gateway.ok('/api/plugins', {'action':'task.get', 'id':owner})
-            assert saved['references'][0]['deleted'] is True
-            assert json.loads(Path(saved['workspace'],'task.json').read_text())['references'][0]['deleted'] is True
-        gateway.ok('/api/plugins', {'action':'task.update', 'id':task['id'], 'phase':'working'})
-        gateway.close(); gateway.start()
+        assert not gateway.action(action='detail',id=original).get('protected')
+        first_chat=gateway.ok('/api/threads',{'pluginTaskId':task['id']})['thread']['id']
+        gateway.ok('/api/plugins',{'action':'task.update','id':task['id'],'threadId':first_chat})
+        other=gateway.ok('/api/plugins',{'action':'task.create','requestId':'shared-active-device','goal':'Another chat','attachments':[alias]})
+        second_chat=gateway.ok('/api/threads',{'pluginTaskId':other['id']})['thread']['id']
+        gateway.ok('/api/plugins',{'action':'task.update','id':other['id'],'threadId':second_chat,'phase':'failed'})
+        detail=gateway.action(action='detail',id=alias)
+        assert {r['owner'] for r in detail['references']}=={first_chat,second_chat} and detail['protected']
+        assert gateway.request('/api/library',{'action':'delete','id':original,'confirm':True})[0]==409
+        gateway.age(original);gateway.age(alias)
+        assert gateway.action(action='cleanup',confirm=True)['removed']==0
+        gateway.close();gateway.start()
+        gateway.ok('/api/threads/'+second_chat+'/delete',{'confirm':True})
+        assert gateway.action(action='detail',id=original)['protected']
+        gateway.ok('/api/threads/'+first_chat+'/delete',{'confirm':True})
+        assert not gateway.action(action='detail',id=original).get('protected')
+        gateway.action(action='delete',id=alias,confirm=True)
+        for ident in (original,alias):assert gateway.request('/api/uploads/'+ident+'/content')[0]==404
+        gateway.close();gateway.start()
+        for owner in (task['id'],other['id']):
+            assert gateway.request('/api/plugins',{'action':'task.get','id':owner})[0]==404
         assert not gateway.ok('/api/library')['migrationPending']
         assert gateway.ok('/api/library')['storage']['fileCount'] == 0
         listing = gateway.ok('/api/plugins')
@@ -305,8 +294,8 @@ with tempfile.TemporaryDirectory(prefix='gw-library-task-lifecycle-') as name:
         persisted = json.loads((gateway.plugins / 'state.json').read_text())
         assert next(item for item in persisted['plugins'] if item['id'] == definition['id'])['packageHash'] == installed['packageHash']
         assert (Path(installed['directory'])/'gateway-plugin.json').is_file()
-        print('PASS installed/failed task history permits confirmed deletion, shared active/reopened/running tasks block it and automatic cleanup preserves originals', flush=True)
-        print('PASS deleted task reference markers survive restart without reimport, catalog errors or installed package changes', flush=True)
+        print('PASS shared files remain protected across restart until both owning conversations are deleted', flush=True)
+        print('PASS deleted conversation references and original file IDs stay released while the installed package persists', flush=True)
     finally:
         gateway.close()
         gateway.log.close()
@@ -399,39 +388,40 @@ with tempfile.TemporaryDirectory(prefix='gw-library-legacy-') as name:
         assert gateway.action(action='cleanup-preview')['storage']['expiredBytes'] == 0
         assert gateway.action(action='cleanup', confirm=True)['removed'] == 0
         assert gateway.ok('/api/uploads/' + gateway.legacy_id + '/content') == b'old chat file'
-        task = gateway.ok('/api/plugins', {'action': 'task.get', 'id': gateway.legacy_task})
-        material = task['references'][0]
-        assert material['fileId'] and Path(material['path']).read_bytes() == b'legacy task document'
-        assert gateway.ok('/api/uploads/' + material['fileId'] + '/content') == b'legacy task document'
-        assert gateway.action(action='detail', id=material['fileId'])['references'][0]['owner'] == gateway.legacy_task
-        assert not gateway.action(action='detail', id=material['fileId']).get('protected')
-        assert hashlib.sha256(Path(material['path']).read_bytes()).hexdigest() == hashlib.sha256(b'legacy task document').hexdigest()
-        print('PASS legacy metadata permits confirmed library deletion while draft deletion and automatic cleanup stay guarded; original copies preserved', flush=True)
-        gateway.action(action='delete', id=material['fileId'], confirm=True)
-        assert Path(material['path']).read_bytes() == b'legacy task document'
+        assert gateway.request('/api/plugins',{'action':'task.get','id':gateway.legacy_task})[0]==404
+        material=next(f for f in gateway.ok('/api/library')['files'] if f['id']!=gateway.legacy_id)
+        source=gateway.plugins/'workspaces'/gateway.legacy_task/'materials'/('c'*32)
+        assert source.read_bytes()==b'legacy task document'
+        assert gateway.ok('/api/uploads/'+material['id']+'/content')==source.read_bytes()
+        detail=gateway.action(action='detail',id=material['id']);assert not detail['references'] and not detail.get('protected')
+        gateway.action(action='delete',id=material['id'],confirm=True)
+        assert source.read_bytes()==b'legacy task document'
         gateway.close(); gateway.start()
         library = gateway.ok('/api/library')
         assert not library['migrationPending'] and len(library['files']) == 1
-        assert gateway.ok('/api/plugins', {'action':'task.get', 'id':gateway.legacy_task})['references'][0]['deleted'] is True
+        assert gateway.request('/api/plugins',{'action':'task.get','id':gateway.legacy_task})[0]==404
         print('PASS confirmed deletion of imported completed-task material never resurrects the independent legacy copy', flush=True)
         alias = gateway.upload('legacy-alias.txt', b'old chat file')
         active = gateway.ok('/api/plugins', {'action':'task.create', 'requestId':'legacy-shared-active',
             'goal':'Private active task', 'attachments':[gateway.legacy_id]})
+        gateway.ok('/api/plugins',{'action':'task.update','id':active['id'],'threadId':'fixture'})
         detail = gateway.action(action='detail', id=alias)
         assert detail['legacyUsageUnknown'] and detail['protected'] and detail['copies'] == 2
         assert gateway.request('/api/library', {'action':'delete', 'id':alias, 'confirm':True})[0] == 409
         gateway.ok('/api/plugins', {'action':'task.update', 'id':active['id'], 'phase':'failed'})
+        assert gateway.action(action='detail',id=alias)['protected']
+        gateway.ok('/api/threads/fixture/delete',{'confirm':True})
         detail = gateway.action(action='detail', id=alias)
         assert detail['legacyUsageUnknown'] and not detail.get('protected')
         assert json.loads((gateway.uploads / (gateway.legacy_id+'.json')).read_text())['legacyProtected'] is True
         gateway.action(action='delete', id=alias, confirm=True)
         for ident in (gateway.legacy_id, alias):
             assert gateway.request('/api/uploads/'+ident+'/content')[0] == 404
-        assert gateway.ok('/api/plugins', {'action':'task.get', 'id':active['id']})['references'][0]['deleted'] is True
+        assert gateway.request('/api/plugins',{'action':'task.get','id':active['id']})[0]==404
         gateway.close(); gateway.start()
         library = gateway.ok('/api/library')
         assert not library['migrationPending'] and library['storage']['fileCount'] == 0 and library['storage']['invalidFiles'] == 0
-        assert Path(material['path']).read_bytes() == b'legacy task document'
+        assert source.read_bytes()==b'legacy task document'
         print('PASS active references on shared legacy aliases still block deletion; finished references, explicit legacy flags and restart do not recreate a lock', flush=True)
     finally:
         gateway.close()

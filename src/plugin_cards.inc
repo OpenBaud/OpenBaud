@@ -344,22 +344,42 @@ static int cards_execute(cJSON *card,const cJSON *req,cJSON **out)
     cJSON_Delete(result);cards_pending_refresh();if(cards_save(1)){text(op,"delivery","uncertain");text(op,"error","回执保存未确认，请核对设备实际状态；不会自动重发");}
     *out=cards_public(card,snapshot,0);cJSON_Delete(snapshot);return 0;
 }
+static void service_request_id(const char *thread,const char *turn,const char *key,char digest[65])
+{
+    char identity[256];snprintf(identity,sizeof(identity),"%s/%s/%s",thread,turn,key);
+    pf_hash(identity,strlen(identity),digest);
+}
+static int legacy_service_setup(const cJSON *task)
+{
+    const char *nonce=js(task,"requestId");
+    if(strlen(nonce)!=64||strspn(nonce,"0123456789abcdef")!=64||!cards_init())return 0;
+    const cJSON *card;
+    cJSON_ArrayForEach(card,field(cards_state,"cards"))if(!strcmp(js(card,"threadId"),js(task,"threadId"))){
+        char digest[65];service_request_id(js(card,"threadId"),js(card,"turnKey"),js(card,"key"),digest);
+        if(!strcmp(nonce,digest))return 1;
+    }
+    return 0;
+}
 static int cards_prepare_service(const cJSON *req,const char *thread,const char *turn,cJSON **out)
 {
     const char *protocol=js(req,"protocol");if(strcmp(protocol,"modbus-tcp-server")&&strcmp(protocol,"modbus-rtu-slave")&&strcmp(protocol,"opcua-server")&&strcmp(protocol,"mqtt-broker"))return error(out,400,"请选择有效的服务协议");
     if(!cards_id(js(req,"key"),64)||!cards_string(req,"goal",16000,1))return error(out,400,"请提供服务需求和稳定标识");
     cJSON *task=find("tasks",js(req,"taskId")),*result=NULL,*request=cJSON_CreateObject();int code=0;
     if(*js(req,"taskId")&&(!task||strcmp(js(task,"threadId"),thread)||strcmp(js(task,"protocol"),protocol))){cJSON_Delete(request);return error(out,404,"本会话中没有该服务任务");}
-    if(!task){
-        char identity[256],digest[65];snprintf(identity,sizeof(identity),"%s/%s/%s",thread,turn,js(req,"key"));pf_hash(identity,strlen(identity),digest);
-        text(request,"action","task.create");text(request,"requestId",digest);text(request,"protocol",protocol);text(request,"goal",js(req,"goal"));code=plugins_action(request,&result);
+    char task_id[65];
+    if (!task) {
+        char digest[65];service_request_id(thread,turn,js(req,"key"),digest);
+        text(request,"action","task.create");text(request,"requestId",digest);
+        text(request,"protocol",protocol);text(request,"goal",js(req,"goal"));flag(request,"conversationOnly",1);
+        code=plugins_action(request,&result);
         if(code){cJSON_Delete(request);*out=result;return code;}
-        task=find("tasks",js(result,"id"));cJSON_Delete(result);result=NULL;
-    }
-    char task_id[65];snprintf(task_id,sizeof(task_id),"%s",js(task,"id"));
-    if(!code&&task){
-        if(*js(task,"threadId")&&strcmp(js(task,"threadId"),thread))code=404;
-        else{cJSON_Delete(request);request=cJSON_CreateObject();text(request,"action","task.update");text(request,"id",task_id);text(request,"threadId",thread);code=plugins_action(request,&result);if(code){cJSON_Delete(request);*out=result;return code;}cJSON_Delete(result);result=NULL;task=find("tasks",task_id);}
+        snprintf(task_id,sizeof(task_id),"%s",js(result,"id"));
+        cJSON_Delete(result);result=NULL;
+    } else snprintf(task_id,sizeof(task_id),"%s",js(task,"id"));
+    if (!task || !*js(task,"threadId")) {
+        code=bind_conversation(task_id,thread,1,&result);
+        if(code){cJSON_Delete(request);*out=result;return code;}
+        cJSON_Delete(result);result=NULL;task=find("tasks",task_id);
     }
     if(!code&&task){
         cJSON_Delete(request);request=cJSON_CreateObject();text(request,"action","native.prepare");text(request,"taskId",task_id);put(request,"definition",cJSON_Duplicate(field(req,"definition"),1));if(field(req,"config"))put(request,"config",cJSON_Duplicate(field(req,"config"),1));code=plugins_action(request,&result);if(code){cJSON_Delete(request);*out=result;return code;}cJSON_Delete(result);result=NULL;task=find("tasks",task_id);

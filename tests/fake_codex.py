@@ -76,6 +76,7 @@ def receive(m):
     elif method == 'thread/start':
         tid = 'fixture'
         if mode == 'plugin_context':
+            delay = float(os.environ.get('FAKE_PLUGIN_START_DELAY',0))
             workspace = Path(p['cwd']).name
             plugin_thread_counts[workspace] = plugin_thread_counts.get(workspace, 0) + 1
             tid = 'plugin-' + workspace + ('-' + str(plugin_thread_counts[workspace]) if plugin_thread_counts[workspace] > 1 else '')

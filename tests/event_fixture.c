@@ -12,6 +12,7 @@
 int main(int argc, char **argv)
 {
     if (!getenv("GW_LANBRIDGE_ROOT")) setenv("GW_DISABLE_LANBRIDGE", "1", 1);
+    if (argc > 1 && !strcmp(argv[1], "--plugin")) return plugins_cli(argc - 2, argv + 2);
     if (argc != 4) return 2;
     const char *token = getenv("GW_TOKEN");
     snprintf(g_token, sizeof(g_token), "%s", token ? token : "");

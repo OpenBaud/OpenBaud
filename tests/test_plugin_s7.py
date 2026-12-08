@@ -133,6 +133,19 @@ def main():
         plc.fragment=1;plc.segment=True;start(d=definition(points));s=good();rows={p['key']:p for p in s['data']['channels']};assert [rows[k]['value'] for k in ('value','s','u32','f','b','bit','m','q','input')]==[42,-123,0x12345678,2.5,-2,False,14.5,False,99]
         assert s['data']['readBatches']==4 and s['data']['negotiatedPdu']==240 and any(p['count']==13 for p in plc.requests) and all(p['quality']=='good' and p['timestampMs']>0 for p in rows.values())
         passed('independent fragmented TPKT and coalesced COTP segments, negotiation, dense plans, signed/byte/bit/float types and timestamps')
+        assert plc.handshakes[-1] == dict(local=0x0100, remote=0x0301)
+        start('second', c=config(plc.port, localTsap=0, remoteTsap=0))
+        good('second')
+        assert plc.handshakes[-1] == dict(local=0x0100, remote=0x0301)
+        for instance in ('s7', 'second'):
+            timestamp = good(instance)['data']['channels'][0]['timestampMs']
+            rt.wait(instance, lambda s: s['data']['channels'][0]['timestampMs'] > timestamp)
+        rt.request('remove', id='second')
+        start('other-rack', c={**config(plc.port), 'rack': 2, 'slot': 3})
+        good('other-rack')
+        assert plc.handshakes[-1] == dict(local=0x0100, remote=0x0343)
+        rt.request('remove', id='other-rack')
+        passed('two clients poll with the same automatic data TSAP; non-default rack and slot select the requested CPU')
         before=len(plc.writes())
         for values in [[dict(key='input',value=1)],[dict(key='value',value=1),dict(key='u32',value=2)],[dict(key='value',value=1),dict(key='m',value=2)],[dict(key='value',value=1),dict(key='value',value=2)],[dict(key='value',value=1),dict(key='s',value=1e9)],[dict(key='bit',value=1),dict(key='q',value=0)]]:call(values,400)
         assert len(plc.writes())==before

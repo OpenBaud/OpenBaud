@@ -38,11 +38,11 @@ def main():
         catalog=api.action('list');assert len(catalog['instances'])==1 and not catalog['instances'][0]['enabled']
         print('PASS save-for-later installs and configures one stopped device; repeated or unacknowledged saves reuse its durable identity',flush=True)
 
-        renamed = api.action('task.activate', **(payload | dict(revision=saved['setup']['revision'], name='Renamed meter')))
+        renamed = api.action('task.activate', **dict(payload,revision=saved['setup']['revision'], name='Renamed meter'))
         assert renamed['setup']['name'] == 'Renamed meter' and renamed['setup']['revision'] != saved['setup']['revision']
         assert renamed['setup']['instanceId'] == ident and not renamed['setup']['enabled'] and meter.reads == 0
         assert api.action('list')['instances'][0]['name'] == 'Renamed meter'
-        api.action('task.activate', expected=409, **(payload | dict(revision=saved['setup']['revision'])))
+        api.action('task.activate', expected=409, **dict(payload,revision=saved['setup']['revision']))
         payload['name'] = 'Renamed meter'
         print('PASS name-only edits persist on the same stopped device and invalidate older edit revisions',flush=True)
 

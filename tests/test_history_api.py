@@ -121,7 +121,8 @@ def main():
         # A required history volume (docs/91 §9.2) that is not mounted: the directory below the mount
         # point is on the root partition, so nothing is written there; a malformed identity is refused too.
         history.mkdir()
-        for uuid,reason in (('0f0e0d0c-0b0a-0908-0706-050403020100','未挂载'),('not-a-uuid','无效')):
+        wrong_volume='未挂载' if history.stat().st_dev==Path('/').stat().st_dev else '身份不符'
+        for uuid,reason in (('0f0e0d0c-0b0a-0908-0706-050403020100',wrong_volume),('not-a-uuid','无效')):
             gw=Gateway(home,history);gw.env['GW_HISTORY_VOLUME_UUID']=uuid;status=gw.start(args.fixture)
             assert status['state']=='unavailable' and reason in status['error'] and 'volumeUuid' not in status and not any(history.iterdir()),status
             assert gw.get('/api/history/datasets',409)['code']=='unavailable';gw.stop()
@@ -213,7 +214,7 @@ def main():
 
         # A new unit is a new schema revision; the old revision keeps its data and id.
         points[0]['unit']='°F';definition['version']='1.0.1'
-        package=gw.action('native.save',definition=definition)
+        package=gw.action('native.save',definition=definition,baseHash=gw.action('plugin.get',id=definition['id'])['baseHash'])
         gw.action('instance.save',id=instance['id'],plugin=package['id'],name='1 号表（东）',enabled=True,config=config)
         def revised():
             rows=gw.get('/api/history/datasets/%s/series'%dataset['id'])['items']
@@ -290,13 +291,16 @@ def main():
         res=shown['resources'][0];assert res['kind']=='history' and res['datasetId']==dataset['id'] and res['seriesIds']==[by['count']['id']] and res['fromMs']==ref['fromMs'],res
         # Plugin devices as references (composer "+" -> 插件): the device as the gateway holds it now, next to history.
         dev=dict(kind='device',instanceId=instance['id'])
-        gw.post('/api/threads/history-thread/turns',dict(text='这台表现在怎么样',resources=[dev,ref]))
+        gw.post('/api/threads/history-thread/turns',dict(text='这台表现在怎么样',resources=[dev,ref,dict(kind='plugin',id=instance['plugin'])]))
         params=json.loads((home/'turn.json').read_text());dctx=params['deviceContext']
         assert dctx.startswith('[GW-AGENT plugin devices v1]\n') and len(dctx.encode())<=8192 and params['historyContext'].startswith('[GW-AGENT device history v1]\n'),params.keys()
         dv=json.loads(dctx.split('\n',1)[1]);d0=dv['devices'][0]
         assert dv['kind']=='plugin-devices' and 'gateway_plugins' in dv['note'] and d0['instanceId']==instance['id'] and d0['protocol']=='modbus-tcp',d0
         assert d0['phase']=='running' and d0['enabled'] and d0['pointCount']==2 and d0['recordsHistory'] is True and 'read_status' in d0['tools'] and d0['lastPacketMs']>0,d0
         pts={x['key']:x for x in d0['points']};assert set(pts)=={'temp','count'} and pts['temp']['unit']=='°F' and pts['count']['quality']=='good' and isinstance(pts['count']['value'],(int,float)),pts
+        assert d0['pluginId']==instance['plugin']==dv['plugins'][0]['pluginId']
+        gw.post('/api/threads/history-thread/turns',dict(text='Edit',resources=[dict(kind='plugin',id='missing-plugin')]),404)
+        gw.post('/api/threads/history-thread/turns',dict(text='Edit',resources=[dict(kind='plugin',id=instance['plugin'])]*2),400)
         gw.post('/api/threads/history-thread/turns',dict(text='',resources=[dev]))   # a device alone is a message
         assert 'historyContext' not in json.loads((home/'turn.json').read_text())
         assert gw.post('/api/threads/history-thread/turns',dict(text='x',resources=[dev,dev]),400)
@@ -305,8 +309,9 @@ def main():
         item={'type':'userMessage','id':'u2','turnId':'t2','content':[{'type':'text','text':'这台表现在怎么样'},{'type':'text','text':params['historyContext']},{'type':'text','text':dctx}]}
         (home/'items.json').write_text(json.dumps({'data':[{'item':item}]}))
         shown=gw.get('/api/threads/history-thread/items')['items'][0]
-        assert [x['text'] for x in shown['input']]==['这台表现在怎么样'] and [r['kind'] for r in shown['resources']]==['history','device'],shown
+        assert [x['text'] for x in shown['input']]==['这台表现在怎么样'] and [r['kind'] for r in shown['resources']]==['history','device','plugin'],shown
         assert shown['resources'][1]=={'kind':'device','instanceId':instance['id'],'name':d0['name'],'plugin':d0['plugin'],'pointCount':2},shown['resources'][1]
+        assert shown['resources'][2]==dict(kind='plugin',id=instance['plugin'],name=dv['plugins'][0]['name'],version=dv['plugins'][0]['version'])
         print('PASS conversation references: summary for the model, validation, read back as references; plugin devices with state, points and readings',flush=True)
 
         # History card block: query definition only, ids checked against the store.

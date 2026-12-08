@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=0.3.5-20261204")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.6-20261208")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -504,10 +504,11 @@ function historySpan(ref) {
   return format.format(ref.fromMs) + " – " + format.format(ref.toMs);
 }
 const resourceText = ref => ref.kind === "app" ? [ref.dir || "", Number.isFinite(ref.savedVersion) ? tr("已存版本 ") + ref.savedVersion : ""].filter(Boolean).join(" · ")
+  : ref.kind === "plugin" ? [tr("插件定义"),ref.version,ref.id].filter(Boolean).join(" · ")
   : ref.kind === "device" ? [ref.plugin !== ref.name ? ref.plugin : "", Number.isInteger(ref.pointCount) ? ref.pointCount + tr(" 个点位") : ""].filter(Boolean).join(" · ")
   : (Array.isArray(ref.seriesIds) ? ref.seriesIds.length : 0) + tr(" 个点位") + (historySpan(ref) ? " · " + historySpan(ref) : "");
-const resourceIcon = ref => ref.kind === "app" ? "apps" : ref.kind === "device" ? "plugins" : "history";
-const resourceName = ref => ref.name || tr(ref.kind === "app" ? "应用" : ref.kind === "device" ? "插件" : "历史数据");
+const resourceIcon = ref => ref.kind === "app" ? "apps" : ["plugin","device"].includes(ref.kind) ? "plugins" : "history";
+const resourceName = ref => ref.name || tr(ref.kind === "app" ? "应用" : ["plugin","device"].includes(ref.kind) ? "插件" : "历史数据");
 /* Gateway apps join the same references (docs/95 §7): at most 2 per message, 4 references in all. */
 function openAppReference(ref, trigger = null, linkHash = "") {
   const threadId = store.curThreadId;
@@ -527,17 +528,21 @@ function openHistoryReference(ref) {
 }
 /* Plugin devices join the same references (composer "+" -> 插件); together at most 4 per message. */
 function openDeviceReference(ref) {
-  void (async () => {store.closeLibrary?.(); store.closeHistory?.(); await (await loadPlugins())(); await store.showPluginInstance?.(ref.instanceId);})()
+  void (async () => {store.closeLibrary?.(); store.closeHistory?.(); await (await loadPlugins())(); if(ref.kind==="plugin")await store.showPluginPackage?.(ref.id);else await store.showPluginInstance?.(ref.instanceId);})()
     .catch(error => navigationFailure("插件加载失败", error));
 }
-function addHistoryReference(ref, leave = false) {
+function addHistoryReference(ref, leave = false, draft = "") {
   const list = currentResources();
-  if (list.length >= 4) return tr("每条消息最多附 4 份历史数据或插件。");
-  const same = r => ref.kind === "app" ? r.kind === "app" && r.id === ref.id
+  const same = r => ["app","plugin"].includes(ref.kind) ? r.kind === ref.kind && r.id === ref.id
     : ref.kind === "device" ? r.kind === "device" && r.instanceId === ref.instanceId
-    : r.kind !== "device" && r.kind !== "app" && r.datasetId === ref.datasetId && r.fromMs === ref.fromMs && r.toMs === ref.toMs && String(r.seriesIds) === String(ref.seriesIds);
+    : r.kind === "history" && r.datasetId === ref.datasetId && r.fromMs === ref.fromMs && r.toMs === ref.toMs && String(r.seriesIds) === String(ref.seriesIds);
+  if (list.length >= 4 && !list.some(same)) return tr("每条消息最多附 4 份历史数据或插件。");
   if (ref.kind === "app" && !list.some(same) && list.filter(r => r.kind === "app").length >= 2) return tr("每条消息最多附 2 个应用。");
   if (!list.some(same)) store.resources.set(store.curThreadId, [...list, ref]);
+  if (draft) {
+    elms.input.value = [elms.input.value, draft].filter(Boolean).join("\n");
+    elms.input.dispatchEvent(new Event("input", {bubbles:true}));
+  }
   if (leave) {store.closeHistory?.(); store.closePlugins?.(); store.closeApps?.();}
   renderAttachments();
   if (!elms.input.disabled) elms.input.focus();
@@ -1233,15 +1238,15 @@ function messageResources(body, resources) {
   if (!Array.isArray(resources) || !resources.length) return;
   const list = el("div", "message-files message-resources");
   for (const ref of resources.slice(0, 4)) {
-    const device = ref?.kind === "device", app = ref?.kind === "app";
-    if (!ref || typeof (app ? ref.id : device ? ref.instanceId : ref.datasetId) !== "string") continue;
+    const device = ref?.kind === "device", plugin = ref?.kind === "plugin", app = ref?.kind === "app";
+    if (!ref || typeof (app || plugin ? ref.id : device ? ref.instanceId : ref.datasetId) !== "string") continue;
     const button = el("button", "message-file history-file"), info = el("span", "attachment-detail");
     button.type = "button"; button.append(icon(resourceIcon(ref)));
     if (app) button.dataset.appRef = ref.id;
     info.append(el("span", "attachment-name", resourceName(ref)), el("span", "attachment-state", () => resourceText(ref)));
     button.append(info); button.title = ref.name || "";
-    uiAttr(button, "aria-label", () => tr(app ? "打开应用 " : device ? "在插件中打开 " : "在历史数据中打开 ") + (ref.name || ""));
-    button.onclick = () => app ? openAppReference(ref, button) : device ? openDeviceReference(ref) : openHistoryReference(ref);
+    uiAttr(button, "aria-label", () => tr(app ? "打开应用 " : device || plugin ? "在插件中打开 " : "在历史数据中打开 ") + (ref.name || ""));
+    button.onclick = () => app ? openAppReference(ref, button) : device || plugin ? openDeviceReference(ref) : openHistoryReference(ref);
     list.append(button);
   }
   body.append(list);
@@ -1847,7 +1852,7 @@ async function doSend(options) {
       const data = await post("/api/threads");
       threadId = data.thread?.id;
       if (!threadId) throw new Error("无法创建会话");
-      store.threads.unshift({ ...data.thread, title: text.slice(0, 70) || files[0]?.name || (resources[0] ? tr(resources[0].kind === "device" ? "插件 · " : "历史数据 · ") + resources[0].name : tr("新会话")) });
+      store.threads.unshift({ ...data.thread, title: text.slice(0, 70) || files[0]?.name || (resources[0] ? tr(["plugin","device"].includes(resources[0].kind) ? "插件 · " : "历史数据 · ") + resources[0].name : tr("新会话")) });
       view = getView(threadId);
       view.loaded = true;
       if (store.curThreadId === origin) selectThread(threadId);
@@ -1873,7 +1878,7 @@ async function doSend(options) {
     const result = await post(
       "/api/threads/" + encodeURIComponent(threadId) + "/turns",
       { text, timeZone: turnZone(), ...(files.length ? { attachments: files.map((f) => f.id) } : {}),
-        ...(resources.length ? { resources: resources.map((r) => r.kind === "app" ? { kind: "app", id: r.id } : r.kind === "device" ? { kind: "device", instanceId: r.instanceId }
+        ...(resources.length ? { resources: resources.map((r) => ["plugin","app"].includes(r.kind) ? { kind: r.kind, id: r.id } : r.kind === "device" ? { kind: "device", instanceId: r.instanceId }
           : { kind: "history", datasetId: r.datasetId, seriesIds: r.seriesIds, fromMs: r.fromMs, toMs: r.toMs }) } : {}) },
     );
     delete view.pluginSubmission;
@@ -2642,7 +2647,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "0.3.5-20261204"));
+    + "build " + (status.build || "0.3.6-20261208"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2764,7 +2769,7 @@ async function continueCardConversation(view,{id,requestId,message}) {
   }
 }
 async function loadCards() {
-  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.5-20261204").then(module=>{
+  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.6-20261208").then(module=>{
     const cards=module.init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
       const epoch=store.authEpoch;
       const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id})});
@@ -2794,38 +2799,45 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.5-20261204")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.6-20261208")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
-      addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
+      addReference:(ref, draft) => addHistoryReference(ref, true, draft), canReference:() => currentResources().length < 4, openAppCreation}));
   return pluginsModule;
 }
 async function syncPluginTask(view) {
   const epoch=store.authEpoch,task=view.pluginTask;
   if((view.cards||[]).some(card=>card.spec?.blocks?.some(block=>block.type==="service"&&block.taskId===task?.id))){view.pluginNode.hidden=true;return;}
   if(task?.deleted||store.deletedPluginTasks.has(task?.id)){view.pluginNode.hidden=false;view.pluginNode.replaceChildren(el("p","history-status",()=>tr("创建任务已删除，已安装插件、设备和采集仍保留。")));return;}
-  if(!task?.setup){view.pluginNode.hidden=true;return;}
+  if(!task?.id){view.pluginNode.hidden=true;return;}
   await loadPlugins();
-  if(epoch!==store.authEpoch||store.views.get(view.id)!==view||store.curThreadId!==view.id)return;
+  if(epoch!==store.authEpoch||store.views.get(view.id)!==view||store.curThreadId!==view.id||view.pluginTask!==task)return;
   try {await store.mountPluginTask?.(task,view.pluginNode);if(store.curThreadId===view.id)scrollBottom();}
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.pluginNode.hidden=false;view.pluginNode.replaceChildren(el("p","history-status",()=>tr("配置卡加载失败：")+tr(error.message)));}}
 }
 async function refreshPluginTaskView() {
   const view=store.views.get(store.curThreadId),epoch=store.authEpoch;
-  if(!view?.pluginTask?.id||view.pluginTask.deleted||view.pluginTaskRequest)return;
+  if(!view?.pluginTask?.id||view.pluginTask.deleted)return;
+  if(view.pluginTaskRequest){view.pluginTaskQueued=true;return;}
   view.pluginTaskRequest=true;
   try {
     const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id:view.pluginTask.id})});
     if(epoch!==store.authEpoch||store.views.get(view.id)!==view)return;
     view.pluginTask=task;await syncPluginTask(view);
   }catch(error){if(error.status===404&&epoch===store.authEpoch&&store.views.get(view.id)===view)forgetPluginTask(view.pluginTask.id);}
-  finally{view.pluginTaskRequest=false;}
+  finally{
+    view.pluginTaskRequest=false;
+    if(view.pluginTaskQueued){
+      view.pluginTaskQueued=false;
+      if(epoch===store.authEpoch&&store.views.get(store.curThreadId)===view)void refreshPluginTaskView();
+    }
+  }
 }
 async function loadLibrary() {
-  if (!libraryModule) libraryModule = import("/library.js?v=0.3.5-20261204")
+  if (!libraryModule) libraryModule = import("/library.js?v=0.3.6-20261208")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile,
       validFileId, uploadRequestId, openThread:selectThread, openAppCreation,
-      openTask:async id => {await (await loadPlugins())(); store.showPluginTask?.(id);}}));
+      openTask:async id => {await (await loadPlugins())(); await store.showPluginTask?.(id);}}));
   return libraryModule;
 }
 async function pickLibrary(options) {return (await loadLibrary()).pick(options);}
@@ -2833,9 +2845,9 @@ async function pickLibrary(options) {return (await loadLibrary()).pick(options);
  * Entering pushes a browser entry; leaving through other pages drops the hash. */
 let historyModule;
 async function loadHistoryPages() {
-  if (!historyModule) historyModule = import("/history.js?v=0.3.5-20261204")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.5-20261204",
-      addReference:ref => addHistoryReference(ref, true), canReference:() => currentResources().length < 4, openAppCreation}));
+  if (!historyModule) historyModule = import("/history.js?v=0.3.6-20261208")
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.6-20261208",
+      addReference:(ref, draft) => addHistoryReference(ref, true, draft), canReference:() => currentResources().length < 4, openAppCreation}));
   return historyModule;
 }
 async function historyTask(task) {
@@ -2852,7 +2864,10 @@ async function routeHash() {
     return;
   }
   const back = store.closeHistory?.();
-  if (back === "plugins") $("#btn-plugins").click();
+  if (back === "plugins") {
+    try {await (await loadPlugins())();}
+    catch (error) {navigationFailure("插件加载失败",error);}
+  }
   else if (back === "library") $("#btn-library").click();
 }
 async function openInstanceHistory(instanceId) {await historyTask(pages => pages.openInstance(instanceId));}
@@ -2880,7 +2895,7 @@ async function resolveAppThread(app) {
 }
 async function loadApps() {
   if (!appsModule) appsModule = import("/apps.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.5-20261204",
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.6-20261208",
       create: {start:startAppCreation, canStart:canStartAppCreation, files:appCreationFiles, addLibrary:addAppCreationLibraryFiles,
         addFiles:files => {
           if (!store.uploadLimits?.chunkBytes) return [tr("附件上传暂不可用")];
@@ -2950,7 +2965,7 @@ async function openAppCreation(source) {
  * only for conversations that have some; 403/404 (apps off, limited roles) leave the conversation as it is. */
 let appCardsModule;
 function loadAppCards() {
-  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.5-20261204")
+  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.6-20261208")
     .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", refresh:readAppCards, openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
     .catch(error => {appCardsModule = null; throw error;});
   return appCardsModule;
@@ -3014,14 +3029,14 @@ function restorePluginGoal(view, task) {
 async function openPluginConversation(task, message, bindThread) {
   let id = task.threadId;
   const binding = !id || task._pluginGoalPending;
-  const replacement = !!task.threadDeletedAt;
-  let viewOnly = !binding && !message, sharedTask, createdThread;
+  let viewOnly = !binding && !message, sharedTask, createdThread, boundSetup;
   let pluginContext = task.messageContext;
   if (!id) {
     const created = await post("/api/threads", {pluginTaskId:task.id,reuseBound:true});
     id = created.thread?.id;
     if (!id) throw new Error("无法创建会话");
     sharedTask = created.pluginTask;
+    boundSetup = created.boundPluginTask;
     if (!sharedTask) {
       createdThread = created.thread;
       getView(id).loaded = true;
@@ -3031,7 +3046,8 @@ async function openPluginConversation(task, message, bindThread) {
   }
   if (binding && !sharedTask) {
     try {
-      const bound = await bindThread(id);
+      const bound = boundSetup || await bindThread(id);
+      if(bound?.id===task.id)Object.assign(task,bound);
       pluginContext = bound?.messageContext || pluginContext;
     } catch (error) {
       if (error.code !== "task_thread_conflict" || !error.detail?.task?.threadId) throw error;
@@ -3049,12 +3065,12 @@ async function openPluginConversation(task, message, bindThread) {
     viewOnly = true;
   }
   task._pluginGoalPending = false;
-  const initialGoal = binding && !viewOnly && !replacement;
+  const initialGoal = binding && !viewOnly;
   const view = getView(id);
   const recoverGoal = viewOnly && canRestorePluginGoal(task);
   if (view.loading) throw new Error("会话正在加载，请稍后继续");
   if (!view.loaded || view.dirty || recoverGoal) await loadHistory(view);
-  if (!view.loaded) throw new Error("无法加载创建任务的会话，请重试");
+  if (!view.loaded) throw new Error("无法加载插件对话，请重试");
   if (!binding && !viewOnly) {
     const updated = await bindThread();
     pluginContext = updated?.messageContext || pluginContext;
@@ -3069,12 +3085,10 @@ async function openPluginConversation(task, message, bindThread) {
     return;
   }
   if (elms.input.value.trim()) {
-    taskNotice(id, () => tr("草稿已保留"), () => tr("创建任务已关联此会话，请先处理输入框中的草稿。"));
+    taskNotice(id, () => tr("草稿已保留"), () => tr("请先发送或清空输入框中的草稿，再继续配置插件。"));
     return;
   }
-  elms.input.value = message || (initialGoal ? task.goal : replacement
-    ? tr("请继续这个插件任务，沿用已保存的需求、配置和进度，保留已有插件和设备。先询问我需要调整什么。")
-    : tr("请继续这个插件创建任务。"));
+  elms.input.value = message || (initialGoal ? task.goal : tr("请继续配置这个插件。"));
   autosize(); syncInput(); await doSend(initialGoal ? {pluginContext} : undefined);
 }
 function forgetPluginTask(id) {
@@ -3087,7 +3101,7 @@ $("#btn-plugins").onclick = async () => {
   store.closeHistory?.();
   const button = $("#btn-plugins"); button.disabled = true;
   try {
-    await (await loadPlugins())();
+    await (await loadPlugins())({installed:true});
   } catch (error) {
     if (!$("#plugins-page")) pluginsModule = null;
     navigationFailure("插件加载失败", error);
@@ -3095,7 +3109,7 @@ $("#btn-plugins").onclick = async () => {
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=0.3.5-20261204")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.6-20261208")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();
@@ -3412,7 +3426,7 @@ $("#attach-plugin").onclick = async () => {
   const thread = store.curThreadId, auth = store.authEpoch;
   try {
     await loadPlugins();
-    const ref = await store.pickPluginDevice?.(currentResources().filter(r => r.kind === "device").map(r => r.instanceId));
+    const ref = await store.pickPluginDevice?.(currentResources().map(r => r.kind === "plugin" ? "plugin:"+r.id : r.instanceId).filter(Boolean), {target:"chat"});
     if (ref && thread === store.curThreadId && auth === store.authEpoch) {
       const error = addHistoryReference(ref);
       if (error) taskNotice(thread, () => tr("插件未添加"), () => error);

@@ -1,5 +1,5 @@
 """Agent-facing discovery -> draft -> explicit confirmation, isolated real I/O."""
-import contextlib,copy,json,socket,struct,subprocess,tempfile,time
+import contextlib,copy,hashlib,json,socket,struct,subprocess,tempfile,time
 from pathlib import Path
 from test_plugin_creation import Api,Meter,port
 from test_plugin_modbus_server import Client,receive,config as server_config
@@ -20,13 +20,14 @@ def main():
         draft=api.create('modbus-tcp',dict(points=points),cfg);source=api.save(draft,cfg)
         api.action('instance.start',id=source['id']);api.wait(source,lambda d:d.get('ok') and len(d['channels'])==2)
         state=(home/'gateway/state.json').read_bytes()
-        deadline=time.monotonic()+3
+        deadline=time.monotonic()+15
         while True:
             sources=api.action('variables',limit=1)
-            if sources['sources'][0]['running']:break
-            assert time.monotonic()<deadline,sources;time.sleep(.025)
+            first=api.action('variables',instanceId=source['id'],limit=1)
+            if sources['sources'][0]['running'] and first['points'][0]['hasValue']:break
+            assert time.monotonic()<deadline,(sources,first);time.sleep(.025)
         assert sources['sources'][0]['id']==source['id'] and sources['sources'][0]['pointCount']==2
-        first=api.action('variables',instanceId=source['id'],limit=1);second=api.action('variables',instanceId=source['id'],offset=first['nextOffset'],limit=1)
+        second=api.action('variables',instanceId=source['id'],offset=first['nextOffset'],limit=1)
         assert first['points'][0]['key']=='temperature' and first['points'][0]['name']=='Workshop temperature' and first['points'][0]['value']==25.5
         assert second['points'][0]['key']=='second' and second['nextOffset'] is None and first['total']==2
         assert (home/'gateway/state.json').read_bytes()==state
@@ -75,6 +76,7 @@ def main():
         print('PASS generated OPC UA node bindings provide actual collected values to a separate protocol client after one explicit confirmation',flush=True)
 
         invalid=api.action('task.create',protocol='modbus-tcp-server',requestId='invalid-binding',goal='Check source reference validation')
+        invalid=api.action('task.update',id=invalid['id'],threadId='invalid-bindings-review')
         for instance,key in [('unknown','temperature'),(source['id'],'unknown'),(invalid['id'],'temperature')]:
             bad=copy.deepcopy(tcp);bad['mappings'][0].update(sourceInstance=instance,sourceKey=key)
             api.action('native.prepare',taskId=invalid['id'],definition={},config=bad,expected=400)
@@ -83,16 +85,18 @@ def main():
 
         broker_cfg=dict(transportSecurity='none',listenAddress='127.0.0.1',port=port(),maxConnections=256,accounts=[dict(username='device',clientPrefix='service-',publishPrefix='workshop/',subscribePrefix='workshop/',allTopics=False)])
         broker=api.action('task.create',protocol='mqtt-broker',requestId='agent-mqtt-broker',goal='Workshop MQTT access with a private password entered only in the confirmation card')
+        broker=api.action('task.update',id=broker['id'],threadId='broker-review')
+        confirmation=home/'gateway/conversation-cards/plugin-setup'/(hashlib.sha256(b'broker-review').hexdigest()+'.json')
         broker=api.action('native.prepare',taskId=broker['id'],definition=dict(name='Workshop broker'),config=broker_cfg)
         assert broker['phase']=='needs_input' and broker['setup']['credentialsOnly'] and not broker['setup']['ready']
-        raw=Path(broker['workspace'],'task.json').read_text();assert 'validation-only-not-a-credential' not in raw and 'password' not in json.dumps(broker['nativeConfig'])
+        raw=confirmation.read_text();assert 'validation-only-not-a-credential' not in raw and 'password' not in json.dumps(broker['nativeConfig'])
         api.action('task.activate',id=broker['id'],revision=broker['setup']['revision'],config=broker_cfg,start=True,expected=400)
         secret='private-confirmation-password';confirmed=copy.deepcopy(broker_cfg);confirmed['accounts'][0]['password']=secret
         api.action('native.prepare',taskId=broker['id'],definition={},config=confirmed,expected=400)
         saved=api.action('task.activate',id=broker['id'],revision=broker['setup']['revision'],config=confirmed,start=True)
         api.packages.append(saved['plugin']);api.instances.append(saved['setup']['instanceId'])
         assert saved['setup']['ready'] and saved['setup']['config']['accounts'][0]['passwordSet'] and secret not in json.dumps(saved)
-        assert secret not in Path(broker['workspace'],'task.json').read_text()
+        assert secret not in confirmation.read_text()
         service=next(i for i in api.action('list')['instances'] if i['id']==saved['setup']['instanceId']);api.wait(service,lambda d:d.get('state')=='listening')
         def utf8(value):data=value.encode();return struct.pack('>H',len(data))+data
         payload=b'\x00\x04MQTT\x04\xc2\x00\x0a'+utf8('service-fixture')+utf8('device')+utf8(secret)

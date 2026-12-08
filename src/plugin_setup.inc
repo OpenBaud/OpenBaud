@@ -2,12 +2,16 @@
 static const cJSON *setup_definition(const cJSON *task)
 {
     const cJSON *pkg=find("plugins",js(task,"plugin"));
-    if(!strcmp(js(task,"phase"),"installed")&&cJSON_IsTrue(field(pkg,"installed")))return field(pkg,"manifest");
+    if(!strcmp(js(task,"phase"),"installed")){
+        if(cJSON_IsTrue(field(pkg,"installed")))return field(pkg,"manifest");
+        if(cJSON_IsTrue(field(task,"createOnly")))return NULL;
+    }
     return field(task,"nativeDraft");
 }
 static cJSON *setup_instance(const cJSON *task)
 {
     if(*js(task,"setupInstance"))return find("instances",js(task,"setupInstance"));
+    if(cJSON_IsTrue(field(task,"createOnly")))return NULL;
     cJSON *in,*found=NULL;
     cJSON_ArrayForEach(in,field(state,"instances"))if(*js(task,"plugin")&&!strcmp(js(in,"plugin"),js(task,"plugin"))) {
         if(found)return NULL;
@@ -67,6 +71,18 @@ static void setup_address(cJSON *channel,const char *address)
     if(port){char *end;long number=strtol(port,&end,10);if(!*port||*end||number<1||number>65535)return;put(channel,"port",cJSON_CreateNumber((double)number));}
     if(*host)text(channel,"host",host);
 }
+static double setup_poll_hint(const char *goal)
+{
+    const char *p=strstr(goal,"每");
+    if(p)p+=strlen("每");
+    else if((p=strstr(goal,"every ")))p+=6;
+    else return 0;
+    char *end;double seconds=strtod(p,&end);while(*end==' ')end++;
+    if(!strncmp(end,"毫秒",6))seconds/=1000;
+    else if(!strncmp(end,"分钟",6)||!strncmp(end,"minute",6))seconds*=60;
+    else if(strncmp(end,"秒",3)&&strncmp(end,"second",6))return 0;
+    return isfinite(seconds)&&seconds>=.1&&seconds<=3600?seconds:0;
+}
 static cJSON *setup_config(const cJSON *task,const cJSON *definition)
 {
     const cJSON *previous=field(task,"nativeConfig"),*answers=field(task,"answers");
@@ -105,14 +121,9 @@ static cJSON *setup_config(const cJSON *task,const cJSON *definition)
     }
     if(!field(previous,"endpointUrl")&&field(field(field(definition,"configSchema"),"properties"),"endpointUrl")&&*js(answers,"address"))text(config,"endpointUrl",js(answers,"address"));
     if(!field(previous,"pollInterval")&&field(config,"pollInterval")) {
-        const char *goal=js(task,"goal"),*p=strstr(goal,"每");int english=0;
-        if(p)p+=strlen("每");else {p=strstr(goal,"every ");if(p){p+=6;english=1;}}
-        if(p) {
-            char *end;double seconds=strtod(p,&end);while(*end==' ')end++;
-            if(!strncmp(end,"毫秒",6))seconds/=1000;else if(!strncmp(end,"分钟",6)||!strncmp(end,"minute",6))seconds*=60;
-            else if(strncmp(end,"秒",3)&&(!english||strncmp(end,"second",6)))seconds=0;
-            if(isfinite(seconds)&&seconds>=.1&&seconds<=3600)put(config,"pollInterval",cJSON_CreateNumber(seconds));
-        }
+        const cJSON *hint=field(task,"pollHint");
+        double seconds=hint?cJSON_GetNumberValue(hint):setup_poll_hint(js(task,"goal"));
+        if(seconds>0)put(config,"pollInterval",cJSON_CreateNumber(seconds));
     }
     return config;
 }
@@ -138,14 +149,46 @@ static void setup_revision(const cJSON *task,const cJSON *definition,const cJSON
     if (json) pf_hash(json,strlen(json),revision); else revision[0]=0;
     free(json);cJSON_Delete(value);
 }
+/* An upgrade applies a package to its existing fleet. Instance configuration
+ * has a separate owner and requires an explicitly selected instance. */
+static const cJSON *upgrade_target(const cJSON *task)
+{
+    if(cJSON_IsTrue(field(task,"createOnly")))return NULL;
+    const cJSON *draft=field(task,"nativeDraft");
+    const cJSON *pkg=find("plugins",js(draft,"id"));
+    if (field(task,"definitionBase")) return draft?draft:field(find("plugins",js(task,"plugin")),"manifest");
+    if (draft && cJSON_IsTrue(field(pkg,"installed")) && !*js(task,"plugin") &&
+        !*js(task,"setupInstance") && strcmp(js(task,"phase"),"installed")) return draft;
+    return NULL;
+}
+static cJSON *upgrade_setup(const cJSON *task,const cJSON *draft)
+{
+    const cJSON *pkg=find("plugins",js(draft,"id"));
+    char revision[65];
+    cJSON *snapshot=cJSON_CreateArray();
+    cJSON_AddItemToArray(snapshot,cJSON_Duplicate(draft,1));
+    cJSON_AddItemToArray(snapshot,cJSON_CreateString(js(pkg,"packageHash")));
+    char *json=cJSON_PrintUnformatted(snapshot);revision[0]=0;
+    if(json)pf_hash(json,strlen(json),revision);
+    free(json);cJSON_Delete(snapshot);
+    cJSON *setup=cJSON_CreateObject();
+    text(setup,"plugin",draft?js(draft,"id"):js(task,"plugin"));
+    text(setup,"version",*js(task,"definitionVersion")?js(task,"definitionVersion"):js(draft,"version"));
+    flag(setup,"definitionOnly",1);flag(setup,"ready",1);
+    text(setup,"revision",revision);text(setup,"name",*js(task,"definitionName")?js(task,"definitionName"):js(draft,"name"));
+    text(setup,"state",!strcmp(js(task,"phase"),"installed")?"updated":"review");
+    return setup;
+}
 static cJSON *task_setup(const cJSON *task)
 {
+    const cJSON *upgrade=upgrade_target(task);
+    if(upgrade||field(task,"definitionBase"))return upgrade_setup(task,upgrade);
     const cJSON *definition=setup_definition(task);if(!cJSON_IsObject(definition))return NULL;
     cJSON *config=setup_config(task,definition),*setup=cJSON_CreateObject();char why[192]="",revision[65];
     int ready=setup_valid(definition,config,why,sizeof(why));setup_revision(task,definition,config,revision);
     const cJSON *in=setup_instance(task);unsigned count=0;const cJSON *item;
     cJSON_ArrayForEach(item,field(state,"instances"))if(*js(task,"plugin")&&!strcmp(js(item,"plugin"),js(task,"plugin")))count++;
-    flag(setup,"ready",ready);flag(setup,"chooseInstance",!in&&count>1);text(setup,"revision",revision);
+    flag(setup,"ready",ready);flag(setup,"chooseInstance",!cJSON_IsTrue(field(task,"createOnly"))&&!in&&count>1);text(setup,"revision",revision);
     text(setup,"instanceId",js(in,"id"));text(setup,"name",*js(in,"name")?js(in,"name"):js(definition,"name"));
     flag(setup,"enabled",cJSON_IsTrue(field(in,"enabled")));text(setup,"error",js(task,"setupError"));
     text(setup,"state",!ready?"needs_input":in?(cJSON_IsTrue(field(in,"enabled"))?"active":"saved"):"review");
@@ -157,6 +200,34 @@ static int task_activate(cJSON *task,const cJSON *req,cJSON **out)
 {
     if(field(task,"operation"))return error(out,409,"请等待当前构建或测试完成");
     if(!strcmp(js(task,"phase"),"working"))return error(out,409,"正在生成配置，请等待完成");
+    const cJSON *upgrade=upgrade_target(task);
+    if (!upgrade && field(task,"definitionBase"))return error(out,409,"目标插件已卸载，请重新选择插件");
+    if (upgrade) {
+        const cJSON *pkg=find("plugins",js(upgrade,"id"));
+        if (!strcmp(js(task,"phase"),"installed")) {
+            if(field(task,"unsaved")&&task_save(task))return error(out,503,"无法保存对话配置");
+            *out=task_response(task);return 0;
+        }
+        cJSON *setup=upgrade_setup(task,upgrade);
+        if(cJSON_IsTrue(field(pkg,"installed")) && cJSON_Compare(upgrade,field(pkg,"manifest"),1)){
+            cJSON_Delete(setup);
+            if(task_phase(task,"installed","插件已更新",js(pkg,"id")))return error(out,503,"无法保存对话配置");
+            *out=task_response(task);return 0;
+        }
+        int stale=strcmp(js(req,"revision"),js(setup,"revision")) ||
+            !cJSON_IsTrue(field(pkg,"installed")) ||
+            (field(task,"definitionBase") && strcmp(js(task,"definitionBase"),js(pkg,"packageHash")));
+        cJSON_Delete(setup);
+        if(stale)return error(out,409,"目标插件已更新，请重新生成确认卡");
+        cJSON *install=cJSON_CreateObject(),*saved=NULL;
+        text(install,"action","native.save");text(install,"taskId",js(task,"id"));
+        text(install,"baseHash",js(pkg,"packageHash"));
+        put(install,"definition",cJSON_Duplicate(upgrade,1));
+        if(!field(task,"definitionBase"))text(task,"definitionBase",js(pkg,"packageHash"));
+        int code=plugins_action(install,&saved);cJSON_Delete(install);
+        if(code){*out=saved;return code;}
+        cJSON_Delete(saved);*out=task_response(task);return 0;
+    }
     const cJSON *definition=setup_definition(task);if(!definition)return error(out,409,"请先完成插件配置生成或安装");
     cJSON *old=setup_instance(task),*current=setup_config(task,definition),*config=cJSON_Duplicate(field(req,"config"),1);
     if((old&&strcmp(js(old,"plugin"),js(task,"plugin")))||(!old&&cJSON_GetArraySize(field(state,"instances"))>=(int)plugin_instance_limit())) {

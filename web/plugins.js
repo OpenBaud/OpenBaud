@@ -88,10 +88,22 @@ export function init(ctx) {
   const instanceCreateId=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),n=>n.toString(16).padStart(2,"0")).join("");
   const isService=protocol=>protocol==="mqtt-broker"||protocol==="opcua-server"||isModbusService(protocol);
   const request = body => api("/api/plugins", {method:"POST", headers:{"Content-Type":"application/json", "X-GW-Setup":"1"}, body:JSON.stringify(body)});
-  let data = emptyData(), selected = "installed", view = {kind:"catalog"};
+  let data = emptyData(), view = {kind:"catalog"};
   let styled, loading, refreshTimer, serial = 0, signature = "", activeMenu, createDraft, detailSignature = "";
-  const queries = {installed:"", tasks:""}, answers = new Map(), runtimeNodes = new Map(), pendingStarts = new Map(), openingTasks = new Map();
-  const taskCards=new Map();let pollTimer;
+  const answers = new Map(), runtimeNodes = new Map(), pendingStarts = new Map(), openingTasks = new Map();
+  const taskCards=new Map(), conversationTasks=new Map();let pollTimer;
+  function currentSetup(id) {return data.tasks.find(task=>task.id===id)||conversationTasks.get(id);}
+  async function refreshSetup(id) {
+    const previous=conversationTasks.get(id),epoch=store.authEpoch;
+    if(!previous||data.tasks.some(task=>task.id===id))return;
+    try {
+      const task=await request({action:"task.get",id});
+      if(epoch===store.authEpoch&&conversationTasks.get(id)===previous)conversationTasks.set(id,task);
+    }catch(error){
+      if(error.status===404&&epoch===store.authEpoch&&conversationTasks.get(id)===previous)store.forgetPluginTask(id);
+      else throw error;
+    }
+  }
   let catalogRows = [], returnRow = "", catalogScroll = 0, catalogLoaded = false;
   const createDraftKey = "gw-plugin-create-v1";
   function clearCreateDraft() {try {sessionStorage.removeItem(createDraftKey);} catch {}}
@@ -139,26 +151,18 @@ export function init(ctx) {
   const page = el("section", "plugins-page"); page.id = "plugins-page"; page.hidden = true; page.tabIndex = -1;
   uiAttr(page, "aria-label", "插件"); elms.main.append(page);
   const toolbar = el("div", "pl-toolbar"); toolbar.hidden = true; $("#topbar").append(toolbar);
-  const nav = el("div", "pl-tabs"); nav.setAttribute("role", "tablist"); uiAttr(nav, "aria-label", "插件视图");
-  const tabs = new Map();
-  for (const [key, title] of [["installed", "已安装"], ["tasks", "创建任务"]]) {
-    const tab = button(title, () => switchTab(key)); tab.id = "pl-tab-"+key; tab.setAttribute("role", "tab");
-    tab.setAttribute("aria-controls", "pl-catalog"); tabs.set(key, tab); nav.append(tab);
-  }
-  nav.onkeydown = event => {
-    const index = ["installed", "tasks"].indexOf(selected);
-    const next = {ArrowLeft:1-index, ArrowRight:1-index, Home:0, End:1}[event.key];
-    if (next === undefined) return;
-    event.preventDefault(); switchTab(["installed", "tasks"][next]); tabs.get(selected).focus();
-  };
+  const catalogLabel = label("span", "", "已安装");
+  catalogLabel.id = "pl-catalog-label";
+  const nav = el("div","pl-catalog-context");nav.append(catalogLabel);
   const crumbs = el("nav", "pl-crumbs"); uiAttr(crumbs, "aria-label", "插件导航"); crumbs.hidden = true;
-  const addMenu = menu("添加插件", "plus", [["创建插件", showCreate, "new"], ["导入插件", showImport, "file"]], true);
-  addMenu.id = "pl-add";
+  const add = button("添加插件", showCreate, true), importPlugin = button("导入插件", showImport);
+  add.id = "pl-add"; add.prepend(icon("plus")); importPlugin.id = "pl-import";
   toolbar.append(crumbs);
   const feedback = el("div", "pl-feedback pl-page-feedback"); feedback.setAttribute("role", "status"); feedback.hidden = true;
   const catalog = el("div", "pl-catalog");
   const header = el("div", "pl-header"), heading = label("h1", "", "插件");
-  header.append(heading, addMenu);
+  const catalogActions=el("div","pl-actions");catalogActions.append(importPlugin,add);
+  header.append(heading,catalogActions);
   const searchBar = el("div", "pl-search-bar"), searchBox = el("div", "pl-search"), search = input("search");
   search.id = "pl-search"; search.maxLength = 200; search.autocomplete = "off";
   const clearSearch = iconButton("清空搜索", "close", () => {search.value = ""; filterRows(); search.focus();}); clearSearch.hidden = true;
@@ -188,11 +192,11 @@ export function init(ctx) {
   const refreshButton = iconButton("刷新", "retry", event => run(event.currentTarget, async () => {await request({action:"refresh"}); await refresh(true);}));
   searchBar.append(searchBox, filterToggle, refreshButton);
   const controls = el("div", "pl-catalog-controls"); controls.append(nav, searchBar);
-  const panel = el("section", "pl-catalog-panel"); panel.id = "pl-catalog"; panel.setAttribute("role", "tabpanel");
+  const panel = el("section", "pl-catalog-panel"); panel.id = "pl-catalog"; panel.setAttribute("aria-labelledby", catalogLabel.id);
   const columns = el("div", "pl-columns"); columns.setAttribute("aria-hidden", "true");
   const nameColumn = label("span", "", "插件名称"), instancesColumn = label("span", "", "实例");
   columns.append(nameColumn, instancesColumn, label("span", "", "状态"));
-  const count = el("span", "pl-count");
+  const count = el("span", "pl-count");nav.append(count);
   const results = el("span", "sr-only"); results.setAttribute("role", "status");
   const list = el("ul", "pl-list"); list.id = "pl-list"; list.setAttribute("role", "list");
   const empty = el("div", "pl-empty"); empty.hidden = true;
@@ -213,7 +217,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.5-20261204";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.6-20261208";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -276,21 +280,16 @@ export function init(ctx) {
     clearTimeout(runtimeTimer); runtimeTimer = null; pendingRuntime.clear();
     $("#btn-plugins").focus({preventScroll:true});
   }
-  function switchTab(key, restore = false) {
-    closeMenu(); selected = key; view = {kind:"catalog"}; note("");
+  function showCatalog(restore = false) {
+    closeMenu();
+    if (createDraft && editor.contains(createDraft)) draftCache.append(createDraft);
+    editor.replaceChildren();
+    view = {kind:"catalog"}; note("");
     catalog.insertBefore(feedback, controls);
     editor.hidden = true; catalog.hidden = header.hidden = false; crumbs.hidden = true;
-    filterToggle.hidden = key !== "installed";
-    filters.hidden = filterToggle.hidden || filterToggle.getAttribute("aria-expanded") !== "true";
-    for (const [id, tab] of tabs) {tab.setAttribute("aria-selected", String(id === key)); tab.tabIndex = id === key ? 0 : -1;}
-    tabs.get(key).append(count);
-    panel.setAttribute("aria-labelledby", "pl-tab-"+key);
-    catalog.classList.toggle("pl-show-tasks", key === "tasks");
-    uiText(nameColumn, () => tr(key === "installed" ? "插件名称" : "创建任务"));
-    instancesColumn.hidden = key === "tasks";
-    uiAttr(search, "placeholder", key === "installed" ? "搜索插件" : "搜索创建任务");
-    uiAttr(search, "aria-label", key === "installed" ? "搜索插件" : "搜索创建任务");
-    search.value = queries[key]; render(true); page.scrollTop = restore ? catalogScroll : 0;
+    filters.hidden = filterToggle.getAttribute("aria-expanded") !== "true";
+    uiAttr(search,"placeholder","搜索插件");uiAttr(search,"aria-label","搜索插件");
+    render(true);page.scrollTop = restore ? catalogScroll : 0;
     if (restore) (catalogRows.find(row => row.id === returnRow && !row.node.hidden)?.node || search).focus({preventScroll:true});
   }
   function section(title, nextView, parent) {
@@ -302,7 +301,7 @@ export function init(ctx) {
     if (createDraft && editor.contains(createDraft)) draftCache.append(createDraft);
     editor.replaceChildren(feedback); editor.className = "pl-editor"; editor.hidden = false;
     catalog.hidden = header.hidden = true; crumbs.hidden = false;
-    crumbs.replaceChildren(button(selected === "installed" ? "插件" : "创建任务", () => switchTab(selected, true)), icon("chevron"));
+    crumbs.replaceChildren(button("插件", () => showCatalog(true)), icon("chevron"));
     if (parent) {crumbs.append(button(parent.name || parent.id, () => showPackage(parent.id, parentPanel)), icon("chevron"));}
     const current = label("span", "pl-crumb-current", title); current.setAttribute("aria-current", "page"); crumbs.append(current);
     page.scrollTop = 0; editor.tabIndex = -1; editor.focus({preventScroll:true}); return editor;
@@ -342,9 +341,9 @@ export function init(ctx) {
     protocolFilter.value = ""; issuesOnly.setAttribute("aria-pressed", "false"); filterRows();
   }
   function filterRows() {
-    const query = search.value.trim().toLocaleLowerCase(); queries[selected] = search.value; clearSearch.hidden = !search.value;
-    const protocol = selected === "installed" ? protocolFilter.value : "";
-    const abnormal = selected === "installed" && issuesOnly.getAttribute("aria-pressed") === "true";
+    const query = search.value.trim().toLocaleLowerCase(); clearSearch.hidden = !search.value;
+    const protocol = protocolFilter.value;
+    const abnormal = issuesOnly.getAttribute("aria-pressed") === "true";
     const activeFilters = Number(!!protocol) + Number(abnormal);
     if (filterCount.textContent !== String(activeFilters)) filterCount.textContent = String(activeFilters);
     filterCount.hidden = !activeFilters;
@@ -368,12 +367,12 @@ export function init(ctx) {
     if (results.textContent !== resultText) results.textContent = resultText;
     columns.hidden = list.hidden = !matches;
     empty.hidden = matches > 0;
-    const mode = protocol || abnormal ? "filtered" : query ? "search" : selected;
+    const mode = protocol || abnormal ? "filtered" : query ? "search" : "installed";
     if (matches || empty.dataset.mode === mode) return;
     empty.dataset.mode = mode;
     const narrowed = mode === "filtered" || mode === "search";
     empty.replaceChildren(glyph(narrowed ? "search" : "plugins", true),
-      label("h2", "", narrowed ? "没有匹配的结果" : selected === "installed" ? "还没有安装插件" : "还没有创建任务"));
+      label("h2", "", narrowed ? "没有匹配的结果" : "还没有安装插件"));
     if (mode === "filtered") empty.append(button("清除筛选", () => {
       resetFilters(); (filters.hidden ? filterToggle : protocolFilter).focus();
     }));
@@ -437,12 +436,12 @@ export function init(ctx) {
       return;
     }
     if (view.kind !== "catalog") return;
-    const next = JSON.stringify(selected === "tasks" ? data.tasks : data.plugins);
-    if (!force && signature === next) {if (selected === "installed") updateCatalogCounts(); return;}
+    const next = JSON.stringify(data.plugins);
+    if (!force && signature === next) {updateCatalogCounts(); return;}
     if (activeMenu && list.contains(activeMenu.wrap)) closeMenu();
     signature = next; list.replaceChildren(); runtimeNodes.clear(); catalogRows = [];
-    const items = selected === "tasks" ? [...data.tasks].reverse() : data.plugins.filter(p => p.installed);
-    if (selected === "installed") {
+    const items = data.plugins.filter(p => p.installed);
+    {
       const value = protocolFilter.value;
       const protocols = [...new Set(items.map(item => item.protocol || "custom"))];
       protocols.sort((a, b) => protocolName(a).localeCompare(protocolName(b), uiLocale()));
@@ -454,40 +453,28 @@ export function init(ctx) {
       protocolFilter.value = protocols.includes(value) ? value : "";
     }
     for (const item of items) {
-      const task = selected === "tasks", title = task ? item.goal : item.name || item.id;
-      const description = (task ? item.message : item.description) || "";
-      const container = el("li", task ? "pl-task-item" : "pl-catalog-item");
-      const row = el("button", "pl-row"); row.type = "button";
-      row.onclick = () => task ? showTask(item.id) : showPackage(item.id);
-      const name = el("span", "pl-row-title", title);
-      const protocol = task ? "" : item.protocol || "custom";
-      container.append(row);
-      const entry = {id:item.id, node:row, container, protocol, enabled:item.enabled, issues:0,
-        text:() => [title, description, item.id, task ? tr(phases[item.phase] || "已保存") : protocolName(protocol), protocol].join(" ").toLocaleLowerCase()};
-      if (task) {
-        const copy = el("span", "pl-row-text"); copy.append(name);
-        if (description) copy.append(el("span", "pl-row-description", description));
-        const status = label("span", "pl-status", phases[item.phase] || "已保存");
-        status.dataset.tone = item.phase === "failed" ? "error" : ["needs_input","review"].includes(item.phase) ? "warning" : "neutral";
-        row.append(glyph("new"), copy, status, icon("chevron"));
-      } else {
-        const overview = el("span", "pl-row-overview");
-        const devices = el("span", "pl-row-count"), badge = el("span", "pl-status"), runtime = el("span", "pl-row-runtime");
-        runtime.append(devices, badge);
-        overview.append(label("span", "pl-row-protocol", () => protocolName(protocol)), runtime);
-        row.append(protocolGlyph(protocol), name, overview, label("span", "sr-only", isService(protocol) ? "查看服务" : "查看设备"));
-        const actions = menu("更多操作", "more", [["插件信息", () => showPackage(item.id, "info")], ["卸载", () => confirmPackage(item, "uninstall")]]);
-        uiAttr(actions.firstChild, "aria-label", () => fill("{name}的更多操作", {name:title}));
-        container.append(actions); Object.assign(entry, {devices, badge});
-      }
+      const title=item.name||item.id,protocol=item.protocol||"custom";
+      const container=el("li","pl-catalog-item"),row=el("button","pl-row");
+      row.type="button";row.onclick=()=>showPackage(item.id);container.append(row);
+      const name=el("span","pl-row-title",title);
+      const entry={id:item.id,node:row,container,protocol,enabled:item.enabled,issues:0,
+        text:()=>[title,item.description||"",item.id,protocolName(protocol),protocol].join(" ").toLocaleLowerCase()};
+      const overview = el("span", "pl-row-overview");
+      const devices = el("span", "pl-row-count"), badge = el("span", "pl-status"), runtime = el("span", "pl-row-runtime");
+      runtime.append(devices, badge);
+      overview.append(label("span", "pl-row-protocol", () => protocolName(protocol)), runtime);
+      row.append(protocolGlyph(protocol), name, overview, label("span", "sr-only", isService(protocol) ? "查看服务" : "查看设备"));
+      const actions = menu("更多操作", "more", [["插件信息", () => showPackage(item.id, "info")], ["添加到对话",()=>attachPackage(item)], ["卸载", () => confirmPackage(item, "uninstall")]]);
+      uiAttr(actions.firstChild, "aria-label", () => fill("{name}的更多操作", {name:title}));
+      container.append(actions); Object.assign(entry, {devices, badge});
       list.append(entry.container); catalogRows.push(entry);
     }
-    if (selected === "installed") updateCatalogCounts(); else filterRows();
+    updateCatalogCounts();
   }
   function detailVersion() {
     return JSON.stringify(view.kind === "package"
       ? [data.plugins.find(p => p.id === view.id), data.instances.filter(i => i.plugin === view.id)]
-      : data.tasks.find(t => t.id === view.id));
+      : currentSetup(view.id));
   }
   function isPlcClient(protocol) { return protocol==="melsec-mc"||protocol==="siemens-s7"; }
   // Devices whose readings can be recorded as history: polled acquisition, and MQTT with message points.
@@ -726,13 +713,18 @@ export function init(ctx) {
     }));
     row.append(title, detail, controls, disclosure); return row;
   }
+  const packageRef=pkg=>({kind:"plugin",id:pkg.id,name:pkg.name||pkg.id,version:pkg.version});
+  function attachPackage(pkg, draft="") {
+    const error=addReference(packageRef(pkg),draft);
+    if(error)note(error,true);
+  }
   const deviceRef=(instance,pkg)=>({kind:"device",instanceId:instance.id,name:instance.name||pkg?.name||instance.id,plugin:pkg?.name||pkg?.id||"",
     pointCount:(Array.isArray(pkg?.points)&&pkg.points.length?pkg.points:Array.isArray(instance.config?.mappings)?instance.config.mappings:[]).length});
   let libraryStyled=null;
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.5-20261204";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.6-20261208";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });
@@ -747,7 +739,8 @@ export function init(ctx) {
     await Promise.all([ensureStyles(), libraryStyles()]);
     await refresh();
     return new Promise(resolve=>{
-      const focus=document.activeElement,dialog=el("dialog","lib-dialog lib-picker pl-pick"),heading=label("h2","",options.title||"选择插件设备");
+      const chat=options.target==="chat";
+      const focus=document.activeElement,dialog=el("dialog","lib-dialog lib-picker pl-pick"),heading=label("h2","",options.title||(chat?"选择插件或设备":"选择插件设备"));
       heading.id="plugin-pick-title";dialog.setAttribute("aria-labelledby",heading.id);
       const finish=value=>{dialog.close();dialog.remove();if(focus?.isConnected)focus.focus();resolve(value);};
       const header=el("header","lib-dialog-header");header.append(heading,iconButton("关闭","close",()=>finish(null)));
@@ -755,32 +748,37 @@ export function init(ctx) {
       search.type="search";search.maxLength=120;search.autocomplete="off";uiAttr(search,"placeholder","搜索设备或插件");uiAttr(search,"aria-label","搜索设备或插件");
       box.append(icon("search"),search);tools.append(box);bar.append(tools);
       const list=el("div","lib-list lib-select-list"),line=el("p","lib-list-status lib-muted");line.setAttribute("role","status");
-      const hint=label("p","pl-field-help pl-pick-hint",options.hint||(options.target==="app"?"将所选设备的点位和读数作为创建应用的参考。":"加入后，模型会拿到这台设备当前的状态、点位和读数，并按你说的去读取或操作它；写入仍按网关的写入规则。"));
+      const hint=label("p","pl-field-help pl-pick-hint",options.hint||(chat?"选择插件可在对话中修改定义，选择设备可查看读数或调整设备配置。":options.target==="app"?"将所选设备的点位和读数作为创建应用的参考。":"加入后，模型会拿到这台设备当前的状态、点位和读数，并按你说的去读取或操作它；写入仍按网关的写入规则。"));
       body.append(bar,hint,list,line);dialog.append(header,body);dialog.oncancel=event=>{event.preventDefault();finish(null);};
       document.body.append(dialog);dialog.showModal();
       const name=(x,y)=>String(x||"").localeCompare(String(y||""),"zh-CN");
-      const items=(data.instances||[]).map(instance=>({instance,pkg:data.plugins.find(p=>p.id===instance.plugin&&p.installed)})).filter(x=>x.pkg&&(!options.filter||options.filter(x)))
-        .sort((a,b)=>name(a.pkg.name||a.pkg.id,b.pkg.name||b.pkg.id)||name(a.instance.name,b.instance.name));
+      const items=(data.instances||[]).map(instance=>({instance,pkg:data.plugins.find(p=>p.id===instance.plugin&&p.installed)})).filter(x=>x.pkg&&(!options.filter||options.filter(x)));
+      if(chat)for(const pkg of data.plugins.filter(p=>p.installed))items.push({pkg});
+      items.sort((a,b)=>name(a.pkg.name||a.pkg.id,b.pkg.name||b.pkg.id)||name(a.instance?.name,b.instance?.name));
       const draw=()=>{
         const q=search.value.trim().toLowerCase();list.replaceChildren();
-        const matched=items.filter(({instance,pkg})=>!q||[instance.name,pkg.name,pkg.id].some(v=>String(v||"").toLowerCase().includes(q))),shown=matched.slice(0,100);
-        if(matched.length>shown.length)list.append(el("p","pl-field-help",()=>fill("共 {n} 台匹配，只显示前 100 台；继续输入可缩小范围。",{n:matched.length})));
+        const matched=items.filter(({instance,pkg})=>!q||[instance?.name,pkg.name,pkg.id].some(v=>String(v||"").toLowerCase().includes(q))),shown=matched.slice(0,100);
+        if(matched.length>shown.length)list.append(el("p","pl-field-help",()=>fill("共 {n} 项匹配，只显示前 100 项；继续输入可缩小范围。",{n:matched.length})));
         for(const {instance,pkg} of shown){
-          const ref=deviceRef(instance,pkg),added=taken.includes(instance.id),runtime=(data.runtime||[]).find(r=>r.id===instance.id);
+          const ref=instance?deviceRef(instance,pkg):packageRef(pkg);
+          const added=taken.includes(instance?instance.id:"plugin:"+pkg.id);
+          const runtime=instance&&(data.runtime||[]).find(r=>r.id===instance.id);
           const row=el("button","lib-row pl-pick-row"),glyph=el("span","lib-file-icon"),info=el("span","lib-file-info");
           row.type="button";row.disabled=added||(!options.report&&options.target!=="app"&&canReference?.()===false);glyph.append(icon("plugins"));
-          info.append(el("span","lib-file-title",ref.name),el("span","lib-file-description",()=>[ref.plugin!==ref.name?ref.plugin:"",stateText(runtime),ref.pointCount+tr(" 个点位"),...(added?[tr("已添加")]:[])].filter(Boolean).join(" · ")));
+          const details=()=>instance?[ref.plugin!==ref.name?ref.plugin:"",stateText(runtime),ref.pointCount+tr(" 个点位")]:[tr("插件定义"),ref.version,ref.id];
+          info.append(el("span","lib-file-title",ref.name),el("span","lib-file-description",()=>[...details(),added?tr("已添加"):""].filter(Boolean).join(" · ")));
           row.append(glyph,info);row.onclick=()=>finish(ref);list.append(row);
         }
-        line.hidden=!!shown.length;uiText(line,()=>items.length?tr("没有找到匹配的设备或插件。"):tr("还没有设备。在插件页添加设备后，可以把它加入对话。"));
+        line.hidden=!!shown.length;uiText(line,()=>items.length?tr("没有找到匹配的设备或插件。"):chat?tr("还没有已安装的插件。"):tr("还没有设备。在插件页添加设备后，可以把它加入对话。"));
       };
       search.oninput=draw;draw();search.focus();
     });
   }
   store.pickPluginDevice=(taken,options)=>pickDevice(taken,options);
+  store.showPluginPackage=async id=>{await refresh();showPackage(id);};
   store.showPluginInstance=async id=>{   // a device reference opened from a message
     await refresh();const instance=(data.instances||[]).find(i=>i.id===id);
-    if(!instance||!data.plugins.some(p=>p.id===instance.plugin&&p.installed)){switchTab("installed",true);note(tr("这台设备已不在插件中。"),true);return;}
+    if(!instance||!data.plugins.some(p=>p.id===instance.plugin&&p.installed)){showCatalog(true);note(tr("这台设备已不在插件中。"),true);return;}
     showPackage(instance.plugin);
   };
   /* Export: the installed package as the same tar.gz that "导入插件" accepts; devices and credentials stay here. */
@@ -792,20 +790,21 @@ export function init(ctx) {
       const url = URL.createObjectURL(blob), link = el("a");
       link.href = url; link.download = base + "-" + (pkg.version || "1") + ".tar.gz"; document.body.append(link); link.click(); link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 1000);
-      note("已导出插件包。在其他网关的插件页选择“添加 → 导入插件”即可安装；设备和凭据不随包导出，需要在那里重新添加。");
+      note("已导出插件包。在其他网关的插件页点击“导入插件”即可安装。设备和凭据可在目标网关配置。");
     } catch (error) {note(() => tr("导出插件失败：") + tr(error.message), true);}
   }
   function showPackage(id, currentPanel = view.parentId === id ? view.parentPanel || "devices" : "devices") {
     const pkg = data.plugins.find(p => p.id === id && p.installed);
-    if (!pkg) {switchTab("installed", true); return;}
+    if (!pkg) {showCatalog(true); return;}
     const entering = view.kind !== "package" || view.id !== id || view.panel !== "devices";
     const root = section(pkg.name || pkg.id, {kind:"package", id, panel:currentPanel});
     root.classList.add("pl-package");
     detailSignature = detailVersion();
     const hero = el("header", "pl-detail-header"), top = el("div", "pl-detail-top"), actions = el("div", "pl-actions");
     const instances = data.instances.filter(i => i.plugin === id),service=isService(pkg.protocol);
-    const pendingTask=data.tasks.find(t=>t.plugin===pkg.id&&t.setup);
-    actions.append(button(!instances.length&&pendingTask?"继续配置":service&&!instances.length?"继续配置":service?"添加服务":instances.length?"添加另一台设备":"添加设备", () => !instances.length&&pendingTask?showTask(pendingTask.id):editInstance(pkg), true));
+    const actionTitle=service ? (instances.length?"添加服务":"继续配置") : (instances.length?"添加另一台设备":"添加设备");
+    if(addReference)actions.append(button("添加到对话",()=>attachPackage(pkg)));
+    actions.append(button(actionTitle,()=>editInstance(pkg),true));
     const identity = el("div", "pl-package-identity"), summary = el("div", "pl-package-summary");
     const meta = el("p", "pl-package-meta");
     meta.append(label("span", "", () => protocolName(pkg.protocol || "custom")));
@@ -843,8 +842,7 @@ export function init(ctx) {
         else {
           if (service) panel.append(creationSteps(instances.length?3:2,instances.some(i=>data.runtime.some(r=>r.id===i.id&&r.phase==="running"))));
           if (!instances.length) {
-            if (pendingTask) panel.append(taskCardHost(pendingTask));
-            else panel.append(label("p", "pl-muted", service?"插件已创建，继续配置连接与访问范围，保存后再启动服务。":"添加设备并配置连接后，即可开始使用。"));
+            panel.append(label("p", "pl-muted", service?"插件已创建，继续配置连接与访问范围，保存后再启动服务。":"添加设备并配置连接后，即可开始使用。"));
           } else if (isDialin(pkg.protocol)) dialinSection(panel, pkg);
           else for (const instance of instances) panel.append(instanceRow(instance, pkg));
           updateRuntime();
@@ -869,36 +867,32 @@ export function init(ctx) {
       panel.append(points);
     }
     const controls = el("div", "pl-actions pl-package-management");
-    if (pkg.runtime === "native" && pkg.protocol!=="local-io" && !isService(pkg.protocol)) controls.append(button(pkg.protocol==="mqtt-client"?"编辑主题":"编辑点位", () => {
-      const target = section("配置插件", {kind:"form"}, pkg);
-      target.append(buildNativeForm(pkg.protocol, pkg));
-    }));
     controls.append(button("导出插件", () => exportPackage(pkg)));
     if (pkg.canRollback) controls.append(button("回滚版本", () => confirmPackage(pkg, "rollback")));
     const remove = button("卸载", () => confirmPackage(pkg, "uninstall")); remove.classList.add("pl-danger-action");
     controls.append(remove);
     panel.append(controls);
   }
+  function openTaskRecord(task, control) {
+    if (task?.threadId) return run(control, () => continueTask(task));
+    showCatalog();
+  }
   function showTask(id) {
-    const task = data.tasks.find(t => t.id === id);
-    if (!task) {switchTab("tasks", true); return;}
-    selected = "tasks";
-    const root = section("任务详情", {kind:"task", id});
-    detailSignature = detailVersion();
-    const top=el("div","pl-detail-top"),actions=el("div","pl-actions"),remove=button("删除任务",()=>confirmTaskDelete(task));
-    remove.classList.add("pl-destructive");actions.append(button("创建另一个插件",showCreate),remove);top.append(glyph("new",true),actions);
-    root.append(top, el("h1", "pl-task-goal", task.goal), label("span", "pl-status", phases[task.phase] || "已保存"));
+    const task = currentSetup(id);
+    if (!task) {showCatalog(true); return;}
+    const root=section("查看配置",{kind:"task",id});
+    detailSignature=detailVersion();
+    root.append(el("h1","pl-task-goal",task.goal),label("span","pl-status",phases[task.phase]||"已保存"));
     if (task.message) root.append(el("p", "pl-muted", task.message));
     if(task.setup){root.append(taskCardHost(task));return;}
-    if(task.threadDeletedAt)root.append(label("p","pl-field-help","原会话已删除，创建记录和配置仍保留。"));
     if (task.nativeDraft && task.phase !== "installed" && !task.questions?.length) {
-      if(task.threadDeletedAt)root.append(button("新建会话继续",event=>run(event.currentTarget,()=>continueTask(task))));
-      root.append(buildNativeReview(task));
+      const installed=data.plugins.find(p=>p.installed&&p.id===task.nativeDraft.id);
+      if(installed)root.append(button("添加到对话",()=>attachPackage(installed),true));
+      else root.append(buildNativeReview(task));
       return;
     }
     const questions = (task.questions || []).slice(0, 3);
-    if (!questions.length) {root.append(button(pendingStarts.has(task.id)?"继续分析":task.threadDeletedAt?"新建会话继续":task.threadId ? "查看对话" : "继续对话", event => run(event.currentTarget, () => continueTask(task)), true)); return;}
-    if(task.threadDeletedAt)root.append(button("新建会话继续",event=>run(event.currentTarget,()=>continueTask(task))));
+    if (!questions.length) {root.append(button(pendingStarts.has(task.id)?"继续分析":task.threadId ? "查看对话" : "继续对话", event => run(event.currentTarget, () => continueTask(task)), true)); return;}
     const form = el("form"), values = answers.get(task.id) || {}; answers.set(task.id, values);
     for (const q of questions) {
       const options = Array.isArray(q.options) ? q.options.filter(v => typeof v === "string") : [];
@@ -920,11 +914,11 @@ export function init(ctx) {
     const pending=pendingStarts.get(task.id);
     if(pending){task.threadId=pending.threadId;task._pluginGoalPending=pending._pluginGoalPending;}
     if (task.threadId && !message && !task._pluginGoalPending) {await openConversation(task);return true;}
-    if (!store.transport || store.connState !== "ready") {note("任务已保存，模型连接后可继续分析。");return false;}
-    if (store.sending || store.turn) {note("任务已保存，当前对话结束后可继续分析。");return false;}
+    if (!store.transport || store.connState !== "ready") {note("模型连接后即可继续对话。");return false;}
+    if (store.sending || store.turn) {note("请等待当前回复完成，再继续对话。");return false;}
     pendingStarts.set(task.id,task);
     await openConversation(task, message, threadId => {
-      const progress=task.threadDeletedAt||task.phase==="installed"?{}:{phase:"working",questions:[]};
+      const progress=task.phase==="installed"?{}:{phase:"working",questions:[]};
       if(threadId||progress.phase)return request({action:"task.update",id:task.id,...progress,
         ...(threadId?{threadId,bindThread:true}:{})});
     });
@@ -964,7 +958,7 @@ export function init(ctx) {
       const chosen = file.files[0]; file.disabled = true; picker.update();
       try {
         if (!uploadId || previous !== chosen) {uploadId = await upload(chosen); previous = chosen;}
-        await request({action:"import", uploadId}); await refresh(true); switchTab("installed"); note("插件已安装，请添加设备");
+        await request({action:"import", uploadId}); await refresh(true); showCatalog(); note("插件已安装，请添加设备");
       } finally {file.disabled = false; picker.update();}
     }); root.append(form);
   }
@@ -976,11 +970,7 @@ export function init(ctx) {
     const goal=visible("textarea");if(goal)resizeCreateGoal(goal);
     (visible("textarea")||visible("input:not([type=file])")||visible("select"))?.focus();
   }
-  function showSubmittedTask(task) {
-    createDraft=null;draftCache.replaceChildren();
-    if(!data.tasks.some(item=>item.id===task.id))data.tasks.push(task);
-    showTask(task.id);
-  }
+
   function buildProtocolForm() {
     const protocol=select([["auto","自动识别"]],"auto"),known=new Set();protocol.dataset.protocol="true";
     for(const [title,ids] of [["采集设备",["local-io","modbus-rtu","modbus-tcp","modbus-dialin","melsec-mc","siemens-s7","opcua-client"]],["消息接入",["mqtt-client","mqtt-broker"]],["提供数据服务",["modbus-tcp-server","modbus-rtu-slave","opcua-server"]]]){
@@ -1047,7 +1037,7 @@ export function init(ctx) {
   function renderTaskCards() {
     for(const [host,record] of taskCards) {
       if(!host.isConnected){if(![...store.views.values()].some(view=>view.pluginNode===host||view.cardsNode?.contains(host)))taskCards.delete(host);continue;}
-      const task=data.tasks.find(t=>t.id===record.taskId);
+      const task=currentSetup(record.taskId);
       if(!task){host.replaceChildren(label("p","pl-field-help","创建任务已删除，已安装插件、设备和采集仍保留。"));taskCards.delete(host);continue;}
       if(task?.setup)renderTaskCard(record,task);
     }
@@ -1058,15 +1048,36 @@ export function init(ctx) {
     if(record.signature===signature||record.editing||record.busy){record.update?.(task);return;}
     record.signature=signature;record.baseRevision=task.setup.revision;
     const setup=task.setup,definition=task.phase==="installed"?data.plugins.find(p=>p.id===task.plugin)||task.nativeDraft:task.nativeDraft;
+    if(setup.definitionOnly){
+      const draft=task.nativeDraft||definition,applied=setup.state==="updated";
+      const plugin=setup.plugin||draft?.id,version=setup.version||draft?.version;
+      const root=el("article","pl-task-card");
+      root.append(label("span","pl-status",applied?"插件已更新":"待确认"),el("h2","pl-task-card-title",setup.name||draft?.name),
+        el("p","pl-muted",plugin+" · "+version),label("p","pl-field-help","更新插件定义，已有设备沿用各自的配置。"));
+      if(draft?.version===version&&draft?.points?.length){
+        const points=el("details","pl-task-points");
+        points.append(label("summary","","查看点位"));
+        for(const point of draft.points)points.append(el("div","",point.name||point.key));
+        root.append(points);
+      }
+      const status=el("p","pl-error");
+      const apply=button(applied?"查看插件":"添加到对话",()=>{
+        if(applied){page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");showPackage(plugin);return;}
+        const pkg=data.plugins.find(p=>p.installed&&p.id===plugin);
+        if(!pkg){uiText(status,"插件未安装");return;}
+        const error=addReference(packageRef(pkg));
+        if(error)status.textContent=error;
+      },true);
+      record.update=()=>{};
+      root.append(apply,status);record.host.replaceChildren(root);return;
+    }
     if(!definition)return;
     const service=isService(task.protocol||definition.protocol),root=el("article","pl-task-card"),head=el("div","pl-task-card-head"),state=el("span","pl-status");
     uiAttr(root,"aria-label","设备配置确认");
     head.append(label("span","pl-muted",service?"服务配置":"设备配置"),state);root.append(head,el("h2","pl-task-card-title",setup.name||definition.name));
-    const conversation=el("div","pl-task-conversation");
-    conversation.append(label("p","pl-field-help","原会话已删除，创建记录和配置仍保留。"),button("新建会话继续",event=>run(event.currentTarget,()=>continueTask(record.task))));
-    root.append(conversation);
     const summary=el("dl","pl-info"),config=setup.config||{},channel=config.channels?.device;
     const entries=[["协议",data.protocols.find(p=>p.id===task.protocol)?.name||task.protocol||definition.protocol]];
+    if(task.createOnly&&task.phase==="installed")entries.unshift(["插件",()=>tr("已安装")+" · "+definition.version]);
     if(channel?.transport==="serial")entries.push(["串口",channel.path||tr("尚未填写")],["通信参数",channel.baud?[channel.baud,channel.dataBits,{none:"N",even:"E",odd:"O"}[channel.parity]||channel.parity,channel.stopBits].join(" "):tr("尚未填写")]);
     if(channel?.host)entries.push(["设备地址",channel.host+":"+channel.port]);
     if(config.endpointUrl)entries.push(["端点地址",config.endpointUrl]);
@@ -1110,9 +1121,11 @@ export function init(ctx) {
     const actions=el("div","pl-actions pl-task-actions");
     const primary=button("确认并开始采集",()=>submit(true),true),save=button("保存，稍后启动",()=>submit(false));actions.append(primary,save);if(service)actions.append(button("通过对话调整",()=>runTask(()=>continueTask(record.task))));form.append(actions);root.append(form);
     const more=[];
-    if(task.nativeDraft&&task.phase!=="installed")more.push(["仅保存为模板",()=>runTask(async()=>{await request({action:"native.save",definition:task.nativeDraft,taskId:task.id});}),"file"]);
+    const installed=data.plugins.find(p=>p.installed&&p.id===(task.nativeDraft?.id||task.plugin));
+    if(installed&&addReference)more.push(["添加到对话",()=>attachPackage(installed),"plugins"]);
+    if(!installed&&!task.createOnly&&task.nativeDraft&&task.phase!=="installed")more.push(["仅保存为模板",()=>runTask(async()=>{await request({action:"native.save",definition:task.nativeDraft,taskId:task.id});}),"file"]);
     if(task.plugin)more.push(["查看插件",async()=>{await ensureStyles();page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");showPackage(task.plugin);},"plugins"]);
-    if(task.nativeDraft&&!service&&task.protocol!=="local-io")more.push(["高级编辑点位",()=>{const target=section("配置插件",{kind:"form"},definition);target.append(buildNativeForm(task.protocol,task.nativeDraft,task.id,read(),()=>continueTask(task)));page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");},"edit"]);
+    if(!installed&&!task.createOnly&&task.nativeDraft&&!service&&task.protocol!=="local-io")more.push(["高级编辑点位",()=>{const target=section("配置插件",{kind:"form"},definition);target.append(buildNativeForm(task.protocol,task.nativeDraft,task.id,read(),()=>continueTask(task)));page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");},"edit"]);
     if(more.length)root.append(menu("更多操作","more",more));
     const sample=el("details","pl-data"),table=el("table","pl-channel-table"),raw=el("details","pl-raw"),output=el("pre","pl-output");
     raw.append(label("summary","","原始数据"),output);sample.append(label("summary","","查看最新数据"),table,raw);root.append(sample);
@@ -1132,11 +1145,17 @@ export function init(ctx) {
       record.busy=true;record.error="";record.update(record.task);
       const controls=[...root.querySelectorAll("button,input,select,textarea")].map(control=>[control,control.disabled]);for(const [control] of controls)control.disabled=true;
       let success=false;
-      try {await work();success=true;record.editing=false;await refresh(true);}
+      try {
+        const result=await work();
+        if(result?.id===task.id&&result.setup&&conversationTasks.has(task.id))conversationTasks.set(task.id,result);
+        else await refreshSetup(task.id);
+        success=true;record.editing=false;await refresh(true);
+      }
       catch(failure){record.error=failure.message;record.editing=true;try{await refresh(true);}catch(_){}}
       finally {
         record.busy=false;for(const [control,disabled] of controls)control.disabled=disabled;
-        if(success){record.signature="";renderTaskCard(record,data.tasks.find(t=>t.id===record.taskId)||record.task);}
+        if(taskCards.get(record.host)!==record)return;
+        if(success){record.signature="";renderTaskCard(record,currentSetup(record.taskId)||record.task);}
         else record.update(record.task);
       }
     }
@@ -1153,8 +1172,6 @@ export function init(ctx) {
       await runTask(()=>request({action:"task.activate",id:task.id,revision:record.baseRevision,name:name?name.value.trim():setup.name||definition.name,config:values,start}));
     }
     record.update=latest=>{
-      conversation.hidden=!latest.threadDeletedAt;
-      conversation.querySelector("button").disabled=record.busy;
       uiText(state,()=>taskCardState(latest));state.classList.toggle("pl-error",!!latest.setup.error);
       const blocked=record.busy||!!task.threadId&&store.turn?.threadId===task.threadId;
       primary.disabled=save.disabled=blocked;save.hidden=latest.setup.enabled||latest.setup.chooseInstance||(service&&!setup.ready&&!setup.credentialsOnly&&!manual);
@@ -1309,7 +1326,10 @@ export function init(ctx) {
         if(b.statusCode)throw new Error(tr("节点浏览失败")+" · 0x"+Number(b.statusCode).toString(16));results.replaceChildren();
         for(const node of b.nodes||[]){const row=el("div","pl-point");row.append(el("strong","",node.displayName||node.browseName),el("code","",node.nodeId));
           if(node.nodeClass===1)row.append(button("浏览子节点",e=>run(e.currentTarget,async()=>{start.value=node.nodeId;await browse();})));
-          if(node.nodeClass===2){const type=select([["","请选择数据类型"],...uaTypes.map(v=>[v,v])],"");field(row,"数据类型",type);const add=button("添加为采集点",()=>{if((pkg.points||[]).length>=32){note("最多配置 32 个点位",true);return;}const target=section("配置插件",{kind:"form"},pkg);target.append(buildUaForm({...pkg,points:[...(pkg.points||[]),{key:uaKey(),name:node.displayName||node.browseName,nodeId:node.nodeId,type:type.value,scale:1,offset:0,arrayIndex:-1,writable:false}]}));});add.disabled=true;type.onchange=()=>add.disabled=!type.value;row.append(add);}results.append(row);
+          if(node.nodeClass===2){const type=select([["","请选择数据类型"],...uaTypes.map(v=>[v,v])],"");field(row,"数据类型",type);const add=button("添加到对话",()=>{
+            if((pkg.points||[]).length>=32){note("最多配置 32 个点位",true);return;}
+            attachPackage(pkg,fill("请为这个插件添加 OPC UA 采集点 {name}，节点 {node}，数据类型 {type}。",{name:node.displayName||node.browseName,node:node.nodeId,type:type.value}));
+          });add.disabled=true;type.onchange=()=>add.disabled=!type.value;row.append(add);}results.append(row);
         }
         if(b.hasMore)results.append(button("下一页",e=>run(e.currentTarget,()=>browse(true))));uiText(feedback,()=>tr("节点已读取"));return;
       }
@@ -1583,7 +1603,7 @@ export function init(ctx) {
   }
   function buildCreateForm(protocol,draft={}) {
     const content=el("div"), form=el("form","pl-create-form"), composer=el("div","pl-composer"), goal=el("textarea");
-    const heading=label("h1","","想让这个插件完成什么？");form.id="pl-create-form";
+    const heading=label("h1","","你想创建什么插件？");form.id="pl-create-form";
     const restored=el("div","pl-draft-banner");restored.hidden=!draft.restored;restored.setAttribute("role","status");
     restored.append(label("span","",draft.hasFiles?"已恢复上次草稿，附件需重新添加。":"已恢复上次草稿。"),button("清空草稿",()=>{clearCreateDraft();createDraft=null;showCreate();}));
     content.append(heading,restored);
@@ -1592,13 +1612,13 @@ export function init(ctx) {
     const files=input("file");files.multiple=true;files.hidden=true;
     const attachments=el("div","pl-attachments"), tools=el("div","pl-composer-tools"), context=el("div","pl-composer-context");
     const status=el("p","pl-create-status pl-muted");status.hidden=true;status.setAttribute("role","status");status.setAttribute("aria-live","polite");
-    let references=[],busy=false,savedTask=null,ready=false;
+    let references=[],busy=false,savedTask=null,savedSubmission="",ready=false;
     const newNonce=()=>"task-"+Array.from(crypto.getRandomValues(new Uint8Array(12)),n=>n.toString(16).padStart(2,"0")).join("");
     let nonce=/^task-[a-f0-9]{24}$/.test(draft.nonce)?draft.nonce:newNonce();
     const uploaded=new Map(),progress=new Map();
     function report(value,bad=false){uiText(status,typeof value==="function"?value:()=>tr(value));status.hidden=!value;status.classList.toggle("pl-error",bad);}
     function persist(){
-      if(!ready||savedTask)return;
+      if(!ready)return;
       try {
         sessionStorage.setItem(createDraftKey,JSON.stringify({
           version:1,updatedAt:Date.now(),nonce,goal:goal.value,protocol:protocol.value,
@@ -1608,7 +1628,12 @@ export function init(ctx) {
         }));
       } catch {}
     }
-    function syncSubmit(){submit.disabled=busy||(protocol.value!=="local-io"&&!goal.value.trim()&&!references.length);}
+    function syncSubmit(){
+      const empty=!goal.value.trim()&&!references.length,local=protocol.value==="local-io";
+      submit.disabled=busy||(!local&&empty);
+      const title=local&&empty?"创建插件":"开始分析";
+      uiAttr(submit,"aria-label",title);uiAttr(submit,"title",title);
+    }
     function renderFiles(){
       attachments.replaceChildren();
       for(const file of references){
@@ -1688,7 +1713,6 @@ export function init(ctx) {
       connectionToggle.hidden=mode==="local";
       connectionDetails.hidden=connectionToggle.hidden||connectionToggle.getAttribute("aria-expanded")!=="true";
       syncSubmit();
-      uiAttr(submit,"aria-label",mode==="local"?"配置本机 I/O":"开始分析");uiAttr(submit,"title",mode==="local"?"配置本机 I/O":"开始分析");
       uiText(address.previousElementSibling,()=>tr(isService(protocol.value)?protocol.value==="opcua-server"?"端点地址（知道时填写）":"监听地址（知道时填写）":"设备或服务器地址（知道时填写）"));
       uiAttr(goal,"placeholder",guide.placeholder);uiAttr(address,"placeholder",guide.address||"");uiAttr(parameters,"placeholder","例如：9600，8E1，以设备设置为准。");
       uiText(protocolHint,()=>tr(guide.hint));
@@ -1705,6 +1729,17 @@ export function init(ctx) {
     composer.ondrop=event=>{if(fileDrag(event)){event.preventDefault();dragDepth=0;composer.classList.remove("pl-file-drag");addFiles([...event.dataTransfer.files]);}};
     submit=formAction(form,"开始分析",async()=>{
       if(protocol.value!=="local-io"&&!goal.value.trim()&&!references.length){syncSubmit();return;}
+      if(protocol.value==="local-io" && !references.length && !goal.value.trim()){
+        const definition={id:"local-io-"+nonce.slice(5),name:tr("本机数字量 I/O"),version:"1.0.0",protocol:"local-io"};
+        const installed=await request({action:"native.save",definition});
+        await refresh(true);
+        clearCreateDraft();createDraft=null;draftCache.replaceChildren();
+        showPackage(installed.id);
+        return;
+      }
+      if(!store.transport || store.connState!=="ready" || store.sending || store.turn){
+        persist();report("请在模型连接且空闲后发起对话，需求已保留在此页面。");return;
+      }
       persist();closeMenu();busy=true;for(const control of content.querySelectorAll("input,select,textarea,button"))control.disabled=true;
       renderFiles();composer.classList.remove("pl-file-drag");form.setAttribute("aria-busy","true");
       try{
@@ -1720,27 +1755,35 @@ export function init(ctx) {
             uploaded.set(file,id);progress.set(file,{phase:"done"});renderFiles();
           }catch(error){progress.set(file,{phase:"failed"});renderFiles();throw error;}
         }
-        report("正在保存创建任务…");
+        report("正在准备插件对话…");
         const submission={action:"task.create",protocol:selectedProtocol,goal:text,locale:uiLocale(),
-          attachments:references.map(f=>uploaded.get(f)),answers:initial,matchSubmission:true};
-        try{savedTask=await request({...submission,requestId:nonce});}
-        catch(error){
-          if(error.code!=="task_request_changed")throw error;
-          nonce=newNonce();persist();
-          savedTask=await request({...submission,requestId:nonce});
+          attachments:references.map(f=>uploaded.get(f)),answers:initial,matchSubmission:true,conversationOnly:true};
+        const signature=JSON.stringify(submission);
+        if (!savedTask || signature!==savedSubmission) {
+          try{savedTask=await request({...submission,requestId:nonce});}
+          catch(error){
+            if(error.code!=="task_request_changed")throw error;
+            nonce=newNonce();persist();
+            savedTask=await request({...submission,requestId:nonce});
+          }
+          savedSubmission=signature;
         }
-        if(selectedProtocol==="local-io")savedTask=await request({action:"native.prepare",taskId:savedTask.id,definition:{protocol:selectedProtocol}});
-        clearCreateDraft();
-        const old=data.tasks.findIndex(t=>t.id===savedTask.id);if(old<0)data.tasks.push(savedTask);else data.tasks[old]=savedTask;
-        if(selectedProtocol==="local-io"){showSubmittedTask(savedTask);return;}
-        report("任务已保存，正在打开分析对话…");
+        if(createDraft!==content)return;
+        const viewingSubmission = !page.hidden && editor.contains(content) && view.kind==="create";
+        conversationTasks.set(savedTask.id,savedTask);
+        if(!viewingSubmission)return;
+        report("正在打开插件对话…");
         try{
           const started=await continueTask(savedTask);
-          showSubmittedTask(savedTask);
-          if(!started)note(!store.transport||store.connState!=="ready"?"任务已保存，模型连接后可继续分析。":"任务已保存，当前对话结束后可继续分析。");
+          if(started && createDraft===content){clearCreateDraft();createDraft=null;draftCache.replaceChildren();}
+          if(!started && editor.contains(content) && !page.hidden){
+            report("请在模型连接且空闲后发起对话，需求已保留在此页面。");
+          }
         }catch(error){
-          savedTask._pluginGoalPending=true;showSubmittedTask(savedTask);
-          note(()=>tr("任务已保存，打开对话失败：")+error.message,true);
+          if(error.status===404){pendingStarts.delete(savedTask.id);savedTask=null;savedSubmission="";}
+          else savedTask._pluginGoalPending=true;
+          if(!editor.contains(content) || page.hidden)return;
+          report(()=>tr("打开对话失败，请重试：")+error.message,true);
         }
       }catch(error){report(error.message,true);throw error;}
       finally{busy=false;form.removeAttribute("aria-busy");for(const c of content.querySelectorAll("input,select,textarea,button"))c.disabled=false;renderFiles();syncSubmit();}
@@ -2665,7 +2708,7 @@ export function init(ctx) {
       busy = true; cancel.disabled = confirm.disabled = true; error.hidden = true;
       try {
         await request({action, id:pkg.id}); await refresh(true); busy = false; dismiss();
-        if (action === "uninstall") switchTab("installed", true); else showPackage(pkg.id, "info");
+        if (action === "uninstall") showCatalog(true); else showPackage(pkg.id, "info");
         note(action === "uninstall" ? "插件已卸载" : "已切换版本");
       } catch (failure) {error.textContent = tr(failure.message); error.hidden = false;}
       finally {busy = false; cancel.disabled = confirm.disabled = false;}
@@ -2673,27 +2716,6 @@ export function init(ctx) {
     if (action === "uninstall") confirm.classList.add("pl-destructive");
     controls.append(cancel, confirm); dialog.append(title, el("p", "pl-confirm-name", pkg.name || pkg.id), description, error, controls);
     dialog.oncancel = event => {event.preventDefault(); dismiss();}; document.body.append(dialog); dialog.showModal(); cancel.focus();
-  }
-  function confirmTaskDelete(task) {
-    const dialog=el("dialog","pl-confirm"),title=label("h2","","删除创建任务");title.id="pl-confirm-title";dialog.setAttribute("aria-labelledby",title.id);
-    const description=label("p","pl-muted","删除后不能继续此创建任务。已安装插件、设备配置、采集、关联会话和资料仍保留；不再使用的工作文件会清理。"),error=el("p","pl-error"),controls=el("div","pl-actions");
-    error.hidden=true;error.setAttribute("role","alert");let busy=false;
-    const dismiss=()=>{if(!busy){dialog.close();dialog.remove();editor.focus({preventScroll:true});}};
-    const cancel=button("取消",dismiss),confirm=button("确认删除",async()=>{
-      if(busy)return;
-      if(openingTasks.has(task.id)||task.operation||store.sending||(store.turn&&(!task.threadId||store.turn.threadId===task.threadId))){error.textContent=tr("创建任务正在执行，请结束当前操作后再删除");error.hidden=false;return;}
-      busy=true;cancel.disabled=confirm.disabled=true;error.hidden=true;
-      try {
-        const result=await request({action:"task.delete",id:task.id,confirm:true});
-        if(onTaskDeleted)onTaskDeleted(task.id);else store.forgetPluginTask(task.id);
-        busy=false;dismiss();switchTab("tasks",true);
-        try{await refresh(true);note(result.cleanupPending?"创建任务已删除，闲置文件将在空闲时清理。":"创建任务已删除");}
-        catch(_){note("创建任务已删除，列表暂时无法刷新。",true);}
-      }catch(failure){error.textContent=tr(failure.message);error.hidden=false;}
-      finally{busy=false;cancel.disabled=confirm.disabled=false;}
-    },true);
-    confirm.classList.add("pl-destructive");controls.append(cancel,confirm);dialog.append(title,el("p","pl-confirm-name",task.goal),description,error,controls);
-    dialog.oncancel=event=>{event.preventDefault();dismiss();};document.body.append(dialog);dialog.showModal();cancel.focus();
   }
   async function refresh(afterWrite = false) {
     if (loading) {
@@ -2703,7 +2725,7 @@ export function init(ctx) {
     const revision = ++serial;
     const epoch=store.authEpoch,large=largeFleet();
     const wanted=large?runtimeWanted().slice(0,runtimeBatchSize):[];
-    const pending = (large?request({action:"list",runtimeData:wanted}):api("/api/plugins")).then(next => {
+    const pending = (large?request({action:"list",view:"catalog",runtimeData:wanted}):api("/api/plugins")).then(next => {
       if (revision !== serial||epoch!==store.authEpoch) return;
       if(large){
         const full=new Set(wanted),old=new Map(data.runtime.map(row=>[row.id,row]));
@@ -2728,14 +2750,33 @@ export function init(ctx) {
   }
   store.closePlugins = close;
   store.syncPluginCards=renderTaskCards;
-  store.showPluginTask = id => showTask(id);
+  store.showPluginTask = id => openTaskRecord(currentSetup(id), $("#btn-plugins"));
   store.mountPluginTask=async(task,host)=>{
     const epoch=store.authEpoch;
+    conversationTasks.set(task.id,task);
+    if (!task.setup) {
+      taskCards.delete(host);
+      const status=label("p","history-status",()=>tr("创建进度")+" · "+tr(phases[task.phase]||"已保存"));
+      host.replaceChildren(status);
+      if(task.message)host.append(el("p","pl-field-help",task.message));
+      for(const question of task.questions||[])host.append(el("p","pl-field-help",question.title));
+      if(task.phase!=="installed" && (task.nativeDraft || task.questions?.length)){
+        host.append(button("查看配置",event=>run(event.currentTarget,async()=>{
+          await ensureStyles();
+          await refresh();
+          if(!host.isConnected)return;
+          page.hidden=toolbar.hidden=false;elms.main.classList.add("plugins-open");
+          showTask(task.id);
+        })));
+      }
+      host.hidden=false;
+      return;
+    }
     await ensureStyles();if(epoch!==store.authEpoch)return;
-    if(!taskCards.has(host))taskCards.set(host,{host,taskId:task.id,task,editing:false,busy:false});
+    if(taskCards.get(host)?.taskId!==task.id)taskCards.set(host,{host,taskId:task.id,task,editing:false,busy:false});
     await refresh();if(epoch!==store.authEpoch||!host.isConnected)return;
-    const record=taskCards.get(host);if(!record)return;
-    host.hidden=false;renderTaskCard(record,data.tasks.find(t=>t.id===task.id)||task);
+    const record=taskCards.get(host);if(record?.taskId!==task.id)return;
+    host.hidden=false;renderTaskCard(record,currentSetup(task.id)||task);
   };
   /* Readings changed (docs/94 §5.3): small fleets refetch as before; large ones fetch what is on screen. */
   store.pluginData = event => {
@@ -2749,37 +2790,37 @@ export function init(ctx) {
   document.addEventListener("visibilitychange",()=>{if(!document.hidden&&!page.hidden&&largeFleet())store.refreshPlugins();});
   store.refreshPlugins = () => {
     if ((page.hidden&&![...taskCards.keys()].some(host=>host.isConnected)) || document.hidden || refreshTimer) return;
-    refreshTimer = setTimeout(() => {refreshTimer = null; refresh().catch(error => {if(!page.hidden)note(error.message, true, true);});}, 400);
+    refreshTimer = setTimeout(async () => {
+      refreshTimer=null;
+      try {
+        const ids=new Set([...taskCards.values()].filter(r=>r.host.isConnected&&r.task.serviceCard).map(r=>r.taskId));
+        await Promise.all([...ids].map(refreshSetup));await refresh();
+      }catch(error){if(!page.hidden)note(error.message,true,true);}
+    },400);
   };
   store.forgetPluginThread = id => {
-    const detach=task=>{
-      if(task?.threadId!==id)return;
-      delete task.threadId;delete task._pluginGoalPending;
-      task.deletedThreadId=id;task.threadDeletedAt=Date.now()/1000;
-      pendingStarts.delete(task.id);
-    };
-    data.tasks.forEach(detach);for(const task of pendingStarts.values())detach(task);
-    for(const record of taskCards.values()){detach(record.task);record.update?.(record.task);}
-    if(view.kind==="task"&&!data.tasks.find(t=>t.id===view.id)?.setup)showTask(view.id);
+    for(const task of [...conversationTasks.values(),...data.tasks])if(task.threadId===id)store.forgetPluginTask(task.id);
   };
   store.forgetPluginTask=id=>{
     serial++;loading=null;
-    data.tasks=data.tasks.filter(task=>task.id!==id);answers.delete(id);pendingStarts.delete(id);openingTasks.delete(id);
+    conversationTasks.delete(id);data.tasks=data.tasks.filter(task=>task.id!==id);answers.delete(id);pendingStarts.delete(id);openingTasks.delete(id);
     for(const [host,record] of taskCards)if(record.taskId===id){host.replaceChildren(label("p","pl-field-help","创建任务已删除，已安装插件、设备和采集仍保留。"));taskCards.delete(host);}
-    if(view.kind==="task"&&view.id===id){editor.replaceChildren();switchTab("tasks",true);}else render(true);
+    if((view.kind==="task"||view.kind==="retry")&&view.id===id)showCatalog(true);else render(true);
   };
   store.renderPluginsLocale = () => {signature = ""; render(true);};
   store.resetPlugins = () => {
-    clearCreateDraft();clearTimeout(pollTimer);clearTimeout(refreshTimer);pollTimer=refreshTimer=null;taskCards.clear();
+    clearCreateDraft();clearTimeout(pollTimer);clearTimeout(refreshTimer);pollTimer=refreshTimer=null;taskCards.clear();conversationTasks.clear();
     clearTimeout(runtimeTimer);runtimeTimer=null;pendingRuntime.clear();
     serial++; loading = null; data = emptyData(); answers.clear(); runtimeNodes.clear(); pendingStarts.clear(); openingTasks.clear(); createDraft = null;
-    catalogLoaded = false; queries.installed = queries.tasks = ""; editor.replaceChildren(); draftCache.replaceChildren(); close(); switchTab("installed");
+    catalogLoaded = false; search.value=""; editor.replaceChildren(); draftCache.replaceChildren(); close(); showCatalog();
     filters.hidden = true; filterToggle.setAttribute("aria-expanded", "false"); resetFilters();
     $(".pl-confirm")?.remove();
   };
-  switchTab("installed");
-  return async () => {
-    await ensureStyles(); page.hidden = toolbar.hidden = false; elms.main.classList.add("plugins-open");
+  showCatalog();
+  return async ({installed=false}={}) => {
+    await ensureStyles();
+    if(installed && view.kind!=="catalog")showCatalog();
+    page.hidden = toolbar.hidden = false; elms.main.classList.add("plugins-open");
     $("#btn-plugins").setAttribute("aria-current", "page"); closeSidebarMobile(); note("");
     try {
       await refresh();

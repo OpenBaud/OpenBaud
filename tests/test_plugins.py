@@ -1,5 +1,5 @@
 """Native Codex + real HTTP/storage/runtime. HOME, ports and all device I/O isolated."""
-import concurrent.futures, io, json, os, select, shutil, signal, socket, subprocess, tarfile, tempfile, time, urllib.error, urllib.request
+import concurrent.futures, hashlib, io, json, os, select, shutil, signal, socket, subprocess, tarfile, tempfile, time, urllib.error, urllib.request
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         assert listing['serialMappingStatus']=='ready'
         assert [(p['name'],p['path']) for p in listing['serialPortOptions']]==[('COM2','/dev/ttyS3'),('COM4','/dev/ttyS9'),('COM5','/dev/ttyACM0')]
         serial_task=action('task.create',requestId='serial-com-task',goal='Read a meter on COM2',answers={'connection':'serial','port':'COM2'})
-        assert json.loads(Path(serial_task['workspace'],'task.json').read_text())['answers']['port']=='COM2'
+        assert serial_task['answers']['port']=='COM2' and not Path(serial_task['workspace'],'task.json').exists()
         print('PASS board COM mapping exposed through API and persisted task answers',flush=True)
         doc=b'Creation-only protocol reference; runtime must not need this file.'
         creation_document=http('/api/uploads',{'name':'creation-reference.txt','size':len(doc),'mime':'text/plain'})[1]['id']
@@ -51,7 +51,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         assert http('/api/uploads/'+creation_document+'/complete',{})[0]==200
         task=action('task.create',requestId='same-request',goal='Decode a custom framed device',answers={'connection':'network'},attachments=[creation_document])
         assert action('task.create',requestId='same-request',goal='retry')['id']==task['id']
-        assert Path(task['workspace'],'task.json').is_file()
+        assert not Path(task['workspace'],'task.json').exists()
         assert http('/api/threads',{'pluginTaskId':task['id']})[1]['thread']['id']=='fixture'
         pkg=Path(task['workspace'])/'package';shutil.copytree(ROOT/'sdk/example',pkg)
         assert cli('build',str(pkg))['moduleValidated']
@@ -89,7 +89,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         progress=action('task.get',id=task['id'])
         assert progress['phase']=='installed' and progress['plugin']==name
         detail=http('/api/library',{'action':'detail','id':creation_document})[1]
-        assert not detail.get('protected') and detail['references'][0]['blocking'] is False
+        assert not detail.get('protected') and not detail['references']
         assert http('/api/library',{'action':'delete','id':creation_document,'confirm':True})[0]==200
         assert http('/api/uploads/'+creation_document+'/content')[0]==404
         assert action('task.get',id=task['id'])['references'][0]['deleted'] is True
@@ -150,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
             for entry in case['expected']:
                 if entry['op']=='publish':entry['value']['value']+=1
         (pkg/'tests.json').write_text(json.dumps(upgraded_tests))
-        cli('build',str(pkg));cli('install',str(pkg));sock.recvfrom(8192)
+        cli('build',str(pkg));action('install',directory=str(pkg),baseHash=action('plugin.get',id=name)['baseHash']);sock.recvfrom(8192)
         assert action('list')['plugins'][0]['version']=='1.0.1'
         action('rollback',id=name);sock.recvfrom(8192)
         assert action('list')['plugins'][0]['version']=='1.0.0'
@@ -240,7 +240,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         docs=action('task.create',requestId='documents-only-task',attachments=[uid],goal='   ',locale='en-US')
         assert docs['documentsOnly'] is True and docs['goal'].startswith('Analyze the uploaded')
         assert docs['references'][0]['name']=='registers.txt' and Path(docs['references'][0]['path']).read_bytes()==content
-        assert json.loads(Path(docs['workspace'],'task.json').read_text())['documentsOnly'] is True
+        assert not Path(docs['workspace'],'task.json').exists() and action('task.get',id=docs['id'])['documentsOnly']
         assert action('task.create',requestId='documents-only-task',attachments=[uid])['id']==docs['id']
         action('task.create',expected=400,requestId='empty-task',goal=' ')
         action('task.create',expected=400,requestId='bad-material',attachments=['unknown-file'])
@@ -257,20 +257,24 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         print('PASS HTTP remains responsive during native package work; max %.1f ms'%(max(durations)*1000),flush=True)
         action('uninstall',id='native-device');action('instance.remove',id=ident)
         assert not action('list')['instances'];sock.close()
-        # Restart restores persisted tasks without a model call.
+        # Only conversation-owned progress survives restart.
+        action('task.update',id=task['id'],threadId='build-recovery')
+        action('task.update',id=serial_task['id'],threadId='serial-recovery')
         action('task.operation',directory=str(pkg),stage='test')
         process.send_signal(signal.SIGTERM);process.wait(timeout=15)
         persisted=json.loads((runtime/'state.json').read_text())
-        next(t for t in persisted['tasks'] if t['id']==task['id'])['operation']['startedAt']=time.time()-121
-        (runtime/'state.json').write_text(json.dumps(persisted))
+        assert not persisted['tasks']
+        sidecar=runtime/'conversation-cards/plugin-setup'/(hashlib.sha256(b'build-recovery').hexdigest()+'.json')
+        stored=json.loads(sidecar.read_text());stored['setups'][0]['operation']['startedAt']=time.time()-121
+        sidecar.write_text(json.dumps(stored))
         process=subprocess.Popen([str(ROOT/'tests/httpd_fixture'),str(number)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         for _ in range(100):
             try:
                 saved=action('list');break
             except OSError:time.sleep(.05)
-        assert any(t['id']==task['id'] for t in saved['tasks'])
-        assert next(t for t in saved['tasks'] if t['id']==serial_task['id'])['answers']['port']=='COM2'
-        recovered=next(t for t in saved['tasks'] if t['id']==task['id'])
+        assert not saved['tasks']
+        assert action('task.get',id=serial_task['id'])['answers']['port']=='COM2'
+        recovered=action('task.get',id=task['id'])
         assert recovered['phase']=='failed' and 'operation' not in recovered
         print('PASS uninstall/config cleanup and task persistence across service restart',flush=True)
         definition={'id':'configured-meter','name':'Configured meter','version':'1.0.0','protocol':'modbus-tcp','points':[{'key':'temperature','name':'Temperature','function':3,'address':0,'type':'float32','byteOrder':'ABCD'}]}
@@ -288,7 +292,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         assert action('task.get',id=identify['id'])['protocol']=='auto'
         chosen=action('task.update',id=identify['id'],protocol='modbus-tcp',phase='working',message='Confirmed from the manual',questions=[])
         assert chosen['protocol']=='modbus-tcp' and chosen['answers']==identify['answers']
-        assert json.loads(Path(identify['workspace'],'task.json').read_text())['protocol']=='modbus-tcp'
+        assert action('task.get',id=identify['id'])['protocol']=='modbus-tcp'
         assert action('native.prepare',taskId=identify['id'],definition=definition)['phase']=='review'
         action('task.update',expected=409,id=identify['id'],protocol='custom')
         assert action('task.update',id=identify['id'],protocol='modbus-tcp')['protocol']=='modbus-tcp'
@@ -309,7 +313,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         assert repeated['nativeDraft']['id']==generated['nativeDraft']['id'] and repeated['nativeConfig']==cfg
         action('native.prepare',expected=400,taskId=auto_task['id'],definition=automatic,config={'unitId':1})
         unchanged=action('task.get',id=auto_task['id']);assert unchanged['nativeConfig']==cfg
-        assert json.loads(Path(auto_task['workspace'],'task.json').read_text())['nativeConfig']==cfg
+        assert action('task.get',id=auto_task['id'])['nativeConfig']==cfg
         print('PASS native automatic metadata, confirmed connection preview, stable revisions and invalid config preservation',flush=True)
         assert not any(x['id']==definition['id'] for x in action('list')['plugins'])
         configured=action('native.save',definition=definition,taskId=native_task['id'])
@@ -324,7 +328,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         path=Path(configured['directory'],'gateway-plugin.json');original=path.read_bytes();path.write_bytes(original+b' ')
         action('instance.start',expected=422,id=ni['id']);path.write_bytes(original)
         definition['version']='1.0.1';definition['points'][0]['scale']=.1
-        action('native.save',definition=definition);action('rollback',id=definition['id'])
+        action('native.save',definition=definition,baseHash=action('plugin.get',id=definition['id'])['baseHash']);action('rollback',id=definition['id'])
         assert next(x for x in action('list')['plugins'] if x['id']==definition['id'])['version']=='1.0.0'
         action('instance.remove',id=ni['id']);action('uninstall',id=definition['id'])
         print('PASS native editable task draft, configuration package install, instance lifecycle, integrity and rollback',flush=True)
@@ -413,15 +417,15 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         peer=Peer(leaf,key,will=(b'fixture/status',b'offline',1,True))
         try:
             mqtt_task=action('task.create',requestId='mqtt-task',goal='Receive fixture telemetry',protocol='mqtt-client')
-            mqtt_definition={'subscriptions':[{'key':'input','name':'Input','topic':'fixture/#','qos':1}],'publications':[{'key':'out','name':'Output','topic':'fixture/outgoing','qos':1}]}
-            cfg={'transportSecurity':'tls','channels':{'device':{'transport':'tcp','host':'localhost','port':peer.port}},'serverName':'localhost','caCertificate':ca.read_text()*4,'keepAlive':1,'timeoutMs':3000,'reconnectMinMs':200,'reconnectMaxMs':1000,'username':'fixture-user'}
+            mqtt_definition={'subscriptions':[{'key':'input','name':'Input','topic':'fixture/incoming','qos':1}],'publications':[{'key':'out','name':'Output','topic':'fixture/outgoing','qos':1}]}
+            cfg={'transportSecurity':'tls','channels':{'device':{'transport':'tcp','host':'127.0.0.1','port':peer.port}},'serverName':'localhost','caCertificate':ca.read_text()*4,'keepAlive':1,'timeoutMs':3000,'reconnectMinMs':200,'reconnectMaxMs':1000,'username':'fixture-user'}
             cfg['will']=dict(enabled=True,topic='fixture/status',payload='offline',encoding='utf8',qos=1,retain=True)
             assert len(cfg['caCertificate'])>4096
             draft=action('native.prepare',taskId=mqtt_task['id'],definition=mqtt_definition,config=cfg)
             assert draft['nativeDraft']['protocol']=='mqtt-client' and draft['nativeDraft']['subscriptions']==mqtt_definition['subscriptions']
             assert draft['nativeDraft']['id'].startswith('mqtt-') and [t['name'] for t in draft['nativeDraft']['tools']]==['read_status','mqtt_publish','mqtt_write']
             action('native.prepare',expected=400,taskId=mqtt_task['id'],definition=mqtt_definition,config={**cfg,'password':'fixture-password'})
-            assert 'fixture-password' not in Path(mqtt_task['workspace'],'task.json').read_text()
+            assert 'fixture-password' not in json.dumps(action('task.get',id=mqtt_task['id']))
             # Message points (southbound) survive prepare; bad ones are refused before saving.
             south=dict(mqtt_definition,points=[dict(key='temp',name='Temperature',unit='C',subscription='input',path='data.temp',scale=0.1)])
             south_draft=action('native.prepare',taskId=mqtt_task['id'],definition=south,config=cfg)
@@ -432,6 +436,8 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
             action('native.save',expected=400,definition=dict(south_draft['nativeDraft'],points=[south['points'][0]]*2),taskId=mqtt_task['id'])
             # Writable points: a publication, a template with ${value} (valid JSON when it looks like JSON), 1-15 s readback.
             writer=dict(south['points'][0],writable=True,publication='out',template='{"temp": ${value}, "at": ${timestamp}}',confirmSeconds=5)
+            overlap=dict(mqtt_definition,subscriptions=[dict(mqtt_definition['subscriptions'][0],topic='fixture/#')],points=[writer])
+            action('native.prepare',expected=400,taskId=mqtt_task['id'],definition=overlap,config=cfg)
             saved=action('native.prepare',taskId=mqtt_task['id'],definition=dict(mqtt_definition,points=[writer,dict(writer,key='plain',template='${value}')]),config=cfg)
             assert saved['nativeDraft']['points'][0]==writer,saved['nativeDraft']['points']
             for point in [dict(writer,publication='unknown'),dict(writer,publication=''),dict(writer,template='{"temp": 1}'),dict(writer,template='{"temp": ${value}'),
@@ -497,7 +503,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
             # Northbound reports: the source device and its points are checked on save; deleting the
             # device takes its disk queue with it.
             sensor_points=[dict(south['points'][0],writable=True,publication='out',template='{"temp": ${value}}'),dict(key='shown',name='Shown only',subscription='input',path='data.shown')]
-            with_points=action('native.save',definition=dict(draft['nativeDraft'],points=sensor_points),taskId=mqtt_task['id']);assert with_points['id']==package['id']
+            with_points=action('native.save',definition=dict(draft['nativeDraft'],points=sensor_points),baseHash=action('plugin.get',id=package['id'])['baseHash'],taskId=mqtt_task['id']);assert with_points['id']==package['id']
             sensor=action('instance.save',plugin=package['id'],name='Line sensor',enabled=False,config=cfg);meter='temp'
             report=dict(key='meter',name='Line sensor',instanceId=sensor['id'],points=[meter],topic='plant/meter',qos=1,interval=60,onChange=True,deadband=0.5,
                         template='{"device": "${device}", "at": "${time}", "values": {"%s": ${%s}}}'%(meter,meter))
@@ -562,7 +568,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
         broker_cfg={'transportSecurity':'tls','listenAddress':'127.0.0.1','port':port(),'maxConnections':16,'certificate':leaf.read_text(),'privateKey':key.read_text(),
                     'accounts':[{'username':'test-user','password':'test-password','clientPrefix':'device-','publishPrefix':'line/','subscribePrefix':'line/'}]}
         action('native.prepare',expected=400,taskId=broker_task['id'],definition={},config=broker_cfg)
-        task_text=Path(broker_task['workspace'],'task.json').read_text();assert 'test-password' not in task_text and 'PRIVATE KEY' not in task_text
+        task_text=json.dumps(action('task.get',id=broker_task['id']));assert 'test-password' not in task_text and 'PRIVATE KEY' not in task_text
         service=action('instance.save',plugin=broker_package['id'],name='Fixture Broker',enabled=False,config=broker_cfg)
         assert service['config']['privateKeySet'] and service['config']['accounts'][0]['passwordSet']
         assert 'privateKey' not in service['config'] and 'password' not in service['config']['accounts'][0]
@@ -726,7 +732,7 @@ with tempfile.TemporaryDirectory(prefix='gw-plugins-',dir=ROOT/'.build') as temp
             namespaceUri='urn:gateway:api:data',trustedPeers=[dict(certificate=client_cert,allowWrite=True)],
             mappings=[dict(key='value',name='Local value',type='float64',source='local',initial=21.5,writable=True)])
         action('native.prepare',expected=400,taskId=ua_task['id'],definition={},config=ua_cfg)
-        assert 'PRIVATE KEY' not in Path(ua_task['workspace'],'task.json').read_text()
+        assert 'PRIVATE KEY' not in json.dumps(action('task.get',id=ua_task['id']))
         ua_service=action('instance.save',plugin=ua_package['id'],name='Fixture UA Server',enabled=False,config=ua_cfg)
         assert ua_service['config']['privateKeySet'] and 'privateKey' not in ua_service['config']
         public_ua=ua_service['config'];trial_cfg={**public_ua,'mappings':public_ua['mappings']+[

@@ -248,7 +248,7 @@ export function init(ctx) {
   const catalog = collection(page, {toolsHost:headerActions, storage:renderStorage, error:value => note(value, true)});
   async function ensureStyles() {
     if (!styles) {
-      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=0.3.5-20261204";
+      const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/library.css?v=0.3.6-20261208";
       styles = new Promise((resolve, reject) => {
         const done = failed => {clearTimeout(timer); sheet.onload = sheet.onerror = null; if (failed) {sheet.remove(); styles = null; reject(new Error(tr("资料库加载失败")));} else resolve();};
         const timer = setTimeout(() => done(true), 15000); sheet.onload = () => done(false); sheet.onerror = () => done(true); document.head.append(sheet);
@@ -383,10 +383,12 @@ export function init(ctx) {
       }
       const usage = el("section", "lib-usage"); usage.append(text("h3", "", "使用位置"));
       for (const ref of file.references || []) {
-        const task = ref.kind === "task", conversation = store.threads.find(item => item.id === ref.owner);
+        const task = ref.kind === "task", threadId=task?ref.threadId:ref.owner;
+        if(task&&ref.unbound){usage.append(text("p","lib-muted",ref.title||"创建任务"));continue;}
+        const conversation = store.threads.find(item => item.id === threadId);
         const link = el("button", "lib-reference"); link.type = "button";
         uiText(link, () => task ? ref.title || tr("创建任务") : conversation?.title || tr(ref.kind === "result" ? "生成文件所在会话" : "历史会话"));
-        link.onclick = async () => {closeDetail(); closePicker(); close(); if (task) await openTask(ref.owner); else openThread(ref.owner);};
+        link.onclick = async () => {closeDetail(); closePicker(); close(); if (threadId) openThread(threadId); else await openTask(ref.owner);};
         usage.append(link);
       }
       const legacyUsageUnknown = !!(file.legacyUsageUnknown || file.legacyProtected);

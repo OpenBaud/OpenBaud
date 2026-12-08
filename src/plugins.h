@@ -10,7 +10,8 @@ int plugins_mcp(const cJSON *, cJSON **);
 int plugins_is_catalog(const cJSON *request, int mcp);
 int plugins_catalog_json(const cJSON *request, int mcp, char **json);
 int plugins_thread(const cJSON *, cJSON **);
-int plugins_release_thread(const char *); /* Storage owner; retain task, detach deleted conversation. */
+int plugins_thread_started(const char *,const cJSON *,cJSON **);
+int plugins_release_thread(const char *); /* Storage owner; release creation state owned by a deleted conversation. */
 /* Enrich only the initial goal on the oldest history page; storage owner, read-only. */
 void plugins_history_context(const char *, cJSON *);
 /* Disk thread: [{kind:"device",instanceId}] -> GW_DEVICE_CONTEXT_PREFIX + JSON of each device as the

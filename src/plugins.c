@@ -24,6 +24,12 @@
 static char root[512], state_path[640], user_home[512], codex_home[512];
 static char instance_revision_key[33];
 static cJSON *state;
+/* A new conversation needs a working directory for thread/start. Keep the
+ * unbound input in memory until the thread exists and can own it. */
+static cJSON *opening_conversations;
+/* Older SDK clients may prepare a workspace before opening a chat. Its handle
+ * lasts for this process only. Only a real thread can own saved progress. */
+static cJSON *working_setups;
 static int initialized;
 static long long next_scan;
 static atomic_int scan_pending;
@@ -109,17 +115,22 @@ static void restore_config_secrets(cJSON *config,const cJSON *previous,const cha
         }
     }
 }
+#include "plugin_conversations.inc"
+static cJSON *task_collection(unsigned i) {return i==2?working_setups:i==1?conversation_setups:field(state,"tasks");}
 static cJSON *find(const char *collection, const char *id)
 {
     cJSON *e;
     cJSON_ArrayForEach(e, field(state, collection)) if (!strcmp(js(e, "id"), id)) return e;
-    return NULL;
+    if(strcmp(collection,"tasks"))return NULL;
+    e=lookup(conversation_setups,"id",id);
+    return e?e:lookup(working_setups,"id",id);
 }
 static int task_material_in_use(const char *owner)
 {
     if(initialized!=1)return 1;
     const cJSON *task=find("tasks",owner);if(!task)return 1;
     const char *phase=js(task,"phase");
+    if (cJSON_IsTrue(field(task,"orphanedDraft")) && !*js(task,"threadId") && !field(task,"operation")) return 0;
     if(field(task,"operation")||(strcmp(phase,"installed")&&strcmp(phase,"failed")))return 1;
     char thread[80];
     return cx_connection_snapshot(thread,sizeof(thread))==CXS_TURN_RUNNING&&
@@ -153,22 +164,23 @@ static int persist_entry(cJSON *list, cJSON *old, const cJSON *next)
         cJSON_Delete(cJSON_DetachItemViaPointer(list, entry));
     return -1;
 }
-static int persist_task(cJSON *old, const cJSON *next)
+static int save_bound_setup(cJSON *old,const cJSON *setup);
+static int persist_task(cJSON *old,cJSON *next)
 {
-    char path[1024];
-    const char *id = js(next, "id");
-    int updating = old != NULL;
-    snprintf(path, sizeof(path), "%s/task.json", js(next, "workspace"));
-    if (pf_save(path, next) || persist_entry(field(state, "tasks"), old, next)) {
-        /* The registry is authoritative. Restore the copy read by the model on a failed commit. */
-        const cJSON *previous = updating ? find("tasks", id) : NULL;
-        if (previous && pf_save(path, previous))
-            gw_log("Could not restore task workspace after a failed index save: %s", id);
-        return -1;
-    }
     library_stats_at=0;
-    httpd_broadcast("plugins_changed", "{}");
-    return 0;
+    if(old && lookup(conversation_setups,"id",js(old,"id"))==old)return persist_context(old,next);
+    if(old && lookup(working_setups,"id",js(old,"id"))!=old)return -1;
+    if(*js(next,"threadId")){
+        char hash[65];pf_hash(js(next,"goal"),strlen(js(next,"goal")),hash);
+        text(next,"goalHash",hash);flag(next,"conversationOnly",1);
+        if(save_bound_setup(NULL,next))return -1;
+        if(old)cJSON_Delete(cJSON_DetachItemViaPointer(working_setups,old));
+        return 0;
+    }
+    cJSON *copy=cJSON_Duplicate(next,1);
+    if(!copy)return -1;
+    if(old?cJSON_ReplaceItemViaPointer(working_setups,old,copy):cJSON_AddItemToArray(working_setups,copy))return 0;
+    cJSON_Delete(copy);return -1;
 }
 static void instance_revision(const cJSON *instance, char revision[65])
 {
@@ -191,6 +203,13 @@ static cJSON *public_instance(const cJSON *instance)
     text(copy, "revision", revision);
     return copy;
 }
+static cJSON *public_instances(void)
+{
+    cJSON *list=cJSON_CreateArray();
+    const cJSON *instance;
+    cJSON_ArrayForEach(instance,field(state,"instances"))cJSON_AddItemToArray(list,public_instance(instance));
+    return list;
+}
 static int instance_conflict(cJSON **out)
 {
     int status = error(out, 409, "配置已更新，请重新载入并核对后再确认");
@@ -209,7 +228,7 @@ static cJSON *directory_task(const char *directory)
     char resolved[PATH_MAX];
     if (!realpath(directory, resolved)) return NULL;
     cJSON *task;
-    cJSON_ArrayForEach(task, field(state, "tasks")) {
+    for(unsigned k=0;k<3;k++) cJSON_ArrayForEach(task, task_collection(k)) {
         const char *workspace = js(task, "workspace");
         size_t n = strlen(workspace);
         if (n && !strncmp(resolved, workspace, n) && resolved[n] == '/') return task;
@@ -219,10 +238,11 @@ static cJSON *directory_task(const char *directory)
 static int task_save(cJSON *task)
 {
     library_stats_at=0;
-    char path[1024];
     put(task, "updatedAt", cJSON_CreateNumber((double)time(NULL)));
-    snprintf(path, sizeof(path), "%s/task.json", js(task, "workspace"));
-    if (pf_save(path, task) || save()) return -1;
+    if(lookup(conversation_setups,"id",js(task,"id"))==task){
+        if(write_context(js(task,"threadId"))){flag(task,"unsaved",1);return -1;}
+        cJSON_DeleteItemFromObjectCaseSensitive(task,"unsaved");
+    }
     httpd_broadcast("plugins_changed", "{}");
     return 0;
 }
@@ -234,35 +254,10 @@ static int task_phase(cJSON *task, const char *phase, const char *message, const
     if (plugin) text(task, "plugin", plugin);
     return task_save(task);
 }
-int plugins_release_thread(const char *thread)
-{
-    if (!thread || !*thread || strlen(thread) >= 80) return 400;
-    if (!initialized) return 0;
-    if (initialized != 1) return 503;
-    cJSON *task;
-    cJSON_ArrayForEach(task, field(state, "tasks")) {
-        if (!*js(task,"threadId") && !strcmp(js(task,"deletedThreadId"),thread)) {
-            /* A notification can retry an interrupted save without changing progress. */
-            char path[1024];snprintf(path,sizeof(path),"%s/task.json",js(task,"workspace"));
-            if (pf_save(path,task) || save()) return 503;
-            continue;
-        }
-        if (strcmp(js(task, "threadId"), thread)) continue;
-        text(task, "deletedThreadId", thread);
-        put(task, "threadDeletedAt", cJSON_CreateNumber((double)time(NULL)));
-        cJSON_DeleteItemFromObjectCaseSensitive(task, "threadId");
-        if (task_save(task)) return 503;
-    }
-    cJSON_ArrayForEach(task,field(state,"retiredTasks")) if(!strcmp(js(task,"threadId"),thread)) {
-        cJSON_DeleteItemFromObjectCaseSensitive(task,"threadId");flag(task,"cleanupPending",1);
-        if(save())return 503;
-    }
-    return 0;
-}
 static void expire_operations(void)
 {
     cJSON *task;
-    cJSON_ArrayForEach(task, field(state, "tasks")) {
+    for(unsigned k=0;k<3;k++) cJSON_ArrayForEach(task, task_collection(k)) {
         cJSON *op = field(task, "operation");
         const cJSON *at = field(op, "startedAt");
         if (op && (!cJSON_IsNumber(at) || time(NULL) - at->valuedouble > 120)) {
@@ -352,6 +347,13 @@ static int task_operation(const cJSON *req, cJSON **out)
                           : (testing ? "模拟测试失败或结果已失效，请查看测试输出" : "编译失败或结果已失效，请查看编译输出"), NULL))
         return error(out, 503, "任务进度保存失败");
     if (!passed && cJSON_IsTrue(field(req, "success"))) return error(out, 422, "构建或测试结果与当前文件不一致");
+    if(passed && testing && cJSON_IsTrue(field(task,"createOnly"))){
+        cJSON *install=cJSON_CreateObject(),*installed=NULL;
+        text(install,"action","install");text(install,"directory",directory);
+        int code=plugins_action(install,&installed);cJSON_Delete(install);
+        if(code){*out=installed;return code;}
+        cJSON_Delete(installed);
+    }
     *out = cJSON_Duplicate(task, 1);
     return 0;
 }
@@ -360,6 +362,10 @@ const char *plugins_home(void)
     return root;
 }
 static int package_open(const char *, gw_file *);
+static int upgrade_conversation_storage(void);
+static int workspace_scan_needed=1;
+static void clean_empty_workspaces(void);
+static void clean_unreferenced_versions(void);
 void plugins_init(void)
 {
     uploads_task_usage(task_material_in_use);
@@ -375,6 +381,7 @@ void plugins_init(void)
         return;
     }
     state = pf_json(state_path, PLUGIN_STATE_MAX);
+    int existing_catalog=state!=NULL;
     if (!state) {
         struct stat st;
         if (!lstat(state_path, &st)) {
@@ -382,7 +389,7 @@ void plugins_init(void)
             return;
         }
         state = cJSON_CreateObject();
-        cJSON_AddNumberToObject(state, "schema", 1);
+        cJSON_AddNumberToObject(state, "schema", 4);
         cJSON_AddItemToObject(state, "plugins", cJSON_CreateArray());
         cJSON_AddItemToObject(state, "instances", cJSON_CreateArray());
         cJSON_AddItemToObject(state, "tasks", cJSON_CreateArray());
@@ -396,7 +403,12 @@ void plugins_init(void)
         initialized = -1;
         return;
     }
+    working_setups=cJSON_CreateArray();
+    if(!working_setups||load_contexts()){initialized=-1;return;}
     initialized = 1;
+    if(existing_catalog && cJSON_GetNumberValue(field(state,"schema"))==4)clean_unreferenced_versions();
+    if(upgrade_conversation_storage())gw_log("Legacy plugin setup migration will retry");
+    if(!context_scan_incomplete && !unreadable_contexts->child)clean_empty_workspaces();
 }
 static const char *codex_bin(void)
 {
@@ -421,7 +433,23 @@ static int native(const char *verb, const char *id, const char *market, cJSON **
     free(data);
     return code || !*out ? -1 : 0;
 }
-static int schema_valid_limit(const cJSON *s, const cJSON *v, unsigned depth,size_t string_limit)
+static int installed_setting(const cJSON *pkg,int *enabled,cJSON **out)
+{
+    cJSON *list=NULL;
+    if(native("list",NULL,NULL,&list))return error(out,503,"无法读取插件启用状态");
+    int code=409;
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry,field(list,"installed")){
+        if(strcmp(js(entry,"name"),js(pkg,"id")) || strcmp(js(entry,"marketplaceName"),js(pkg,"marketplace")))continue;
+        if(!strcmp(js(entry,"version"),js(pkg,"nativeVersion"))){
+            *enabled=!cJSON_IsFalse(field(entry,"enabled"));code=0;
+        }
+        break;
+    }
+    cJSON_Delete(list);
+    return code?error(out,code,"插件已更新或卸载，请刷新后重试"):0;
+}
+static int schema_valid_limit(const cJSON *s, const cJSON *v, unsigned depth,size_t string_limit,int partial)
 {
     if (depth > 6 || !cJSON_IsObject(s))
         return 0;
@@ -430,16 +458,16 @@ static int schema_valid_limit(const cJSON *s, const cJSON *v, unsigned depth,siz
         if (!cJSON_IsObject(v))
             return 0;
         const cJSON *required = field(s, "required"), *key, *props = field(s, "properties");
-        cJSON_ArrayForEach(key, required) if (!cJSON_IsString(key) || !field(v, key->valuestring)) return 0;
+        if(!partial)cJSON_ArrayForEach(key, required) if (!cJSON_IsString(key) || !field(v, key->valuestring)) return 0;
         unsigned count = 0;
         cJSON_ArrayForEach(key, v)
         {
             if (++count > 64)
                 return 0;
             const cJSON *spec = field(props, key->string);
-            if (spec && !schema_valid_limit(spec, key, depth + 1,string_limit))
+            if (spec && !schema_valid_limit(spec, key, depth + 1,string_limit,partial))
                 return 0;
-            if (!spec && cJSON_IsFalse(field(s, "additionalProperties")))
+            if (!spec && (partial || cJSON_IsFalse(field(s, "additionalProperties"))))
                 return 0;
         }
     } else if (!strcmp(type, "string")) {
@@ -468,7 +496,7 @@ static int schema_valid_limit(const cJSON *s, const cJSON *v, unsigned depth,siz
             (cJSON_IsNumber(min)&&cJSON_GetArraySize(v)<min->valuedouble))
             return 0;
         const cJSON *e;
-        cJSON_ArrayForEach(e, v) if (!schema_valid_limit(field(s, "items"), e, depth + 1,string_limit)) return 0;
+        cJSON_ArrayForEach(e, v) if (!schema_valid_limit(field(s, "items"), e, depth + 1,string_limit,partial)) return 0;
     } else
         return 0;
     const cJSON *values = field(s, "enum");
@@ -491,9 +519,9 @@ static int protocol_schema_valid(const cJSON *manifest,const cJSON *s,const cJSO
      * argument schemas intact so an existing plugin can select a new mode. */
     if(!strcmp(js(manifest,"runtime"),"native")&&s==field(manifest,"configSchema")&&
        (!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server"))) {
-        cJSON *current=plugin_native_schema(protocol);int valid=schema_valid_limit(current,v,0,limit);cJSON_Delete(current);return valid;
+        cJSON *current=plugin_native_schema(protocol);int valid=schema_valid_limit(current,v,0,limit,0);cJSON_Delete(current);return valid;
     }
-    return schema_valid_limit(s,v,0,limit);
+    return schema_valid_limit(s,v,0,limit,0);
 }
 static int schema_supported(const cJSON *s, unsigned depth, unsigned *count)
 {
@@ -796,7 +824,25 @@ static int market_add(const char *id, char market[65])
     cJSON_Delete(catalog);
     return result;
 }
-static int activate_source(cJSON *pkg)
+/* Refresh a disabled plugin's cache without letting "plugin add" change
+ * the user's enable setting in their real Codex config. */
+static int refresh_native_cache(const char *id,const char *market,const char *nonce)
+{
+    char home[640],plugins[704],link[768],cache[640],setting[704],selector[140];
+    snprintf(home,sizeof(home),"%s/incoming/cache-refresh-%s",root,nonce);
+    snprintf(plugins,sizeof(plugins),"%s/plugins",home);
+    snprintf(link,sizeof(link),"%s/cache",plugins);
+    snprintf(cache,sizeof(cache),"%s/plugins/cache",codex_home);
+    snprintf(setting,sizeof(setting),"CODEX_HOME=%s",home);
+    snprintf(selector,sizeof(selector),"%s@%s",id,market);
+    char *argv[]={"/usr/bin/env",setting,(char *)codex_bin(),"plugin","add",selector,"--json",NULL};
+    char *data=NULL;
+    int failed=pf_mkdir(plugins)||pf_mkdir(cache)||symlink(cache,link)||
+        pf_run(argv,user_home,&data,1024u*1024u,10000,0);
+    free(data);(void)unlink(link);(void)pf_remove_tree(home);
+    return failed;
+}
+static int activate_source(cJSON *pkg,int preserve_setting)
 {
     char destination[1024], temporary[1024], old[1024], nonce[33];
     if (pf_id(nonce))
@@ -838,7 +884,9 @@ static int activate_source(cJSON *pkg)
     cJSON *out = NULL;
     /* A content-derived native version refreshes Codex's cache without an
      * uninstall gap. The gateway uses its separate immutable module snapshot. */
-    int result = native("add", js(pkg, "id"), market, &out);
+    int result = (preserve_setting || cJSON_IsFalse(field(pkg,"enabled")))
+        ? refresh_native_cache(js(pkg,"id"),market,nonce)
+        : native("add",js(pkg,"id"),market,&out);
     cJSON_Delete(out);
     return result;
 }
@@ -911,18 +959,53 @@ static void prune_plugin_versions(const cJSON *pkg)
     }
     closedir(dir);
 }
+static void clean_unreferenced_versions(void)
+{
+    char versions[640];snprintf(versions,sizeof(versions),"%s/versions",root);
+    int fd=open(versions,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(fd<0)return;
+    DIR *ids=fdopendir(fd);if(!ids){close(fd);return;}
+    struct dirent *entry;
+    while((entry=readdir(ids))){
+        const char *id=entry->d_name;if(!pf_name(id))continue;
+        int child=openat(fd,id,O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(child<0)continue;
+        DIR *snapshots=fdopendir(child);if(!snapshots){close(child);continue;}
+        const cJSON *pkg=find("plugins",id);
+        const char *current=js(pkg,"packageHash"),*previous=js(field(pkg,"previous"),"packageHash");
+        struct dirent *version;
+        while((version=readdir(snapshots))){
+            const char *name=version->d_name;
+            if(!hash_name(name,64) && (strncmp(name,".stage-",7)||!hash_name(name+7,32)))continue;
+            if(!strcmp(current,name)||!strcmp(previous,name))continue;
+            char path[1024];snprintf(path,sizeof(path),"%s/%.64s/%.64s",versions,id,name);
+            (void)pf_remove_tree(path);
+        }
+        closedir(snapshots);(void)unlinkat(fd,id,AT_REMOVEDIR);
+    }
+    closedir(ids);
+}
+static int package_limit_reached(const cJSON *target)
+{
+    if(cJSON_IsTrue(field(target,"installed")))return 0;
+    unsigned installed=0;
+    const cJSON *pkg;
+    cJSON_ArrayForEach(pkg,field(state,"plugins"))if(cJSON_IsTrue(field(pkg,"installed")))installed++;
+    return installed>=32;
+}
 static int rollback_plugin(cJSON *pkg, cJSON **out)
 {
     const cJSON *previous = field(pkg, "previous");
     if (!previous) return error(out, 409, "没有可回滚版本");
+    if(package_limit_reached(pkg))return error(out,429,"插件数量已达上限");
     cJSON *restore = cJSON_Duplicate(previous, 1), *current = cJSON_Duplicate(pkg, 1);
     if (!restore || !current) {
         cJSON_Delete(restore);
         cJSON_Delete(current);
         return error(out, 503, "无法准备回滚版本");
     }
-    flag(restore, "installed", 1);
-    flag(restore, "enabled", 1);
+    int installed=cJSON_IsTrue(field(pkg,"installed")),enabled=1;
+    int setting=installed?installed_setting(pkg,&enabled,out):0;
+    if(setting){cJSON_Delete(restore);cJSON_Delete(current);return setting;}
+    flag(restore,"installed",1);flag(restore,"enabled",enabled);
     cJSON_DeleteItemFromObjectCaseSensitive(current, "previous");
     put(restore, "previous", current);
     const char *id = js(restore, "id");
@@ -944,11 +1027,11 @@ static int rollback_plugin(cJSON *pkg, cJSON **out)
     int status = 0;
     size_t attempted = 0;
     const char *message = "";
-    if (activate_source(restore)) {
+    if (activate_source(restore,installed)) {
         status = 502;
         message = "原生插件回滚失败";
     } else {
-        cJSON_ArrayForEach(in, field(state, "instances")) {
+        if(cJSON_IsTrue(field(restore,"enabled")))cJSON_ArrayForEach(in, field(state, "instances")) {
             if (strcmp(js(in, "plugin"), id) || !cJSON_IsTrue(field(in, "enabled"))) continue;
             cJSON *reply = NULL;
             attempted++;
@@ -971,7 +1054,7 @@ static int rollback_plugin(cJSON *pkg, cJSON **out)
         *out = restore;
         return 0;
     }
-    int source_failed = activate_source(find("plugins", id));
+    int source_failed = activate_source(find("plugins", id),installed);
     int runtime_failed = restore_plugin_devices(id, attempted);
     if (source_failed || runtime_failed) {
         status = 503;
@@ -1007,7 +1090,7 @@ static int uninstall_plugin(cJSON *pkg, cJSON **out)
                 }
             }
             cJSON_Delete(reply);
-            if (!found && activate_source(pkg))
+            if (!found && activate_source(pkg,0))
                 return error(out, 503, "卸载未完成，部分状态恢复失败，请刷新后核对");
         }
         return error(out, 502, "原生卸载失败");
@@ -1034,7 +1117,7 @@ static int uninstall_plugin(cJSON *pkg, cJSON **out)
     }
     free(enabled);
     if (status) {
-        int source_failed = activate_source(pkg);
+        int source_failed = activate_source(pkg,0);
         int runtime_failed = restore_plugin_devices(id, SIZE_MAX);
         httpd_broadcast("plugins_changed", "{}");
         if (source_failed || runtime_failed)
@@ -1135,20 +1218,10 @@ static int stage_snapshot(const char *directory, cJSON **package, cJSON **out)
     }
     pf_hash(bytes, size, package_hash);
     free(bytes);
-    char target[1024], temporary[1024];
-    snprintf(target, sizeof(target), "%s/versions/%s/%s", root, js(manifest, "id"), package_hash);
-    snprintf(temporary, sizeof(temporary), "%s/versions/%s/.stage-%s", root, js(manifest, "id"), nonce);
-    struct stat st;
-    if (lstat(target, &st)) {
-        if (pf_copy_tree(resolved, temporary) || rename(temporary, target)) {
-            cJSON_Delete(manifest);
-            return error(out, 503, "无法保存插件版本");
-        }
-    }
     *package = cJSON_CreateObject();
     text(*package, "id", js(manifest, "id"));
     text(*package, "version", js(manifest, "version"));
-    text(*package, "directory", target);
+    text(*package, "directory", directory);
     text(*package, "moduleHash", hash);
     text(*package, "packageHash", package_hash);
     put(*package, "manifest", manifest);
@@ -1186,18 +1259,49 @@ static int native_current(const char *directory)
     cJSON_Delete(m);
     return failed;
 }
-static int stage_package(const char *directory, cJSON **package, cJSON **out)
+/* A regular editing chat has a writable /tmp. Accept only its private package
+ * directory, with a matching installed id and revision checked before publication. */
+static int edit_directory(const char *path)
+{
+    const char prefix[]="/tmp/gw-plugin-edit-";
+    if(strncmp(path,prefix,sizeof(prefix)-1))return 0;
+    const char *nonce=path+sizeof(prefix)-1;
+    struct stat st;
+    return strlen(nonce)==12 && strspn(nonce,"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")==12 &&
+           !lstat(path,&st) && S_ISDIR(st.st_mode) && st.st_uid==geteuid() && !(st.st_mode&0077);
+}
+static int publish_snapshot(cJSON *pkg,int *created)
+{
+    char directory[768],target[896];
+    snprintf(directory,sizeof(directory),"%s/versions/%s",root,js(pkg,"id"));
+    snprintf(target,sizeof(target),"%s/%s",directory,js(pkg,"packageHash"));
+    if(pf_mkdir(directory))return -1;
+    struct stat st;
+    if(lstat(target,&st)){
+        if(errno!=ENOENT || rename(js(pkg,"directory"),target)){(void)rmdir(directory);return -1;}
+        *created=1;
+    }else if(!S_ISDIR(st.st_mode)||pf_remove_tree(js(pkg,"directory")))return -1;
+    text(pkg,"directory",target);
+    return 0;
+}
+static void discard_snapshot(cJSON *pkg)
+{
+    (void)pf_remove_tree(js(pkg,"directory"));
+    cJSON_Delete(pkg);
+}
+static int stage_package(const char *directory,int chat_edit,cJSON **package,cJSON **out)
 {
     char resolved[PATH_MAX], base[PATH_MAX], temporary[1024], nonce[33];
-    if (!realpath(directory, resolved) || !realpath(root, base) || strncmp(resolved, base, strlen(base)) ||
-        resolved[strlen(base)] != '/') return error(out, 400, "插件必须来自当前开发工作区或导入目录");
+    if (!realpath(directory,resolved) || !realpath(root,base) ||
+        ((strncmp(resolved,base,strlen(base)) || resolved[strlen(base)]!='/') &&
+         !(chat_edit && !strcmp(directory,resolved) && edit_directory(resolved)))) return error(out, 400, "插件必须来自当前开发工作区或导入目录");
     if (pf_id(nonce)) return error(out, 503, "无法暂存插件");
     snprintf(temporary, sizeof(temporary), "%s/incoming/verify-%s", root, nonce);
     int code;
     if (pf_copy_tree(resolved, temporary)) code = error(out, 422, "插件文件无效或超过大小限制");
     else if (native_current(temporary)) code = error(out, 503, "无法暂存插件");
     else code = stage_snapshot(temporary, package, out);
-    (void)pf_remove_tree(temporary);
+    if(code)(void)pf_remove_tree(temporary);
     return code;
 }
 /* Export (disk thread, storage owner): the installed version directory packed exactly as an import
@@ -1261,6 +1365,35 @@ static int reconcile(cJSON **out)
     }
     cJSON *pkg;
     int changed = 0;
+    cJSON_ArrayForEach(pkg, field(state, "plugins"))
+    {
+        const cJSON *entry, *match = NULL;
+        cJSON_ArrayForEach(entry,
+                           installed) if (!strcmp(js(entry, "name"), js(pkg, "id")) &&
+                                          !strcmp(js(entry, "marketplaceName"), js(pkg, "marketplace")))
+        {
+            match = entry;
+            break;
+        }
+        int present = match != NULL, enabled = present && !cJSON_IsFalse(field(match, "enabled"));
+        if(present && !cJSON_IsTrue(field(pkg,"installed")))continue; /* account for all external removals first */
+        if (present != cJSON_IsTrue(field(pkg, "installed")) ||
+            enabled != cJSON_IsTrue(field(pkg, "enabled"))) {
+            changed = 1;
+            flag(pkg, "installed", present);
+            flag(pkg, "enabled", enabled);
+        }
+        if (!enabled) {
+            stop_plugin(js(pkg, "id"));
+            cJSON *in;
+            cJSON_ArrayForEach(in, field(state, "instances")) if (!strcmp(js(in, "plugin"), js(pkg, "id")) &&
+                                                                  cJSON_IsTrue(field(in, "enabled")))
+            {
+                flag(in, "enabled", 0);
+                changed = 1;
+            }
+        }
+    }
     const cJSON *installed_entry;
     cJSON_ArrayForEach(installed_entry, installed)
     {
@@ -1276,27 +1409,33 @@ static int reconcile(cJSON **out)
         pkg = find("plugins", name);
         if (pkg && strcmp(js(pkg, "marketplace"), market))
             continue;
-        if (pkg && !strcmp(js(pkg, "nativeVersion"), version))
+        if(package_limit_reached(pkg))continue;
+        if(pkg && !strcmp(js(pkg,"nativeVersion"),version)){
+            if(!cJSON_IsTrue(field(pkg,"installed"))){
+                flag(pkg,"installed",1);flag(pkg,"enabled",!cJSON_IsFalse(field(installed_entry,"enabled")));changed=1;
+            }
             continue;
+        }
         char cache[1536], manifest_path[1600];
         snprintf(cache, sizeof(cache), "%s/plugins/cache/%s/%s/%s", codex_home, market, name, version);
         snprintf(manifest_path, sizeof(manifest_path), "%s/gateway-plugin.json", cache);
         struct stat st;
         if (lstat(manifest_path, &st))
             continue;
-        if (!pkg && cJSON_GetArraySize(field(state, "plugins")) >= 32)
-            continue;
         char nonce[33], incoming[768];
         if (pf_id(nonce))
             continue;
         snprintf(incoming, sizeof(incoming), "%s/incoming/%s", root, nonce);
         cJSON *candidate = NULL, *validation = NULL;
-        int failed = pf_copy_tree(cache, incoming) || stage_package(incoming, &candidate, &validation);
+        int failed = pf_copy_tree(cache, incoming) || stage_package(incoming,0,&candidate,&validation);
         (void)pf_remove_tree(incoming);
         if (failed) {
             cJSON_Delete(validation);
             continue;
         }
+        int created=0;
+        if(strcmp(name,js(candidate,"id")) || publish_snapshot(candidate,&created)){discard_snapshot(candidate);continue;}
+        flag(candidate,"enabled",!cJSON_IsFalse(field(installed_entry,"enabled")));
         text(candidate, "marketplace", market);
         text(candidate, "nativeVersion", version);
         if (pkg) {
@@ -1315,34 +1454,6 @@ static int reconcile(cJSON **out)
                 cJSON *r = NULL;
                 (void)instance_start(in, &r);
                 cJSON_Delete(r);
-            }
-        }
-    }
-    cJSON_ArrayForEach(pkg, field(state, "plugins"))
-    {
-        const cJSON *entry, *match = NULL;
-        cJSON_ArrayForEach(entry,
-                           installed) if (!strcmp(js(entry, "name"), js(pkg, "id")) &&
-                                          !strcmp(js(entry, "marketplaceName"), js(pkg, "marketplace")))
-        {
-            match = entry;
-            break;
-        }
-        int present = match != NULL, enabled = present && !cJSON_IsFalse(field(match, "enabled"));
-        if (present != cJSON_IsTrue(field(pkg, "installed")) ||
-            enabled != cJSON_IsTrue(field(pkg, "enabled"))) {
-            changed = 1;
-            flag(pkg, "installed", present);
-            flag(pkg, "enabled", enabled);
-        }
-        if (!enabled) {
-            stop_plugin(js(pkg, "id"));
-            cJSON *in;
-            cJSON_ArrayForEach(in, field(state, "instances")) if (!strcmp(js(in, "plugin"), js(pkg, "id")) &&
-                                                                  cJSON_IsTrue(field(in, "enabled")))
-            {
-                flag(in, "enabled", 0);
-                changed = 1;
             }
         }
     }
@@ -1402,13 +1513,21 @@ static cJSON *task_response(const cJSON *task);
 #include "plugin_sources.inc"
 #include "plugins_dialin.inc"
 #include "plugin_setup.inc"
+static int bind_conversation(const char *,const char *,int,cJSON **);
 #include "plugin_cards.inc"
 static cJSON *task_response(const cJSON *task)
 {
     cJSON *copy = public_copy(task);
+    const char *private_keys[]={"startAt","startedThread","deletedDuringStart","unsaved","goalHash","pollHint","definitionBase","definitionName","definitionVersion"};
+    for(size_t i=0;i<sizeof(private_keys)/sizeof(*private_keys);i++)cJSON_DeleteItemFromObjectCaseSensitive(copy,private_keys[i]);
     put(copy, "messageContext", task_message_context(task));
     cJSON *setup=task_setup(task);if(setup)put(copy,"setup",setup);
     return copy;
+}
+static int goal_matches(const cJSON *setup,const char *goal)
+{
+    if(!*js(setup,"goalHash"))return !strcmp(js(setup,"goal"),goal);
+    char digest[65];pf_hash(goal,strlen(goal),digest);return !strcmp(digest,js(setup,"goalHash"));
 }
 static int task_thread_conflict(cJSON **out, const cJSON *task)
 {
@@ -1421,7 +1540,8 @@ cJSON *plugins_conversation_task(const char *thread)
 {
     if(initialized!=1||!thread||!*thread)return NULL;
     const cJSON *task,*found=NULL;
-    cJSON_ArrayForEach(task,field(state,"tasks"))if(!strcmp(js(task,"threadId"),thread)){if(found)return NULL;found=task;}
+    for(unsigned k=0;k<2;k++)cJSON_ArrayForEach(task,task_collection(k))
+        if(!strcmp(js(task,"threadId"),thread)&&!cJSON_IsTrue(field(task,"serviceCard"))){if(found)return NULL;found=task;}
     if(found)return task_response(found);
     cJSON_ArrayForEach(task,field(state,"retiredTasks"))if(!strcmp(js(task,"threadId"),thread)) {
         cJSON *notice=cJSON_CreateObject();text(notice,"id",js(task,"id"));text(notice,"plugin",js(task,"plugin"));flag(notice,"deleted",1);return notice;
@@ -1432,8 +1552,8 @@ void plugins_history_context(const char *thread, cJSON *items)
 {
     if (initialized != 1 || !thread || !*thread) return;
     const cJSON *task, *match = NULL;
-    cJSON_ArrayForEach(task, field(state, "tasks"))
-        if (!strcmp(js(task, "threadId"), thread)) { if (match) return; match = task; }
+    for(unsigned k=0;k<2;k++)cJSON_ArrayForEach(task,task_collection(k))
+        if (!strcmp(js(task, "threadId"), thread) && !cJSON_IsTrue(field(task,"serviceCard"))) { if (match) return; match = task; }
     if(!match)cJSON_ArrayForEach(task,field(state,"retiredTasks"))if(!strcmp(js(task,"threadId"),thread)){match=task;break;}
     if (!match) return;
     /* History is descending. The oldest user on the final page is the initial
@@ -1443,10 +1563,38 @@ void plugins_history_context(const char *thread, cJSON *items)
         if (strcmp(js(item, "type"), "user_message")) continue;
         const cJSON *input = field(item, "input");
         if (cJSON_GetArraySize(input) == 1 &&
-            !strcmp(js(cJSON_GetArrayItem(input, 0), "text"), js(match, "goal")))
-            put(item, "pluginContext", task_message_context(match));
+            goal_matches(match,js(cJSON_GetArrayItem(input,0),"text"))) {
+            put(item,"pluginContext",task_message_context(match));
+            if(!*js(match,"goal") && cJSON_IsTrue(field(match,"conversationOnly")))
+                text((cJSON *)match,"goal",js(cJSON_GetArrayItem(input,0),"text"));
+        }
         return;
     }
+}
+static cJSON *opening_conversation(const char *key, const char *value)
+{
+    cJSON *entry;
+    cJSON_ArrayForEach(entry, opening_conversations)
+        if (!strcmp(js(entry, key), value)) return entry;
+    return NULL;
+}
+static void expire_opening_conversations(void)
+{
+    int abandoned=0;
+    for(int i=cJSON_GetArraySize(working_setups)-1;i>=0;i--){
+        cJSON *item=cJSON_GetArrayItem(working_setups,i);
+        if(!field(item,"operation") && time(NULL)-cJSON_GetNumberValue(field(item,"updatedAt"))>=3600){
+            if(rmdir(js(item,"workspace"))&&errno==ENOTEMPTY)abandoned=1;
+            cJSON_DeleteItemFromArray(working_setups,i);
+        }
+    }
+    for (int i=cJSON_GetArraySize(opening_conversations)-1; i>=0; --i) {
+        cJSON *entry=cJSON_GetArrayItem(opening_conversations,i);
+        if (time(NULL)-cJSON_GetNumberValue(field(entry,"createdAt")) < 3600) continue;
+        if(rmdir(js(entry,"workspace"))&&errno==ENOTEMPTY)abandoned=1;
+        cJSON_DeleteItemFromArray(opening_conversations,i);
+    }
+    if(abandoned && !context_scan_incomplete && !unreadable_contexts->child)clean_empty_workspaces();
 }
 static int task_create(const cJSON *req, cJSON **out)
 {
@@ -1470,15 +1618,20 @@ static int task_create(const cJSON *req, cJSON **out)
         return error(out,400,"不支持的协议");
     if (!*protocol)
         protocol = "custom";
+    int opening = cJSON_IsTrue(field(req,"conversationOnly"));
+    expire_opening_conversations();
     cJSON *task;
-    cJSON_ArrayForEach(task, field(state, "tasks")) if (!strcmp(js(task, "requestId"), nonce))
-    {
+    cJSON_ArrayForEach(task, field(state, "tasks")) if (!strcmp(js(task,"requestId"),nonce)) break;
+    if (!task) task=lookup(conversation_setups,"requestId",nonce);
+    if (!task && !opening) task=lookup(working_setups,"requestId",nonce);
+    if (!task && opening) task=opening_conversation("requestId",nonce);
+    if (task) {
         /* The creation form opts in so a retry with edits cannot continue an older request. */
         if (cJSON_IsTrue(field(req, "matchSubmission"))) {
             const cJSON *original = field(task, "submission");
             const cJSON *references = field(task, "references");
             cJSON *submitted = submission_snapshot(req);
-            int same = (empty_goal || !strcmp(js(task, "goal"), goal)) &&
+            int same = (empty_goal || goal_matches(task,goal)) &&
                 documents_only == cJSON_IsTrue(field(task, "documentsOnly")) &&
                 !strcmp(original ? js(original, "protocol") : js(task, "protocol"), protocol) &&
                 cJSON_GetArraySize(references) == cJSON_GetArraySize(files);
@@ -1496,21 +1649,32 @@ static int task_create(const cJSON *req, cJSON **out)
                 return 409;
             }
         }
+        if(opening && !*js(task,"goal") && goal_matches(task,goal))text(task,"goal",goal);
         *out = task_response(task);
         return 0;
     }
-    if (cJSON_GetArraySize(field(state, "tasks")) >= 64)
+    if (!opening && cJSON_GetArraySize(working_setups) >= 64)
         return error(out, 429, "创建任务已达 64 个上限，请继续已有任务");
+    if (opening) {
+        if (!opening_conversations) opening_conversations=cJSON_CreateArray();
+        if (!opening_conversations || cJSON_GetArraySize(opening_conversations)>=64)
+            return error(out,503,"请稍后再打开插件对话");
+    }
     char id[33], directory[768];
     if (pf_id(id))
         return error(out, 503, "无法建立工作区");
     snprintf(directory, sizeof(directory), "%s/workspaces/%s", root, id);
-    if (pf_mkdir(directory))
+    if (!opening && pf_mkdir(directory))
         return error(out, 503, "无法建立工作区");
     task = cJSON_CreateObject();
     text(task, "id", id);
     text(task, "requestId", nonce);
     text(task, "goal", goal);
+    if(opening){
+        char digest[65];pf_hash(goal,strlen(goal),digest);
+        text(task,"goalHash",digest);flag(task,"conversationOnly",1);
+        double poll=setup_poll_hint(goal);if(poll>0)put(task,"pollHint",cJSON_CreateNumber(poll));
+    }
     if (documents_only) flag(task, "documentsOnly", 1);
     text(task, "protocol", protocol);
     text(task, "phase", "draft");
@@ -1533,11 +1697,6 @@ static int task_create(const cJSON *req, cJSON **out)
             break;
         }
         close(fd);
-        int failed = uploads_reference(file.id,"task",id,goal);
-        if (failed) {
-            status = error(out, failed, "无法保存资料关联");
-            break;
-        }
         cJSON *ref = cJSON_CreateObject();
         text(ref, "name", file.name);
         text(ref, "path", file.path);
@@ -1547,12 +1706,17 @@ static int task_create(const cJSON *req, cJSON **out)
     }
     if (!status && !bounded_json(task, 16384))
         status = error(out, 413, "任务信息过长");
+    if (!status && opening) {
+        if (cJSON_AddItemToArray(opening_conversations,task)) {
+            *out=task_response(task);
+            return 0;
+        }
+        status=error(out,503,"无法准备插件对话");
+    }
     if (!status && persist_task(NULL, task))
         status = error(out, 503, "任务保存失败");
     if (status) {
-        if (cJSON_GetArraySize(references) && uploads_release_owner("task", id))
-            gw_log("Could not release attachments for an unsaved task: %s", id);
-        if (pf_remove_tree(directory))
+        if (!opening && pf_remove_tree(directory))
             gw_log("Could not remove the unsaved task workspace: %s", id);
     } else
         *out = task_response(task);
@@ -1612,11 +1776,11 @@ static cJSON *library_workspace_stats(int clean)
     size_t total=0,materials=0,builds=0,reclaimable=0,released=0;
     unsigned budget=50000;int incomplete=0,busy=cx_state_now()!=CXS_READY;const cJSON *task;
     const char *temporary[]={"build",".build",".cache"};
-    if(initialized==1)for(unsigned retired=0;retired<2;retired++)cJSON_ArrayForEach(task,field(state,retired?"retiredTasks":"tasks")){
+    if(initialized==1)for(unsigned owner=0;owner<4;owner++)cJSON_ArrayForEach(task,(owner==3?field(state,"retiredTasks"):task_collection(owner))){
         char workspace[768];if(library_workspace(task,workspace)){incomplete=1;continue;}
         int fd=open(workspace,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
         if(fd<0){if(errno!=ENOENT)incomplete=1;continue;}
-        int eligible=!busy&&(retired||library_task_idle(task));
+        int eligible=!busy&&(owner==3||library_task_idle(task));
         if(clean){
             if(eligible)for(unsigned i=0;i<3;i++)released+=library_subtree(fd,temporary[i],1,&budget,&incomplete);
         }else{
@@ -1639,43 +1803,257 @@ static cJSON *library_workspace_stats(int clean)
     else{cJSON_Delete(library_stats_cache);library_stats_cache=cJSON_Duplicate(o,1);library_stats_at=time(NULL);}
     return o;
 }
+static int index_task_materials(cJSON *task)
+{
+    char workspace[768];if(library_workspace(task,workspace))return 503;
+    cJSON *ref;int changed=0;
+    cJSON_ArrayForEach(ref,field(task,"references")){
+        if(cJSON_IsTrue(field(ref,"deleted")))continue;
+        gw_file file;const char *id=js(ref,"fileId"),*path=js(ref,"path");
+        char expected[1024];
+        if(!*id){const char *leaf=strrchr(path,'/');id=leaf?leaf+1:"";}
+        int fd=uploads_open(id,&file);
+        if(fd>=0)close(fd);
+        else if(fd!=-404)return -fd;
+        else if(strlen(js(ref,"fileId"))==32&&strspn(js(ref,"fileId"),"0123456789abcdef")==32){
+            /* Explicitly deleted indexed material stays deleted, including old
+             * tasks that still have an independent materials/ copy. */
+            flag(ref,"deleted",1);changed=1;continue;
+        }
+        else{
+            const char *leaf=strrchr(path,'/');
+            if(!leaf||strlen(leaf+1)!=32||strspn(leaf+1,"0123456789abcdef")!=32)return 503;
+            snprintf(expected,sizeof(expected),"%s/materials/%s",workspace,leaf+1);
+            if(strcmp(path,expected))return 503;
+            struct stat st;
+            if(lstat(expected,&st)){
+                if(errno!=ENOENT && errno!=ENOTDIR)return 503;
+                flag(ref,"deleted",1);changed=1;continue;
+            }
+            int error=uploads_import_material(path,js(ref,"name"),js(ref,"mime"),&file);if(error)return error;
+        }
+        int error=uploads_reference(file.id,"task",js(task,"id"),js(task,"goal"));if(error)return error;
+        if(strcmp(js(ref,"fileId"),file.id)){text(ref,"fileId",file.id);changed=1;}
+    }
+    if(changed&&task_save(task))return 503;
+    return 0;
+}
 static int library_migrate(void)
 {
     if(initialized!=1)return 0;
-    cJSON *task;cJSON_ArrayForEach(task,field(state,"tasks")){
-        char workspace[768];if(library_workspace(task,workspace))return 503;
-        cJSON *ref;int changed=0;
-        cJSON_ArrayForEach(ref,field(task,"references")){
-            if(cJSON_IsTrue(field(ref,"deleted")))continue;
-            gw_file file;const char *id=js(ref,"fileId"),*path=js(ref,"path");
-            char expected[1024];
-            if(!*id){const char *leaf=strrchr(path,'/');id=leaf?leaf+1:"";}
-            int fd=uploads_open(id,&file);
-            if(fd>=0)close(fd);
-            else if(fd==-404&&strlen(js(ref,"fileId"))==32&&strspn(js(ref,"fileId"),"0123456789abcdef")==32){
-                /* Explicitly deleted indexed material stays deleted, including old
-                 * tasks that still have an independent materials/ copy. */
-                flag(ref,"deleted",1);changed=1;continue;
-            }
-            else{
-                const char *leaf=strrchr(path,'/');
-                if(!leaf||strlen(leaf+1)!=32||strspn(leaf+1,"0123456789abcdef")!=32)return 503;
-                snprintf(expected,sizeof(expected),"%s/materials/%s",workspace,leaf+1);
-                if(strcmp(path,expected))return 503;
-                int error=uploads_import_material(path,js(ref,"name"),js(ref,"mime"),&file);if(error)return error;
-            }
-            int error=uploads_reference(file.id,"task",js(task,"id"),js(task,"goal"));if(error)return error;
-            if(strcmp(js(ref,"fileId"),file.id)){text(ref,"fileId",file.id);changed=1;}
-        }
-        if(changed&&task_save(task))return 503;
+    cJSON *task;
+    cJSON_ArrayForEach(task,field(state,"tasks")){
+        int code=index_task_materials(task);if(code)return code;
     }
     return 0;
+}
+/* Nonempty workspaces left by older releases need an owner for storage
+ * accounting. Keep unidentified source files, even after temporary builds
+ * have been reclaimed. A recorded chat or package has its usual lifetime. */
+static cJSON *workspace_owner(const char *id,const char *path,const char *plugin,const char *thread)
+{
+    cJSON *owner=cJSON_CreateObject();
+    text(owner,"id",id);text(owner,"workspace",path);
+    if(*plugin)text(owner,"plugin",plugin);
+    if(*thread)text(owner,"ownerThread",thread);
+    if(!*thread && !*plugin)flag(owner,"recoveredSource",1);
+    flag(owner,"cleanupPending",1);
+    return owner;
+}
+static cJSON *cleanup_owners(void)
+{
+    cJSON *list=field(state,"retiredTasks");
+    return list?list:cJSON_AddArrayToObject(state,"retiredTasks");
+}
+static cJSON *legacy_workspace_threads(const char *directory)
+{
+    /* Only old, ownerless nonempty workspaces reach this lookup. Read the
+     * Codex cwd index once, without reading messages or opening a live chat. */
+    static char script[]=
+        "import json,pathlib,sqlite3,sys\n"
+        "home,root=map(pathlib.Path,sys.argv[1:]); matches={}\n"
+        "for db in home.glob('state_*.sqlite'):\n"
+        " try:\n"
+        "  with sqlite3.connect(db.as_uri()+'?mode=ro',uri=True,timeout=0.1) as conn:\n"
+        "   for cwd,tid in conn.execute('select cwd,id from threads where substr(cwd,1,?)=?',(len(str(root))+1,str(root)+'/')):\n"
+        "    p=pathlib.Path(cwd)\n"
+        "    if p.parent==root: matches.setdefault(p.name,set()).add(tid)\n"
+        " except sqlite3.Error: sys.exit(1)\n"
+        "print(json.dumps({k:next(iter(v)) for k,v in matches.items() if len(v)==1}))\n";
+    char *argv[]={"/usr/bin/python3","-I","-c",script,codex_home,(char *)directory,NULL};
+    char *data=NULL;cJSON *threads=NULL;
+    if(!pf_run(argv,user_home,&data,256u*1024u,2000,0) && data)threads=gw_json_parse(data,strlen(data));
+    free(data);return threads;
+}
+static void clean_empty_workspaces(void)
+{
+    char path[640];snprintf(path,sizeof(path),"%s/workspaces",root);
+    int fd=open(path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0){workspace_scan_needed=errno!=ENOENT;return;}
+    DIR *dir=fdopendir(fd);if(!dir){close(fd);return;}
+    workspace_scan_needed=0;
+    struct dirent *entry;
+    cJSON *threads=NULL;int checked=0;
+    while((entry=readdir(dir))){
+        const char *id=entry->d_name;
+        if(!workspace_id(id)||find("tasks",id)||find("retiredTasks",id)||lookup(opening_conversations,"id",id))continue;
+        if(!unlinkat(fd,id,AT_REMOVEDIR) || (errno!=ENOTEMPTY && errno!=EEXIST))continue;
+        char workspace[768],manifest[896];
+        snprintf(workspace,sizeof(workspace),"%s/%s",path,id);
+        snprintf(manifest,sizeof(manifest),"%s/package/gateway-plugin.json",workspace);
+        cJSON *m=pf_json(manifest,16384);
+        const cJSON *pkg=find("plugins",js(m,"id"));
+        if(!checked){threads=legacy_workspace_threads(path);checked=1;}
+        const char *thread=js(threads,id);
+        if(strlen(thread)>=80)thread="";
+        if(pkg && !cJSON_Compare(m,field(pkg,"manifest"),1))pkg=NULL;
+        cJSON *owner=workspace_owner(id,workspace,pkg?js(pkg,"id"):"",thread);
+        /* A matching manifest alone cannot establish ownership of loose
+         * original documents beside the package. */
+        if(!*thread)flag(owner,"recoveredSource",1);
+        cJSON_Delete(m);
+        cJSON *list=cleanup_owners();
+        if(!cJSON_AddItemToArray(list,owner)){cJSON_Delete(owner);workspace_scan_needed=1;break;}
+        if(save()){cJSON_Delete(cJSON_DetachItemViaPointer(list,owner));workspace_scan_needed=1;break;}
+        library_stats_at=0;
+    }
+    closedir(dir);cJSON_Delete(threads);
+}
+static int retire_legacy_workspace(cJSON *list,int index,cJSON *task,const char *path)
+{
+    cJSON *owner=NULL,*owners=cleanup_owners();
+    if(rmdir(path) && errno!=ENOENT){
+        if(errno!=ENOTEMPTY && errno!=EEXIST)return -1;
+        owner=workspace_owner(js(task,"id"),path,js(task,"plugin"),js(task,"threadId"));
+        if(!cJSON_AddItemToArray(owners,owner)){cJSON_Delete(owner);return -1;}
+    }
+    cJSON_DetachItemViaPointer(list,task);
+    if(save()){
+        if(owner)cJSON_Delete(cJSON_DetachItemViaPointer(owners,owner));
+        cJSON_InsertItemInArray(list,index,task);return -1;
+    }
+    cJSON_Delete(task);return 0;
+}
+static int save_bound_setup(cJSON *old,const cJSON *setup)
+{
+    const char *thread=js(setup,"threadId"),*added[GW_FILES_MAX];
+    size_t count=0;int code=0;
+    const cJSON *ref;
+    cJSON_ArrayForEach(ref,field(setup,"references")){
+        if(cJSON_IsTrue(field(ref,"deleted")))continue;
+        int inserted=0;
+        const char *id=js(ref,"fileId");
+        code=count==GW_FILES_MAX?400:uploads_add_thread_reference(id,thread,&inserted);
+        if(code)break;
+        if(inserted)added[count++]=id;
+    }
+    if(!code && persist_context(old,setup))code=503;
+    if(code)while(count)uploads_remove_thread_reference(added[--count],thread);
+    return code;
+}
+static int remove_task_mirror(const char *workspace)
+{
+    int fd=open(workspace,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if(fd<0)return errno==ENOENT?0:-1;
+    int code=unlinkat(fd,"task.json",0);
+    if(!code)code=fsync(fd);
+    else if(errno==ENOENT)code=0;
+    close(fd);return code;
+}
+static cJSON *native_manifest(const cJSON *definition);
+static int install_native_definition(const cJSON *m,cJSON *task,const char *base_hash,cJSON **out);
+static int migrate_creation_chat(cJSON *task)
+{
+    const cJSON *draft=field(task,"nativeDraft"),*pkg=find("plugins",js(draft,"id"));
+    if(legacy_service_setup(task) && !field(task,"serviceCard")){
+        flag(task,"serviceCard",1);return task_save(task);
+    }
+    int unfinished=strcmp(js(task,"phase"),"installed") && !*js(task,"plugin") && !*js(task,"setupInstance");
+    if(unfinished && !field(task,"createOnly") && !field(task,"serviceCard") &&
+       !field(task,"definitionBase") && !pkg && !hash_name(js(task,"requestId"),64)){
+        flag(task,"createOnly",1);
+        if(task_save(task))return -1;
+    }
+    if(unfinished && cJSON_IsTrue(field(task,"createOnly")) && draft && !pkg &&
+       !cJSON_GetArraySize(field(task,"questions")) && !field(task,"pendingCreationInstall")){
+        flag(task,"pendingCreationInstall",1);
+        if(task_save(task))return -1;
+    }
+    if(!cJSON_IsTrue(field(task,"pendingCreationInstall")))return field(task,"unsaved")?task_save(task):0;
+    if(unfinished && draft){
+        cJSON *m=native_manifest(draft),*reply=NULL;
+        char why[192];
+        int conflict=pkg && (!cJSON_IsTrue(field(pkg,"installed")) || !cJSON_Compare(field(pkg,"manifest"),m,1));
+        if(conflict || !descriptor(m) || !plugin_native_validate_draft(m,why,sizeof(why))){
+            /* Leave the draft available to correct in its own conversation. */
+            cJSON_DeleteItemFromObjectCaseSensitive(task,"pendingCreationInstall");
+            cJSON_Delete(m);
+            return task_phase(task,"needs_input",conflict?"插件 ID 已被使用，请在对话中选择新 ID":"请在对话中补齐插件定义",NULL);
+        }
+        int code=install_native_definition(m,task,"",&reply);
+        cJSON_Delete(m);cJSON_Delete(reply);
+        if(code)return -1;
+    }
+    cJSON_DeleteItemFromObjectCaseSensitive(task,"pendingCreationInstall");
+    return task_save(task);
+}
+static int upgrade_conversation_storage(void)
+{
+    const int previous_schema=field(state,"schema")?field(state,"schema")->valueint:1;
+    if(previous_schema>=4)return 0;
+    cJSON *legacy=field(state,"tasks"),*task;
+    for(int i=cJSON_GetArraySize(legacy)-1;i>=0;i--){
+        task=cJSON_GetArrayItem(legacy,i);
+        const char *thread=js(task,"threadId");
+        char path[768],hash[65];
+        if(!*thread){
+            if(library_workspace(task,path) || index_task_materials(task) ||
+               uploads_release_owner("task",js(task,"id")) || remove_task_mirror(path))return -1;
+            if(retire_legacy_workspace(legacy,i,task,path))return -1;
+            continue;
+        }
+        if(library_workspace(task,path)||index_task_materials(task))return -1;
+        cJSON *next=cJSON_Duplicate(task,1);if(!next)return -1;
+        flag(next,"conversationOnly",1);pf_hash(js(task,"goal"),strlen(js(task,"goal")),hash);text(next,"goalHash",hash);
+        double poll=setup_poll_hint(js(task,"goal"));if(poll>0)put(next,"pollHint",cJSON_CreateNumber(poll));
+        if(legacy_service_setup(task))flag(next,"serviceCard",1);
+        int code=save_bound_setup(lookup(conversation_setups,"id",js(task,"id")),next);
+        cJSON_Delete(next);if(code)return -1;
+        if(cJSON_GetArraySize(field(task,"references")) && uploads_release_owner("task",js(task,"id")))return -1;
+        if(remove_task_mirror(path))return -1;
+        cJSON_DetachItemViaPointer(legacy,task);
+        if(save()){cJSON_InsertItemInArray(legacy,i,task);return -1;}
+        cJSON_Delete(task);
+    }
+    /* Old task tombstones may still hold the user's text and upload ownership.
+     * Transfer live references to their chat, then forget the record. Source
+     * files are independent of this bookkeeping. */
+    cJSON *retired=field(state,"retiredTasks");
+    for(int i=cJSON_GetArraySize(retired)-1;i>=0;i--){
+        task=cJSON_GetArrayItem(retired,i);
+        if(!field(task,"deleted")&&!field(task,"goal")&&!field(task,"threadId"))continue;
+        char path[768];if(library_workspace(task,path)||index_task_materials(task))return -1;
+        const char *thread=js(task,"threadId");const cJSON *ref;
+        if(*thread)cJSON_ArrayForEach(ref,field(task,"references")){
+            if(!cJSON_IsTrue(field(ref,"deleted"))&&uploads_reference(js(ref,"fileId"),"thread",thread,""))return -1;
+        }
+        if(uploads_release_owner("task",js(task,"id"))||remove_task_mirror(path))return -1;
+        if(retire_legacy_workspace(retired,i,task,path))return -1;
+    }
+    if(context_scan_incomplete||unreadable_contexts->child)return -1;
+    int pending=0;
+    cJSON_ArrayForEach(task,conversation_setups)if(migrate_creation_chat(task))pending=1;
+    if(pending)return -1;
+    clean_unreferenced_versions();
+    put(state,"schema",cJSON_CreateNumber(4));
+    if(!save())return 0;
+    put(state,"schema",cJSON_CreateNumber(previous_schema));return -1;
 }
 /* Retired entries retain only history context and durable cleanup ownership.
  * They are not creation tasks and do not consume the creation-task limit. */
 static int retired_keep_workspace(const cJSON *task)
 {
-    if(*js(task,"threadId"))return 1;
+    if(*js(task,"threadId")||*js(task,"ownerThread")||cJSON_IsTrue(field(task,"recoveredSource")))return 1;
     const char *plugin=js(task,"plugin");if(!*plugin)return 0;
     if(cJSON_IsTrue(field(find("plugins",plugin),"installed")))return 1;
     const cJSON *in;cJSON_ArrayForEach(in,field(state,"instances"))if(!strcmp(js(in,"plugin"),plugin))return 1;
@@ -1695,7 +2073,10 @@ static int retired_cleanup(cJSON *task)
     if(uploads_release_owner("task",js(task,"id")))return -1;
     int rootfd=open(root,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);if(rootfd<0)return -1;
     int parent=openat(rootfd,"workspaces",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);close(rootfd);
-    if(parent<0)return -1;
+    if(parent<0){
+        if(errno!=ENOENT)return -1;
+        flag(task,"cleanupPending",0);flag(task,"workspaceRetained",0);return 1;
+    }
     int fd=openat(parent,js(task,"id"),O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if(fd<0){int missing=errno==ENOENT;close(parent);if(!missing)return -1;keep=0;}
     else {
@@ -1706,7 +2087,12 @@ static int retired_cleanup(cJSON *task)
             if(unlinkat(fd,"task.json",0)&&errno!=ENOENT)incomplete=1;
         } else (void)library_walk(fd,1,0,&budget,&incomplete);
         close(fd);
-        if(!keep&&unlinkat(parent,js(task,"id"),AT_REMOVEDIR)&&errno!=ENOENT)incomplete=1;
+        if (!keep || !*js(task,"threadId")) {
+            /* An installed native plugin usually leaves only an empty workspace.
+             * Keep ownership only when the installed plugin has files there. */
+            if (!unlinkat(parent,js(task,"id"),AT_REMOVEDIR) || errno==ENOENT) keep=0;
+            else if (!keep || (errno!=ENOTEMPTY && errno!=EEXIST)) incomplete=1;
+        }
         if(fsync(parent))incomplete=1;
         close(parent);if(incomplete)return -1;
     }
@@ -1716,7 +2102,9 @@ static void retired_cleanup_pending(void)
 {
     cJSON *tasks=field(state,"retiredTasks");int changed=0;
     for(int i=cJSON_GetArraySize(tasks)-1;i>=0;i--) {
-        cJSON *task=cJSON_GetArrayItem(tasks,i);int result=retired_cleanup(task);
+        cJSON *task=cJSON_GetArrayItem(tasks,i);
+        if(field(task,"goal")||field(task,"deleted")||*js(task,"threadId"))continue; /* legacy ownership is migrated first */
+        int result=retired_cleanup(task);
         if(result>0)changed=1;
         if(!*js(task,"threadId")&&!cJSON_IsTrue(field(task,"cleanupPending"))&&!cJSON_IsTrue(field(task,"workspaceRetained"))) {
             cJSON_DeleteItemFromArray(tasks,i);changed=1;
@@ -1724,12 +2112,86 @@ static void retired_cleanup_pending(void)
     }
     if(changed&&(save()!=0))gw_log("Deleted task cleanup state could not be saved");
 }
+/* Once a conversation is deleted, keep only the ownership needed to clean its
+ * files. The installed package and its configured instances have their own state. */
+int plugins_release_thread(const char *thread)
+{
+    if (!thread || !*thread || strlen(thread) >= 80) return 400;
+    if (!initialized) return 0;
+    if (initialized != 1) return 503;
+    cJSON *pending;
+    cJSON_ArrayForEach(pending,opening_conversations){
+        if(!field(pending,"startAt"))continue;
+        cJSON *deleted=field(pending,"deletedDuringStart");
+        if(!deleted)deleted=cJSON_AddObjectToObject(pending,"deletedDuringStart");
+        if(!deleted || (!field(deleted,thread) && !cJSON_AddBoolToObject(deleted,thread,1)))return 503;
+    }
+    const char *collections[] = {"tasks", "retiredTasks"};
+    const cJSON *item;
+    int found = 0;
+    for (unsigned k=0; k<2; ++k)
+        cJSON_ArrayForEach(item,field(state,collections[k]))
+            if (!strcmp(js(item,"ownerThread"),thread) || !strcmp(js(item,"threadId"),thread) ||
+                (!*js(item,"threadId") && !strcmp(js(item,"deletedThreadId"),thread))) found=1;
+    char name[70];context_filename(thread,name);
+    int has_context=lookup(conversation_setups,"threadId",thread)!=NULL||field(unreadable_contexts,name);
+    if(context_scan_incomplete && remove_context(thread))return 503;
+    if (!found && !has_context) return 0;
+
+    cJSON *next=cJSON_Duplicate(state,1);
+    if (!next) return 503;
+    cJSON *cleanup=field(next,"retiredTasks");
+    if (!cleanup) cleanup=cJSON_AddArrayToObject(next,"retiredTasks");
+    if (!cJSON_IsArray(cleanup)) {cJSON_Delete(next);return 503;}
+    for (int k=1; k>=0; --k) {
+        cJSON *list=field(next,collections[k]);
+        for (int i=cJSON_GetArraySize(list)-1; i>=0; --i) {
+            cJSON *old=cJSON_GetArrayItem(list,i);
+            if (strcmp(js(old,"ownerThread"),thread) && strcmp(js(old,"threadId"),thread) &&
+                (*js(old,"threadId") || strcmp(js(old,"deletedThreadId"),thread))) continue;
+            cJSON *owner=cJSON_CreateObject();
+            if (!owner || !cJSON_AddStringToObject(owner,"id",js(old,"id")) ||
+                !cJSON_AddStringToObject(owner,"workspace",js(old,"workspace")) ||
+                !cJSON_AddStringToObject(owner,"plugin",js(old,"plugin")) ||
+                !cJSON_AddBoolToObject(owner,"cleanupPending",1) ||
+                !cJSON_AddItemToArray(cleanup,owner)) {
+                cJSON_Delete(owner);cJSON_Delete(next);return 503;
+            }
+            cJSON_DeleteItemFromArray(list,i);
+        }
+    }
+    cJSON *setup;
+    cJSON_ArrayForEach(setup,conversation_setups){
+        if(strcmp(js(setup,"threadId"),thread)||lookup(cleanup,"id",js(setup,"id")))continue;
+        cJSON *owner=cJSON_CreateObject();
+        if(!owner || !cJSON_AddStringToObject(owner,"id",js(setup,"id")) ||
+           !cJSON_AddStringToObject(owner,"workspace",js(setup,"workspace")) ||
+           !cJSON_AddStringToObject(owner,"plugin",js(setup,"plugin")) ||
+           !cJSON_AddBoolToObject(owner,"cleanupPending",1) || !cJSON_AddItemToArray(cleanup,owner)){
+            cJSON_Delete(owner);cJSON_Delete(next);return 503;
+        }
+    }
+    cJSON *previous=state;state=next;
+    if (save()) {state=previous;cJSON_Delete(next);return 503;}
+    cJSON_Delete(previous);
+    if(has_context){
+        if(remove_context(thread))return 503;
+        while((setup=lookup(conversation_setups,"threadId",thread)))
+            cJSON_Delete(cJSON_DetachItemViaPointer(conversation_setups,setup));
+    }
+    library_stats_at=0;
+    retired_cleanup_pending();
+    httpd_broadcast("plugins_changed","{}");
+    httpd_broadcast("library_changed","{}");
+    return 0;
+}
 static int task_delete(const cJSON *req,cJSON **out)
 {
     const char *id=js(req,"id");
     if(!cJSON_IsTrue(field(req,"confirm"))||strlen(id)!=32||strspn(id,"0123456789abcdef")!=32)
         return error(out,400,"请明确确认删除创建任务");
     cJSON *task=find("tasks",id),*retired=find("retiredTasks",id);
+    if(cJSON_IsTrue(field(task,"conversationOnly")))return error(out,409,"请从会话历史删除该对话");
     if(task) {
         char running[80];cx_state_t connection=cx_connection_snapshot(running,sizeof(running));
         if(field(task,"operation")||(connection==CXS_TURN_RUNNING&&
@@ -1740,11 +2202,10 @@ static int task_delete(const cJSON *req,cJSON **out)
         cJSON *history=field(state,"retiredTasks");
         if(history&&!cJSON_IsArray(history))return error(out,503,"任务清理记录不可用");
         if(!history){history=cJSON_CreateArray();put(state,"retiredTasks",history);}
-        retired=cJSON_CreateObject();const char *keys[]={"id","goal","protocol","workspace","threadId","plugin","submission","references","answers"};
+        retired=cJSON_CreateObject();const char *keys[]={"id","workspace","plugin"};
         for(unsigned i=0;i<sizeof(keys)/sizeof(keys[0]);i++)if(field(task,keys[i]))put(retired,keys[i],cJSON_Duplicate(field(task,keys[i]),1));
-        flag(retired,"deleted",1);flag(retired,"cleanupPending",1);
-        put(retired,"deletedAt",cJSON_CreateNumber((double)time(NULL)));
-        cJSON *tasks=field(state,"tasks");int position=0;
+        flag(retired,"cleanupPending",1);
+        cJSON *tasks=lookup(working_setups,"id",id)==task?working_setups:field(state,"tasks");int position=0;
         for(cJSON *item=tasks->child;item&&item!=task;item=item->next)position++;
         cJSON_DetachItemViaPointer(tasks,task);cJSON_AddItemToArray(history,retired);
         if(save()) {
@@ -1777,7 +2238,7 @@ int plugins_library(const cJSON *request,cJSON **out)
     if(!strcmp(action,"storage")||!strcmp(action,"cleanup-preview"))text(req,"action","list");
     int code=uploads_library(req,out);cJSON_Delete(req);
     if(!code&&deleting){
-        cJSON *task;cJSON_ArrayForEach(task,field(state,"tasks")){
+        cJSON *task;for(unsigned k=0;k<3&&!code;k++)cJSON_ArrayForEach(task,task_collection(k)){
             cJSON *ref;int changed=0;
             cJSON_ArrayForEach(ref,field(task,"references")){
                 const cJSON *alias;cJSON_ArrayForEach(alias,field(deleting,"aliases"))
@@ -1789,6 +2250,14 @@ int plugins_library(const cJSON *request,cJSON **out)
         }
     }
     cJSON_Delete(deleting);if(code)return code;
+    if(!strcmp(action,"detail")){
+        cJSON *ref;
+        cJSON_ArrayForEach(ref,field(*out,"references"))if(!strcmp(js(ref,"kind"),"task")){
+            const cJSON *owner=find("tasks",js(ref,"owner"));
+            if(*js(owner,"threadId"))text(ref,"threadId",js(owner,"threadId"));
+            else if(owner)flag(ref,"unbound",1);
+        }
+    }
     if(!strcmp(action,"cleanup")){
         if(cJSON_IsTrue(field(request,"includeBuild"))){
             cJSON *clean=library_workspace_stats(1);
@@ -1806,21 +2275,28 @@ int plugins_thread(const cJSON *request, cJSON **out)
 {
     if (initialized != 1)
         return error(out, 503, "插件存储不可用");
-    cJSON *task = find("tasks", js(request, "pluginTaskId"));
+    const char *id=js(request,"pluginTaskId");
+    cJSON *task = find("tasks",id);
+    cJSON *pending=task?NULL:opening_conversation("id",id);
+    if (!task) task=pending;
     if (!task)
         return error(out, 404, "创建任务不存在");
-    if (cJSON_IsTrue(field(request, "reuseBound")) && *js(task, "threadId")) {
+    if ((cJSON_IsTrue(field(request, "reuseBound")) || cJSON_IsTrue(field(task,"conversationOnly"))) && *js(task, "threadId")) {
         *out = cJSON_CreateObject();
         text(cJSON_AddObjectToObject(*out, "thread"), "id", js(task, "threadId"));
         put(*out, "pluginTask", task_response(task));
         return 0;
     }
+    if(pending && *js(pending,"startedThread")){
+        cJSON *peer=cJSON_CreateObject();
+        text(cJSON_AddObjectToObject(peer,"thread"),"id",js(pending,"startedThread"));
+        int code=plugins_thread_started(id,peer,out);cJSON_Delete(peer);return code;
+    }
     char context[GW_DEVELOPER_INSTRUCTIONS_MAX + 1];
     int context_size = snprintf(
         context, sizeof(context),
         "This conversation implements gateway plugin task %s. Read "
-        "%s/plugins/gateway-plugin-builder/skills/gateway-plugin-builder/SKILL.md, then task.json in the "
-        "working directory. For supported built-in protocols from list.protocols, prepare a native definition via "
+        "%s/plugins/gateway-plugin-builder/skills/gateway-plugin-builder/SKILL.md, then call gateway_plugins task.get with the ID above for inputs, references and configuration. For supported built-in protocols from list.protocols, prepare a native definition via "
         "native.prepare, including confirmed connection config when available. Read the returned setup "
         "readiness and missing configuration. Reuse task answers and ask "
         "only missing facts in conversation; do not ask users to complete a blank plugin form. "
@@ -1837,14 +2313,11 @@ int plugins_thread(const cJSON *request, cJSON **out)
         "privately. Never ask for credentials in chat. Broker alone does not map collected variables to topics. "
         "The conversation shows a configuration confirmation card. Direct users to review that card and "
         "confirm collection or service startup there; do not send them to another page to repeat existing parameters. "
-        "Do not call task.activate, install, trial or start until explicitly requested. "
-        "Do not generate C/Wasm for a supported built-in protocol. "
-        "The user has requested creation of a communication plugin. Keep source, tests, build evidence and "
-        "task progress in this workspace. "
-        "A replacement conversation continues this same saved task. Preserve its configuration, plugin and "
-        "instances; do not create another task, reinstall or restart anything unless requested. "
-        "Use the gateway_plugins MCP tool or /usr/local/gw-agent/gw-agent --plugin request for durable "
-        "progress and questions. "
+        "Creating a new plugin installs it by default. native.prepare installs the validated definition. "
+        "For a new custom plugin, build, test and install its package. Report the installed ID and version. "
+        "Create the device or start communication only when the user confirms its configuration. "
+        "Use a new plugin ID. To edit an existing package, attach it with the chat composer's + menu. "
+        "Keep custom source, tests and build evidence in this workspace. "
         "When task.protocol is auto, identify the protocol and client/server role from the goal and "
         "materials first. Ask when ambiguous. Persist the confirmed protocol with task.update before "
         "native.prepare or custom development; auto is not a custom protocol. "
@@ -1863,9 +2336,57 @@ int plugins_thread(const cJSON *request, cJSON **out)
     if (context_size < 0 || (size_t)context_size >= sizeof(context))
         return error(out, 500, "插件任务指令超过内部长度限制");
     *out = cJSON_CreateObject();
+    if(pending){
+        if(pf_mkdir(js(pending,"workspace"))){cJSON_Delete(*out);return error(out,503,"无法建立工作区");}
+        put(pending,"startAt",cJSON_CreateNumber((double)time(NULL)));
+        text(*out,"pendingPluginId",id);
+    }
     text(*out, "cwd", js(task, "workspace"));
     text(*out, "developerInstructions", context);
     return 0;
+}
+/* Only the storage worker receiving a successful connector reply (or the
+ * current turn's service-card tool) may materialize a conversation binding. */
+static int bind_conversation(const char *id,const char *thread,int service,cJSON **out)
+{
+    if(!*thread||strlen(thread)>=80)return error(out,400,"无效会话标识");
+    cJSON *bound=find("tasks",id);
+    if(bound){
+        if(strcmp(js(bound,"threadId"),thread))return task_thread_conflict(out,bound);
+        *out=task_response(bound);return 0;
+    }
+    cJSON *pending=opening_conversation("id",id);
+    if(!pending||(!service&&!field(pending,"startAt")))return error(out,404,"插件对话已失效");
+    if(field(field(pending,"deletedDuringStart"),thread)){
+        (void)rmdir(js(pending,"workspace"));
+        cJSON_Delete(cJSON_DetachItemViaPointer(opening_conversations,pending));
+        return error(out,404,"插件对话已失效");
+    }
+    if(!service)text(pending,"startedThread",thread);
+    cJSON *next=cJSON_Duplicate(pending,1);if(!next)return error(out,503,"无法保存对话配置");
+    cJSON_DeleteItemFromObjectCaseSensitive(next,"startedThread");
+    cJSON_DeleteItemFromObjectCaseSensitive(next,"deletedDuringStart");
+    cJSON_DeleteItemFromObjectCaseSensitive(next,"startAt");
+    text(next,"threadId",thread);text(next,"phase","working");
+    if(service)flag(next,"serviceCard",1);
+    else flag(next,"createOnly",1);
+    int code=save_bound_setup(NULL,next);
+    if(code){cJSON_Delete(next);return error(out,code,"无法保存对话配置");}
+    cJSON_Delete(cJSON_DetachItemViaPointer(opening_conversations,pending));
+    *out=task_response(next);cJSON_Delete(next);return 0;
+}
+int plugins_thread_started(const char *id,const cJSON *result,cJSON **out)
+{
+    const cJSON *thread=field(result,"thread");
+    cJSON *setup=NULL;int code=bind_conversation(id,js(thread,"id"),0,&setup);
+    if(code==409 && field(setup,"task")){
+        cJSON *winner=field(setup,"task");*out=cJSON_CreateObject();
+        text(cJSON_AddObjectToObject(*out,"thread"),"id",js(winner,"threadId"));
+        put(*out,"pluginTask",cJSON_Duplicate(winner,1));cJSON_Delete(setup);return 0;
+    }
+    if(code){*out=setup;return code;}
+    *out=cJSON_CreateObject();flag(*out,"ok",1);put(*out,"boundPluginTask",setup);
+    put(*out,"thread",cJSON_Duplicate(thread,1));return 0;
 }
 static cJSON *native_manifest(const cJSON *definition)
 {
@@ -1883,11 +2404,78 @@ static cJSON *native_manifest(const cJSON *definition)
     put(m,"tools",plugin_native_tools(js(m,"protocol")));
     return m;
 }
+/* Only native definition fields are editable. A package can also contain vendor
+ * manifests, skills, documentation and other source files. */
+static cJSON *merge_native_definition(const cJSON *original,const cJSON *definition)
+{
+    cJSON *result=original?cJSON_Duplicate(original,1):cJSON_CreateObject();
+    const char *optional[]={"points","subscriptions","publications"};
+    for(size_t i=0;i<sizeof(optional)/sizeof(*optional);i++)
+        if(!field(definition,optional[i]))cJSON_DeleteItemFromObjectCaseSensitive(result,optional[i]);
+    const cJSON *entry;
+    cJSON_ArrayForEach(entry,definition)put(result,entry->string,cJSON_Duplicate(entry,1));
+    return result;
+}
+static int install_native_definition(const cJSON *m,cJSON *task,const char *base_hash,cJSON **out)
+{
+    cJSON *pkg=find("plugins",js(m,"id"));
+    const cJSON *original=field(pkg,"manifest");
+    if(pkg && (!cJSON_IsTrue(field(pkg,"installed")) || strcmp(js(original,"runtime"),"native")))
+        return error(out,409,"目标插件已卸载或类型不同，请重新读取插件");
+    if(!pkg && *base_hash)return error(out,409,"目标插件已卸载，请重新读取插件");
+    cJSON *manifest=merge_native_definition(original,m);
+    int code=0;
+    if(pkg && cJSON_Compare(original,manifest,1)){
+        *out=cJSON_Duplicate(pkg,1);
+    }else if(pkg && strcmp(base_hash,js(pkg,"packageHash"))){
+        code=error(out,409,"插件已更新，请重新读取插件并使用当前 baseHash 修改");
+    }else{
+        char nonce[33],directory[1024],path[1200];
+        if(pf_id(nonce)){cJSON_Delete(manifest);return error(out,503,"无法暂存插件");}
+        snprintf(directory,sizeof(directory),"%s/incoming/native-%s",root,nonce);
+        snprintf(path,sizeof(path),"%s/.codex-plugin/plugin.json",directory);
+        cJSON *cm=NULL;
+        if(pkg){
+            if(!pf_copy_tree(js(pkg,"directory"),directory))cm=pf_json(path,16384);
+        }else cm=cJSON_CreateObject();
+        if(!cJSON_IsObject(cm))code=error(out,503,"无法读取原插件包");
+        else{
+            text(cm,"name",js(m,"id"));text(cm,"version",js(m,"version"));
+            if(!pkg || !strcmp(js(cm,"description"),js(original,"name")))text(cm,"description",js(m,"name"));
+            int failed=pf_save(path,cm);
+            snprintf(path,sizeof(path),"%s/gateway-plugin.json",directory);
+            if(failed||pf_save(path,manifest))code=error(out,503,"无法保存插件描述");
+            else{
+                cJSON *install=cJSON_CreateObject();text(install,"action","install");text(install,"directory",directory);
+                if(*base_hash)text(install,"baseHash",base_hash);
+                code=plugins_action(install,out);cJSON_Delete(install);
+            }
+        }
+        cJSON_Delete(cm);(void)pf_remove_tree(directory);
+    }
+    cJSON_Delete(manifest);
+    if(!code && task && task_phase(task,"installed","插件已保存，设备配置可在对话中继续",js(m,"id"))){
+        cJSON_Delete(*out);return error(out,503,"插件已保存，无法保存对话配置，请重试");
+    }
+    return code;
+}
+/* A creation chat may only retry installation of its own exact definition.
+ * An explicitly attached installed package is edited from its current revision. */
+static int creation_conflict(const cJSON *task,const cJSON *m,const cJSON *pkg)
+{
+    if(!cJSON_IsTrue(field(task,"createOnly")))return 0;
+    if(*js(task,"plugin")&&strcmp(js(task,"plugin"),js(m,"id")))return 1;
+    if(!pkg)return 0;
+    const cJSON *draft=field(task,"nativeDraft");
+    return !cJSON_IsTrue(field(pkg,"installed")) || !cJSON_Compare(field(pkg,"manifest"),m,1) ||
+        (strcmp(js(task,"plugin"),js(m,"id")) && (!draft || !cJSON_Compare(draft,m,1)));
+}
 static int native_action(const cJSON *req,cJSON **out)
 {
     const char *action=js(req,"action");
     if(!strcmp(action,"native.save")) {
         const cJSON *task=find("tasks",js(req,"taskId"));
+        if(*js(req,"taskId")&&!task)return error(out,404,"创建任务不存在");
         if(task&&!strcmp(js(task,"protocol"),"auto"))return error(out,409,"请先识别并确认任务协议");
     }
     if(!strcmp(action,"native.trial.get")||!strcmp(action,"native.trial.stop")) {
@@ -1908,12 +2496,14 @@ static int native_action(const cJSON *req,cJSON **out)
         if(!*js(m,"protocol"))text(m,"protocol",js(task,"protocol"));
         if(!strcmp(js(m,"protocol"),"local-io")&&!field(field(req,"definition"),"points"))put(m,"points",plugin_local_io_points());
         if(strcmp(js(task,"protocol"),js(m,"protocol"))) { cJSON_Delete(m);return error(out,400,"任务协议不一致"); }
+        const cJSON *prior=field(task,"nativeDraft");
+        if(!prior)prior=field(find("plugins",js(task,"plugin")),"manifest");
         if(!*js(m,"id")) {
-            const char *existing=js(field(task,"nativeDraft"),"id");
+            const char *existing=js(prior,"id");
             char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
             text(m,"id",*existing?existing:generated);
         }
-        if(!*js(m,"version"))text(m,"version",*js(field(task,"nativeDraft"),"version")?js(field(task,"nativeDraft"),"version"):"1.0.0");
+        if(!*js(m,"version"))text(m,"version",*js(prior,"version")?js(prior,"version"):"1.0.0");
         if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
         if(!strcmp(js(m,"protocol"),"opcua-server")||!strcmp(js(m,"protocol"),"mqtt-broker")||(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))) cJSON_DeleteItemFromObjectCaseSensitive(m,"points");
         /* Protocol may have been supplied by the task rather than by the model. */
@@ -1929,6 +2519,17 @@ static int native_action(const cJSON *req,cJSON **out)
     }
     if(!plugin_native_validate_draft(m,why,sizeof(why))) { cJSON_Delete(m);return error(out,400,why); }
     if(!descriptor(m)||!bounded_json(m,16384)){cJSON_Delete(m);return error(out,400,"请填写有效插件 ID、名称和版本，配置不能超过 16KB");}
+    if(!strcmp(action,"native.prepare")||!strcmp(action,"native.save")){
+        const cJSON *pkg=find("plugins",js(m,"id")),*task=find("tasks",js(req,"taskId"));
+        if(!strcmp(action,"native.prepare") && field(req,"baseHash") &&
+           (!cJSON_IsTrue(field(pkg,"installed")) || strcmp(js(req,"baseHash"),js(pkg,"packageHash")))){
+            cJSON_Delete(m);return error(out,409,"插件已更新或卸载，请重新读取插件后修改");
+        }
+        if(creation_conflict(task,m,pkg)){
+            cJSON_Delete(m);return error(out,409,"该插件已存在。请在对话中添加已安装的插件进行修改");
+        }
+
+    }
     int code=0;
     if(!strcmp(action,"native.validate")) {
         *out=cJSON_CreateObject();flag(*out,"configurationValid",1);flag(*out,"physicalVerified",0);
@@ -1965,42 +2566,41 @@ static int native_action(const cJSON *req,cJSON **out)
         cJSON *config=cJSON_Duplicate(field(req,"config"),1);
         select_config_security(config,field(task,"nativeConfig"),js(m,"protocol"));
         if(!task||strcmp(js(task,"protocol"),js(m,"protocol")))code=error(out,400,"任务不存在或协议不一致");
-        else if(field(req,"config")&&(!bounded_json(config,config_limit(js(m,"protocol")))||
-                (!plugin_native_config(m,config,why,sizeof(why))&&!setup_credentials_only(m,config))))
+        else if(field(req,"config")&&(!cJSON_IsObject(config)||!bounded_json(config,config_limit(js(m,"protocol")))||
+                (!plugin_native_config(m,config,why,sizeof(why))&&!setup_credentials_only(m,config)&&
+                  !(cJSON_IsTrue(field(task,"createOnly")) && cJSON_IsObject(config) &&
+                    schema_valid_limit(field(m,"configSchema"),config,0,config_limit(js(m,"protocol")),1)))))
             code=error(out,400,"连接信息无效，请根据设备资料补齐后重新生成");
         else if(has_secrets(field(req,"config"))) code=error(out,400,"凭据请在配置确认卡中填写，不存入创建任务或对话");
         else if(field(req,"config")&&!service_sources_valid(task,config,why,sizeof(why)))code=error(out,400,why);
         else {
+            const cJSON *target=find("plugins",js(m,"id"));
+            if (!cJSON_IsTrue(field(task,"createOnly")) && cJSON_IsTrue(field(target,"installed")) &&
+                (strcmp(js(task,"plugin"),js(m,"id")) || field(task,"definitionBase") ||
+                 strcmp(js(field(target,"manifest"),"version"),js(m,"version"))))
+            {
+                text(task,"definitionBase",js(target,"packageHash"));
+                text(task,"definitionVersion",js(m,"version"));text(task,"definitionName",js(m,"name"));
+            }else{
+                cJSON_DeleteItemFromObjectCaseSensitive(task,"definitionBase");
+                cJSON_DeleteItemFromObjectCaseSensitive(task,"definitionVersion");
+                cJSON_DeleteItemFromObjectCaseSensitive(task,"definitionName");
+            }
             put(task,"nativeDraft",cJSON_Duplicate(m,1));
             cJSON_DeleteItemFromObjectCaseSensitive(task,"setupError");cJSON_DeleteItemFromObjectCaseSensitive(task,"setupAttemptRevision");cJSON_DeleteItemFromObjectCaseSensitive(task,"setupFailureRevision");
             if(field(req,"config"))put(task,"nativeConfig",cJSON_Duplicate(config,1));
             put(task,"questions",cJSON_CreateArray());
             cJSON *setup=task_setup(task);int ready=cJSON_IsTrue(field(setup,"ready"));cJSON_Delete(setup);
             code=task_phase(task,ready?"review":"needs_input",ready?"配置已生成，请在对话中核对后确认":"点位已生成，请在对话确认卡中补齐连接配置",NULL)?503:0;
-            if(!code)*out=task_response(task);else error(out,code,"保存草稿失败");
+            if(!code && cJSON_IsTrue(field(task,"createOnly"))){
+                cJSON *saved=NULL;code=install_native_definition(m,task,"",&saved);
+                if(code)*out=saved;else cJSON_Delete(saved);
+            }
+            if(!code)*out=task_response(task);else if(!*out)error(out,code,"保存插件配置失败");
         }
         cJSON_Delete(config);
     } else if(!strcmp(action,"native.save")) {
-        char nonce[33],directory[1024],path[1100];
-        if(pf_id(nonce))code=error(out,503,"无法保存插件");
-        else {
-            snprintf(directory,sizeof(directory),"%s/incoming/native-%s",root,nonce);
-            snprintf(path,sizeof(path),"%s/gateway-plugin.json",directory);
-            if(pf_save(path,m))code=error(out,503,"无法保存配置");
-            else {
-                cJSON *cm=cJSON_CreateObject();text(cm,"name",js(m,"id"));text(cm,"version",js(m,"version"));text(cm,"description",js(m,"name"));
-                snprintf(path,sizeof(path),"%s/.codex-plugin/plugin.json",directory);
-                int failed=pf_save(path,cm);cJSON_Delete(cm);
-                if(failed)code=error(out,503,"无法保存插件描述");
-                else {
-                    cJSON *install=cJSON_CreateObject();text(install,"action","install");text(install,"directory",directory);
-                    code=plugins_action(install,out);cJSON_Delete(install);
-                    cJSON *task=find("tasks",js(req,"taskId"));
-                    if(!code&&task)(void)task_phase(task,"installed","配置插件已保存；实机验证请查看试读和运行数据",js(m,"id"));
-                }
-            }
-            (void)pf_remove_tree(directory);
-        }
+        code=install_native_definition(m,find("tasks",js(req,"taskId")),js(req,"baseHash"),out);
     } else code=error(out,400,"不支持的内置协议操作");
     cJSON_Delete(m);return code;
 }
@@ -2009,12 +2609,15 @@ static int native_action(const cJSON *req,cJSON **out)
  * (list protocol=<id>), task details (task.get), runtime readings (variables, read_status), uninstalled
  * package contents and plugin points/schemas. Device instances stay complete for instance.save. The
  * page and every caller without view=summary still get the full list. */
-static void cut_utf8(char *s, size_t max)
+static void migration_status(cJSON *out)
 {
-    size_t n = strlen(s);
-    if (n <= max) return;
-    while (max && ((unsigned char)s[max] & 0xC0) == 0x80) max--;
-    strcpy(s + max, "…");
+    put(out,"tasks",cJSON_CreateArray());
+    int count=cJSON_GetArraySize(field(state,"tasks"));
+    const cJSON *task;
+    cJSON_ArrayForEach(task,field(state,"retiredTasks"))
+        if(field(task,"goal")||field(task,"deleted")||field(task,"threadId"))count++;
+    flag(out,"migrationPending",(!field(state,"schema") || field(state,"schema")->valueint<4));
+    cJSON_AddNumberToObject(out,"remainingLegacyTasks",count);
 }
 static cJSON *list_summary(void)
 {
@@ -2052,26 +2655,12 @@ static cJSON *list_summary(void)
     cJSON_Delete(packages);
     put(o, "plugins", installed);
     put(o, "uninstalledPlugins", other);
-    put(o, "instances", public_copy(field(state, "instances")));
+    put(o,"instances",public_instances());
     cJSON *runtime = plugin_runtime_select(NULL);
     put(o, "runtime", runtime);
     summary_group(o);   /* reads connection state, then the data goes */
     cJSON_ArrayForEach(p, runtime) cJSON_DeleteItemFromObjectCaseSensitive(p, "data");
-    static const char *const kept[] = {"id", "phase", "protocol", "plugin", "message", "updatedAt"};
-    cJSON *tasks = cJSON_CreateArray();
-    cJSON_ArrayForEach(p, field(state, "tasks")) {
-        item = cJSON_CreateObject();
-        for (size_t i = 0; i < sizeof(kept) / sizeof(*kept); i++) {
-            const cJSON *v = field(p, kept[i]);
-            if (v) put(item, kept[i], cJSON_Duplicate(v, 1));
-        }
-        char goal[260];
-        snprintf(goal, sizeof(goal), "%s", js(p, "goal"));
-        cut_utf8(goal, 240);
-        text(item, "goal", goal);
-        cJSON_AddItemToArray(tasks, item);
-    }
-    put(o, "tasks", tasks);
+    migration_status(o);
     put(o, "serialPortOptions", serial_ports_options());
     text(o, "serialMappingStatus", serial_ports_status());
     cJSON_AddBoolToObject(o, "codexAvailable", !access(codex_bin(), X_OK));
@@ -2086,6 +2675,12 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         return error(out, 503, "插件存储不可用");
     const char *action = js(req, "action"), *id = js(req, "id");
     if(!strncmp(action,"card.",5))return cards_action(req,out,0);
+    if (!strcmp(action,"plugin.get")){
+        const cJSON *pkg=find("plugins",id);
+        if(!cJSON_IsTrue(field(pkg,"installed")))return error(out,404,"插件未安装");
+        *out=cJSON_CreateObject();put(*out,"definition",public_copy(field(pkg,"manifest")));
+        text(*out,"baseHash",js(pkg,"packageHash"));text(*out,"directory",js(pkg,"directory"));return 0;
+    }
     if (!strcmp(action,"variables"))return sources_action(req,out);
     if (!strcmp(action, "instances.query")) return instances_query(req, out);
     if (!strcmp(action, "instance.import")) return instance_import(req, out);
@@ -2119,18 +2714,11 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         text(*out,"gateway",host);   /* ${gateway} in MQTT report previews (docs/53) */
         put(*out,"protocols",plugin_native_protocols());
         put(*out, "plugins", public_packages());
-        cJSON *instances = cJSON_AddArrayToObject(*out, "instances"), *instance;
-        cJSON_ArrayForEach(instance, field(state, "instances"))
-            cJSON_AddItemToArray(instances, public_instance(instance));
+        put(*out,"instances",public_instances());
         /* runtimeData: "none" or a list of ids keeps the page from copying every reading (docs/94 §5.4) */
         const cJSON *wanted = field(req, "runtimeData");
         put(*out, "runtime", cJSON_IsArray(wanted) ? plugin_runtime_select(wanted) : !strcmp(js(req, "runtimeData"), "none") ? plugin_runtime_select(NULL) : plugin_runtime_snapshot());
-        put(*out, "tasks", public_copy(field(state, "tasks")));
-        cJSON *public_task,*task;
-        cJSON_ArrayForEach(public_task,field(*out,"tasks")) {
-            task=find("tasks",js(public_task,"id"));cJSON *setup=task_setup(task);
-            if(setup)put(public_task,"setup",setup);
-        }
+        migration_status(*out);
         put(*out, "serialPorts", serial_ports_paths());
         put(*out, "serialPortOptions", serial_ports_options());
         text(*out, "serialMappingStatus", serial_ports_status());
@@ -2224,9 +2812,9 @@ static int dispatch_action(const cJSON *req, cJSON **out)
                     return error(out, 409, "插件尚未安装或已被禁用");
                 }
             }
-            if (persist_task(task, next)) {
+            if (persist_task(task,next)) {
                 cJSON_Delete(next);
-                return error(out, 503, "任务保存失败");
+                return error(out,503,"任务保存失败");
             }
             *out = task_response(next);
             cJSON_Delete(next);
@@ -2259,15 +2847,34 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         if (task_phase(task, "testing", "正在执行安装前模拟测试", NULL))
             return error(out, 503, "任务进度保存失败");
         cJSON *candidate = NULL;
-        int code = stage_package(source, &candidate, out);
+        int chat_edit=!importing && edit_directory(source);
+        if(chat_edit && (!pf_name(id) || !hash_name(js(req,"baseHash"),64)))
+            return error(out,400,"请提供所编辑插件的 ID 和 baseHash");
+        int code = stage_package(source,chat_edit,&candidate,out);
         if (importing) (void)pf_remove_tree(source);
         if (code) {
             (void)task_phase(task, "failed", "安装前验证失败，请检查测试和插件文件", NULL);
             return code;
         }
         cJSON *old = find("plugins", js(candidate, "id")), *previous = old ? cJSON_Duplicate(old, 1) : NULL;
-        if (!old && cJSON_GetArraySize(field(state, "plugins")) >= 32) {
-            cJSON_Delete(candidate);
+        int installed=cJSON_IsTrue(field(old,"installed"));
+        int identical=installed && !strcmp(js(candidate,"packageHash"),js(old,"packageHash"));
+        if((chat_edit && (strcmp(id,js(candidate,"id")) || !strcmp(js(field(old,"manifest"),"runtime"),"native"))) ||
+           (!importing && ((field(req,"baseHash") && !installed) ||
+                          (old && !identical && (!installed || strcmp(js(req,"baseHash"),js(old,"packageHash"))))))){
+            discard_snapshot(candidate);cJSON_Delete(previous);return error(out,409,"插件已更新或卸载，请重新读取插件后修改");
+        }
+        if(cJSON_IsTrue(field(task,"createOnly"))){
+            const char *hash=js(candidate,"packageHash");
+            if((*js(task,"plugin") && strcmp(js(task,"plugin"),js(candidate,"id"))) ||
+               (old && (strcmp(js(task,"creationHash"),hash)||strcmp(js(old,"packageHash"),hash)))){
+                discard_snapshot(candidate);cJSON_Delete(previous);return error(out,409,"该插件已存在。请在对话中添加已安装的插件进行修改");
+            }
+            text(task,"creationHash",hash);
+            if(task_save(task)){discard_snapshot(candidate);cJSON_Delete(previous);return error(out,503,"无法保存对话配置");}
+        }
+        if (package_limit_reached(old)) {
+            discard_snapshot(candidate);
             cJSON_Delete(previous);
             (void)task_phase(task, "failed", "插件数量已达上限", NULL);
             return error(out, 429, "插件数量已达上限");
@@ -2277,9 +2884,8 @@ static int dispatch_action(const cJSON *req, cJSON **out)
             if (report) put(task, "testEvidence", report_summary(report));
             cJSON_Delete(report);
         }
-        if (old && !strcmp(js(old, "packageHash"), js(candidate, "packageHash")) &&
-            cJSON_IsTrue(field(old, "installed"))) {
-            cJSON_Delete(candidate);
+        if (identical) {
+            discard_snapshot(candidate);
             cJSON_Delete(previous);
             if (task_phase(task, "installed", "插件已安装；设备连接和数据请查看运行状态", js(old, "id")))
                 return error(out, 503, "插件已安装，但任务进度保存失败");
@@ -2290,12 +2896,18 @@ static int dispatch_action(const cJSON *req, cJSON **out)
             cJSON_DeleteItemFromObjectCaseSensitive(previous, "previous");
             put(candidate, "previous", previous);
         }
+        if(installed){
+            int enabled=0;
+            code=installed_setting(old,&enabled,out);
+            if(code){discard_snapshot(candidate);return code;}
+            flag(candidate,"enabled",enabled);
+        }
         const char *candidate_id = js(candidate, "id");
         cJSON *instance;
         cJSON_ArrayForEach(instance, field(state, "instances")) {
             if (strcmp(js(instance, "plugin"), candidate_id) || !cJSON_IsTrue(field(instance, "enabled"))) continue;
             if (instance_start_check(candidate, instance, out)) {
-                cJSON_Delete(candidate);
+                discard_snapshot(candidate);
                 (void)task_phase(task, "failed", "设备配置与新版不兼容", NULL);
                 return 422;
             }
@@ -2303,17 +2915,21 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         size_t size;
         unsigned char *module = package_module(candidate, &size, out);
         if (!module) {
-            cJSON_Delete(candidate);
+            discard_snapshot(candidate);
             (void)task_phase(task, "failed", "插件代码校验失败", NULL);
             return 422;
         }
+        int created=0;
+        if(publish_snapshot(candidate,&created)){
+            free(module);discard_snapshot(candidate);return error(out,503,"无法保存插件版本");
+        }
         size_t attempted = 0;
         const char *message = "";
-        if (activate_source(candidate)) {
+        if (activate_source(candidate,installed)) {
             code = 502;
             message = "原生插件安装失败";
         } else {
-            cJSON_ArrayForEach(instance, field(state, "instances")) {
+            if(cJSON_IsTrue(field(candidate,"enabled")))cJSON_ArrayForEach(instance, field(state, "instances")) {
                 if (strcmp(js(instance, "plugin"), candidate_id) || !cJSON_IsTrue(field(instance, "enabled"))) continue;
                 cJSON *reply = NULL;
                 attempted++;
@@ -2335,7 +2951,7 @@ static int dispatch_action(const cJSON *req, cJSON **out)
             cJSON *reply = NULL;
             int source_failed;
             if (previous && cJSON_IsTrue(field(previous, "installed"))) {
-                source_failed = activate_source(previous);
+                source_failed = activate_source(previous,1);
             } else {
                 const char *market = js(candidate, "marketplace");
                 source_failed = *market && native("remove", candidate_id, market, &reply);
@@ -2343,6 +2959,10 @@ static int dispatch_action(const cJSON *req, cJSON **out)
             cJSON_Delete(reply);
             int runtime_failed = attempted && restore_plugin_devices(candidate_id, attempted);
             (void)task_phase(task, "failed", message, NULL);
+            if(created){
+                char parent[768];snprintf(parent,sizeof(parent),"%s/versions/%s",root,candidate_id);
+                (void)pf_remove_tree(js(candidate,"directory"));(void)rmdir(parent);
+            }
             cJSON_Delete(candidate);
             httpd_broadcast("plugins_changed", "{}");
             if (source_failed || runtime_failed)
@@ -2504,6 +3124,9 @@ static void scan_run(disk_job *job)
 {
     (void)job;
     expire_operations();
+    expire_opening_conversations();
+    (void)upgrade_conversation_storage();
+    if(workspace_scan_needed && !context_scan_incomplete && !unreadable_contexts->child)clean_empty_workspaces();
     retired_cleanup_pending();
     cJSON *out = NULL;
     (void)reconcile(&out);

@@ -2948,19 +2948,14 @@ test("Plugins retries a failed stylesheet and reports a failed catalog inside it
   } finally {h.close();}
 });
 
-test("offline plugin creation saves a durable task without trying a model call",async()=>{
+test("offline plugin creation keeps the input in this tab without creating a server record",async()=>{
   const h=await harness({state:'dead'});
   try {
-    const data={plugins:[],instances:[],runtime:[],tasks:[],serialPorts:['/dev/ttyS3']};
-    h.routes.set('GET /api/plugins',()=>response(data));
-    h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);assert.equal(body.action,'task.create');assert.equal(body.goal,'Read my meter');data.tasks=[{id:'saved-task',goal:body.goal,phase:'draft'}];return response(data.tasks[0]);});
-    h.$('#btn-plugins').click();await settle();h.$('link[href^="/plugins.css"]').dispatchEvent(new h.w.Event('load'));await settle();
-    h.$('#pl-add > button').click();
-    [...h.w.document.querySelectorAll('.pl-menu button')].find(b=>b.textContent==='创建插件').click();
-    h.$('.pl-editor textarea').value='Read my meter';h.$('.pl-editor textarea').dispatchEvent(new h.w.Event('input'));h.$('.pl-editor form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
-    assert.match(h.$('.pl-feedback').textContent,/任务已保存/);assert.match(h.$('.pl-editor').textContent,/Read my meter/);
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);
-  } finally {h.close();}
+    await openPluginFixture(h,pluginData());await submitPluginGoal(h,'Read my meter');
+    assert.match(h.$('.pl-create-status').textContent,/模型连接/);
+    assert.equal(h.$('.pl-composer textarea').value,'Read my meter');
+    assert.equal(h.calls.some(c=>['POST /api/plugins','POST /api/threads'].includes(c.key)),false);
+  }finally{h.close();}
 });
 test("plugin task thread context and binding precede the first visible goal message",async()=>{
   const h=await harness();
@@ -2968,10 +2963,10 @@ test("plugin task thread context and binding precede the first visible goal mess
     const task={id:'saved-task',goal:'Create a reader',phase:'draft'};
     h.routes.set('GET /api/plugins',()=>response({plugins:[],instances:[],runtime:[],tasks:[task],serialPorts:[]}));
     h.routes.set('POST /api/threads',opts=>{assert.equal(JSON.parse(opts.body).pluginTaskId,task.id);return response({thread:{id:'plugin-thread'}});});
-    h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);assert.equal(b.action,'task.update');assert.equal(b.threadId,'plugin-thread');return response(task);});
+    h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);if(b.action==='task.create')return response(task);assert.equal(b.action,'task.update');assert.equal(b.threadId,'plugin-thread');return response(task);});
     h.$('#btn-plugins').click();await settle();h.$('link[href^="/plugins.css"]').dispatchEvent(new h.w.Event('load'));await settle();
-    h.$('#pl-tab-tasks').click();h.$('.pl-row').click();[...h.w.document.querySelectorAll('.pl-editor button')].find(b=>b.textContent==='继续对话').click();await settle();
-    const binding=h.calls.findIndex(c=>c.key==='POST /api/plugins'),turn=h.calls.findIndex(c=>c.key==='POST /api/threads/plugin-thread/turns');
+    await submitPluginGoal(h,task.goal);
+    const binding=h.calls.findIndex(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.update'),turn=h.calls.findIndex(c=>c.key==='POST /api/threads/plugin-thread/turns');
     assert.ok(binding>=0&&turn>binding);assert.equal(JSON.parse(h.calls[turn].opts.body).text,task.goal);
     assert.equal(h.$('#plugins-page').hidden,true);
   } finally {h.close();}
@@ -2988,6 +2983,7 @@ test("a second tab opens the winning plugin conversation without sending another
         return response(alreadyBound?{thread:{id:bound.threadId},pluginTask:bound}:{thread:{id:'unbound-thread'}});
       });
       h.routes.set('POST /api/plugins',opts=>{
+        if(JSON.parse(opts.body).action==='task.create')return response(task);
         assert.equal(JSON.parse(opts.body).threadId,'unbound-thread');
         return response({code:'task_thread_conflict',task:bound},409);
       });
@@ -2995,17 +2991,30 @@ test("a second tab opens the winning plugin conversation without sending another
         {type:'user_message',input:[{text:task.goal}]},
       ],pluginTask:bound}));
       await openPluginFixture(h,data);
-      h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-      [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='继续对话').click();await settle();
+      await submitPluginGoal(h,task.goal);
       assert.equal(h.t.store.curThreadId,bound.threadId);
       assert.equal(h.$('#input').value,'');
       assert.equal(h.t.store.threads.some(t=>t.id==='unbound-thread'),false);
       assert.equal(h.calls.some(call=>call.key.endsWith('/turns')),false);
-      assert.equal(h.calls.filter(call=>call.key==='POST /api/plugins').length,alreadyBound?0:1);
+      assert.equal(h.calls.filter(call=>call.key==='POST /api/plugins'&&JSON.parse(call.opts.body).action==='task.update').length,alreadyBound?0:1);
     }finally{h.close();}
   }
 });
 
+async function submitPluginGoal(h,text) {
+  pluginCreate(h);
+  const goal=h.$('.pl-composer textarea');goal.value=text;goal.dispatchEvent(new h.w.Event('input'));
+  h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
+}
+async function openFixtureReview(h,data) {
+  const task=data.tasks[0],id=task.threadId||'review-thread';
+  h.routes.set('GET /api/threads/'+id+'/items',()=>response({
+    items:[{type:'user_message',input:[{text:task.goal}]}],pluginTask:{...task,threadId:id}
+  }));
+  h.t.selectThread(id);await settle();
+  [...h.$('.plugin-task-view').querySelectorAll('button')].find(b=>b.textContent==='查看配置').click();
+  await settle();
+}
 async function openPluginFixture(h, data) {
   h.routes.set('GET /api/plugins',()=>response(data));
   h.$('#btn-plugins').click();await settle();
@@ -3015,10 +3024,29 @@ async function openPluginFixture(h, data) {
 const packageFixture=(id,name=id)=>({id,name,description:'Local device integration',version:'1.0.0',installed:true,enabled:true,configSchema:{type:'object',properties:{address:{type:'string',title:'Address'}}},tools:[]});
 const pluginData=(plugins=[])=>({plugins,instances:[],runtime:[],tasks:[],serialPorts:[]});
 function pluginCreate(h) {
-  h.$('#pl-add > button').click();
-  [...h.w.document.querySelectorAll('#pl-add [role=menuitem]')].find(n=>/创建插件|Create plugin/.test(n.textContent)).click();
+  h.$('#pl-add').click();
 }
 
+test("the existing chat plugin picker attaches an installed package with zero instances",async()=>{
+  const h=await harness();try{
+    const pkg=packageFixture("empty-package","Meter definition");
+    const other=packageFixture("other-meter",pkg.name);
+    await openPluginFixture(h,pluginData([pkg,other]));
+    h.t.selectThread("edit-chat");await settle();
+    h.$("#btn-attach").click();h.$("#attach-plugin").click();
+    await settle();await loadLibraryStyles(h);await settle();
+    const choices=[...h.w.document.querySelectorAll(".pl-pick-row")];
+    assert.equal(choices.length,2);
+    for(const candidate of [pkg,other])assert.ok(choices.some(row=>row.textContent.includes(candidate.id)));
+    choices.find(row=>row.textContent.includes(pkg.id)).click();await settle();
+    assert.equal(h.t.store.resources.get("edit-chat")[0].kind,"plugin");
+    h.routes.set("POST /api/threads/edit-chat/turns",()=>response({ok:true}));
+    h.t.elms.input.value="Change the display name";await h.t.doSend();await settle();
+    const sent=h.calls.find(c=>c.key==="POST /api/threads/edit-chat/turns");
+    assert.deepEqual(JSON.parse(sent.opts.body).resources,[{kind:"plugin",id:pkg.id}]);
+    assert.ok(!h.calls.some(c=>c.key==="POST /api/plugins"&&JSON.parse(c.opts.body).action==="task.create"));
+  }finally{h.close();}
+});
 test("local I/O prepares its fixed points with no connection parameters or model turn",async()=>{
   const h=await harness({state:"dead"});
   try {
@@ -3027,18 +3055,18 @@ test("local I/O prepares its fixed points with no connection parameters or model
     await openPluginFixture(h,data);pluginCreate(h);
     const protocol=h.$("[data-protocol]");protocol.value="local-io";protocol.dispatchEvent(new h.w.Event("change"));
     const submit=h.$(".pl-create-send");
-    assert.equal(submit.disabled,false);assert.equal(submit.getAttribute("aria-label"),"配置本机 I/O");
-    const task={id:"onboard",protocol:"local-io",goal:"本机数字量 I/O",phase:"draft"};
+    assert.equal(submit.disabled,false);assert.equal(submit.getAttribute("aria-label"),"创建插件");
     h.routes.set("POST /api/plugins",opts=>{
       const body=JSON.parse(opts.body);calls.push(body);
-      return response(body.action==="task.create"?task:{...task,phase:"review",nativeDraft:{name:task.goal,points:[]}});
+      data.plugins.push({...packageFixture(body.definition.id),...body.definition});
+      return response(data.plugins[0]);
     });
     h.$(".pl-create-form").dispatchEvent(new h.w.Event("submit",{cancelable:true}));await settle();
-    assert.deepEqual(calls.map(c=>c.action),["task.create","native.prepare"]);
-    assert.equal(calls[0].goal,task.goal);assert.deepEqual(calls[0].answers,{});
-    assert.deepEqual(calls[1].definition,{protocol:"local-io"});assert.equal(calls[1].taskId,task.id);
+    assert.equal(data.instances.length,0);
+    assert.deepEqual(calls.map(c=>c.action),["native.save"]);
+    assert.equal(calls[0].definition.protocol,"local-io");
     assert.equal(h.calls.some(c=>c.key.endsWith("/turns")),false);
-  } finally {h.close();}
+  }finally{h.close();}
 });
 
 test("local I/O shows fixed permissions and sends only an explicitly chosen output level",async()=>{
@@ -3093,22 +3121,15 @@ test("plugin search is local, retains rows and filters when returning from a det
   } finally {h.close();}
 });
 
-test("plugin Add menu and tabs have predictable keyboard focus and locale-safe icons",async()=>{
+test("Add plugin opens the focused creation form directly and import has its own action",async()=>{
   const h=await harness();
   try {
     await openPluginFixture(h,pluginData());
-    const add=h.$('#pl-add > button'),menu=h.$('#pl-add [role=menu]');
-    add.click();assert.equal(menu.hidden,false);assert.equal(h.w.document.activeElement,menu.firstElementChild);
-    menu.dispatchEvent(new h.w.KeyboardEvent('keydown',{key:'End',bubbles:true,cancelable:true}));assert.equal(h.w.document.activeElement,menu.lastElementChild);
-    menu.lastElementChild.dispatchEvent(new h.w.KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}));
-    assert.equal(menu.hidden,true);assert.equal(h.w.document.activeElement,add);assert.equal(add.getAttribute('aria-expanded'),'false');
-    add.click();h.$('#pl-search').dispatchEvent(new h.w.Event('pointerdown',{bubbles:true}));assert.equal(menu.hidden,true);
-    h.$('#pl-tab-tasks').click();h.$('.pl-tabs').dispatchEvent(new h.w.KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
-    assert.equal(h.$('#pl-tab-installed').getAttribute('aria-selected'),'true');
-    h.$('.pl-tabs').dispatchEvent(new h.w.KeyboardEvent('keydown',{key:'Home',bubbles:true,cancelable:true}));
-    assert.equal(h.$('#pl-tab-installed').getAttribute('aria-selected'),'true');
+    const add=h.$('#pl-add');assert.equal(add.getAttribute('aria-haspopup'),null);
+    assert.equal(h.$('#pl-catalog-menu'),null);assert.equal(h.$('#pl-catalog-label').textContent,'已安装');
     await h.t.setLanguage('en',true);assert.equal(add.textContent,'Add plugin');assert.ok(add.querySelector('svg'));
-    add.click();assert.ok(menu.firstElementChild.querySelector('svg'));menu.firstElementChild.click();
+    assert.equal(h.$('#pl-import').textContent,'Import plugin');
+    add.click();assert.equal(h.w.document.activeElement,h.$('.pl-composer textarea'));
     await h.t.setLanguage('zh-CN',true);assert.ok(h.$('.pl-create-send svg'));assert.equal(h.$('.pl-create-send').getAttribute('aria-label'),'开始分析');
   } finally {h.close();}
 });
@@ -3159,8 +3180,7 @@ test("installed plugins filter by protocol and update issue counts without repla
     assert.equal(h.w.document.activeElement,toggle);
     toggle.click();assert.equal(h.$('#pl-catalog-filters').hidden,false);
     issue.click();assert.equal(h.$('.pl-filter-count').textContent,'1');
-    h.$('#pl-tab-tasks').click();assert.equal(toggle.hidden,true);
-    h.$('#pl-tab-installed').click();assert.equal(h.$('#pl-catalog-filters').hidden,false);
+    h.$('#btn-plugins').click();await settle();assert.equal(h.$('#pl-catalog-filters').hidden,false);
     assert.equal(h.$('.pl-count').textContent,'1 / 3');
     const meterRow=h.$('.pl-catalog-item');meterRow.querySelector('.pl-row').focus();
     data.runtime[0]={id:'m1',phase:'running',data:{ok:false}};
@@ -3201,17 +3221,17 @@ test("plugin detail defaults to devices and keeps its information tab through re
     assert.equal(h.$('.pl-package-points summary').textContent,'点位定义（1）');
     assert.match(h.$('.pl-package-points dd').textContent,/temperature.*float32.*°C/);
     const management=()=>[...h.$('.pl-package-management').querySelectorAll('button')];
-    assert.deepEqual(management().map(button=>button.textContent),['编辑点位','导出插件','回滚版本','卸载']);
+    assert.deepEqual(management().map(button=>button.textContent),['导出插件','回滚版本','卸载']);
     pkg.version='1.1.0';
     h.t.store.refreshPlugins();await new Promise(resolve=>setTimeout(resolve,470));await settle();
     assert.equal(h.$('#pl-package-info').getAttribute('aria-selected'),'true');
     assert.equal(h.w.document.activeElement,h.$('#pl-package-info'));
     assert.match(h.$('.pl-package-meta').textContent,/1.1.0/);
-    management()[0].click();
-    assert.equal(h.$('.pl-editor form')!==null,true);
-    h.$('.pl-crumbs button:last-of-type').click();
-    assert.equal(h.$('#pl-package-info').getAttribute('aria-selected'),'true');
-    h.$('.pl-crumbs button').click();
+    const attach=[...h.$('.pl-detail-header').querySelectorAll('button')].find(b=>b.textContent==='添加到对话');
+    attach.click();await settle();
+    assert.equal(h.$('#plugins-page').hidden,true);
+    assert.equal(h.t.store.resources.get(h.t.store.curThreadId)[0].id,pkg.id);
+    h.$('#btn-plugins').click();await settle();
     h.$('.pl-catalog-item .pl-menu-wrap > button').click();
     h.$('.pl-catalog-item [role=menuitem]').click();
     assert.equal(h.$('#pl-package-info').getAttribute('aria-selected'),'true');
@@ -3219,7 +3239,7 @@ test("plugin detail defaults to devices and keeps its information tab through re
 });
 
 test("plugin creation keeps its goal and optional connection drafts across navigation and language",async()=>{
-  const h=await harness({state:'dead'});
+  const h=await harness();
   try {
     await openPluginFixture(h,pluginData([packageFixture('meter')]));pluginCreate(h);
     const goal=h.$('.pl-composer textarea'),connection=h.$('.pl-connection select');goal.value='Create a meter reader';goal.dispatchEvent(new h.w.Event('input'));
@@ -3229,8 +3249,8 @@ test("plugin creation keeps its goal and optional connection drafts across navig
     h.$('.pl-crumbs button').click();h.$('.pl-row').click();
     await h.t.setLanguage('en',true);h.$('.pl-crumbs button').click();pluginCreate(h);
     assert.equal(h.$('.pl-composer textarea'),goal);assert.equal(goal.value,'Create a meter reader');assert.equal(address.value,'192.0.2.8');
-    assert.equal(h.$('.pl-create h1').textContent,'What should this plugin do?');
-    h.t.selectThread(null);h.$('#btn-plugins').click();await settle();assert.equal(h.$('.pl-composer textarea'),goal);
+    assert.equal(h.$('.pl-create h1').textContent,'Which plugin would you like to create?');
+    h.t.selectThread(null);h.$('#btn-plugins').click();await settle();assert.equal(h.$('#pl-catalog-label').textContent,'Installed');pluginCreate(h);assert.equal(h.$('.pl-composer textarea'),goal);
     const hold=deferred();h.routes.set('POST /api/plugins',()=>hold.promise);
     h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));
     h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));
@@ -3279,7 +3299,7 @@ test("plugin task updates keep answers and focus while displaying the latest pro
   const h=await harness();
   try {
     const data=pluginData();data.tasks=[{id:'t',goal:'Connect a meter',phase:'needs_input',questions:[{id:'address',title:'Address'}]}];
-    await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+    await openPluginFixture(h,data);await openFixtureReview(h,data);
     const address=h.$('[data-question]');address.value='192.0.2.12';address.dispatchEvent(new h.w.Event('input'));address.focus();address.setSelectionRange(3,5);
     data.tasks[0].message='Protocol selected';h.t.store.refreshPlugins();await new Promise(r=>setTimeout(r,1100));await settle();
     assert.equal(h.$('[data-question]').value,'192.0.2.12');assert.equal(h.w.document.activeElement,h.$('[data-question]'));assert.equal(h.$('[data-question]').selectionStart,3);
@@ -3291,8 +3311,7 @@ test("plugin task updates keep answers and focus while displaying the latest pro
 test("plugin archive upload retries a lost creation acknowledgement with the same reservation key",async()=>{
   const h=await harness();
   try {
-    await openPluginFixture(h,pluginData());h.$('#pl-add > button').click();
-    [...h.w.document.querySelectorAll('#pl-add [role=menuitem]')].find(n=>n.textContent==='导入插件').click();
+    await openPluginFixture(h,pluginData());h.$('#pl-import').click();
     const file=new h.w.File(['archive'],'plugin.tar.gz',{type:'application/gzip'});
     Object.defineProperty(h.$('.pl-editor input[type=file]'),'files',{value:[file]});
     h.routes.set('POST /api/uploads',()=>Promise.reject(new Error("network")));
@@ -3325,7 +3344,7 @@ test("plugin export downloads the installed package, names it after the plugin a
     h.routes.set('GET /api/plugins/meter/package',()=>({ok:true,status:200,blob:async()=>new h.w.Blob(['package'])}));
     items().find(n=>n.textContent==='导出插件').click();await settle();
     assert.equal(filename,'Meter_Main_ A-1.0.0.tar.gz');assert.equal(clicks,1);
-    assert.match(h.$('.pl-feedback').textContent,/添加 → 导入插件/);assert.equal(h.$('.pl-feedback').classList.contains('pl-error'),false);
+    assert.match(h.$('.pl-feedback').textContent,/导入插件/);assert.equal(h.$('.pl-feedback').classList.contains('pl-error'),false);
     assert.equal(h.$('a[download]'),null,'the temporary link is removed');
     h.routes.set('GET /api/plugins/meter/package',()=>response({error:'插件不存在或未安装'},404));
     items().find(n=>n.textContent==='导出插件').click();await settle();
@@ -3343,7 +3362,7 @@ test("plugin navigation and detail fallback localize in both directions without 
     const data=pluginData([packageFixture('custom','My Plugins device')]);
     await openPluginFixture(h,data);
     for(const node of [h.$('#btn-plugins'),h.$('.pl-header h1')])assert.equal(node.textContent,'插件');
-    assert.equal(h.$('#pl-tab-installed > span').textContent,'已安装');
+    assert.equal(h.$('#pl-catalog-label').textContent,'已安装');
     assert.equal(h.$('#btn-plugins').title,'插件');assert.equal(h.$('#plugins-page').getAttribute('aria-label'),'插件');
     h.$('.pl-row').click();h.$('#pl-package-info').click();assert.equal(h.$('.pl-info dd:last-child').textContent,'无');
     await h.t.setLanguage('en',true);assert.equal(h.$('.pl-crumbs button').textContent,'Plugins');assert.equal(h.$('.pl-info dd:last-child').textContent,'None');
@@ -3359,8 +3378,7 @@ test("plugin navigation and detail fallback localize in both directions without 
 test("localized plugin file picker validates, keeps File identity across language changes and never uploads on selection",async()=>{
   const h=await harness();
   try {
-    await openPluginFixture(h,pluginData());h.$('#pl-add > button').click();
-    [...h.w.document.querySelectorAll('#pl-add [role=menuitem]')].find(n=>n.textContent==='导入插件').click();
+    await openPluginFixture(h,pluginData());h.$('#pl-import').click();
     const file=h.$('.pl-editor input[type=file]'),choose=h.$('.pl-editor .file-picker-button'),name=h.$('.pl-editor .file-picker-name');
     assert.equal(choose.textContent,'选择文件');assert.equal(name.textContent,'未选择文件');assert.equal(file.hidden,true);
     const invalid=new h.w.Event('invalid',{cancelable:true});file.dispatchEvent(invalid);
@@ -3396,8 +3414,7 @@ test("Codex offline installer shares the translated file control and locks it on
 test("plugin archive selection remains locked during upload and unlocks after an error",async()=>{
   const h=await harness();
   try {
-    await openPluginFixture(h,pluginData());h.$('#pl-add > button').click();
-    [...h.w.document.querySelectorAll('#pl-add [role=menuitem]')].find(n=>n.textContent==='导入插件').click();
+    await openPluginFixture(h,pluginData());h.$('#pl-import').click();
     const file=h.$('.pl-editor input[type=file]'),choose=h.$('.pl-editor .file-picker-button');
     Object.defineProperty(file,'files',{value:[new h.w.File(['x'],'plugin.tar.gz')]});file.dispatchEvent(new h.w.Event('change'));
     const pending=deferred();h.routes.set('POST /api/uploads',()=>pending.promise);
@@ -3417,7 +3434,7 @@ const serialSchema = path => ({type:'object',properties:{channels:{type:'object'
   transport:{type:'string',enum:['serial'],default:'serial'},path:{type:'string',format:'serial-port',...path}
 }}}}}});
 test("plugin creation presents physical COM labels, keeps selection across language changes and saves COM answers",async()=>{
-  const h=await harness({state:'dead'});
+  const h=await harness();
   try {
     const data={...pluginData(),serialPortOptions:comFixture()};await openPluginFixture(h,data);pluginCreate(h);
     const form=h.$('.pl-editor form'),selects=h.$('.pl-connection').querySelectorAll('select'),port=selects[1];
@@ -3427,9 +3444,9 @@ test("plugin creation presents physical COM labels, keeps selection across langu
     assert.doesNotMatch(form.textContent,/\/dev\/tty/);port.value='COM2';form.querySelector('textarea').value='Read COM2 meter';form.querySelector('textarea').dispatchEvent(new h.w.Event('input'));
     await h.t.setLanguage('en',true);assert.equal(port.value,'COM2');assert.equal(port.options[3].textContent,'COM5 · Disconnected');
     await h.t.setLanguage('zh-CN',true);assert.equal(port.value,'COM2');
-    h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);assert.deepEqual(b.answers,{connection:'serial',port:'COM2'});data.tasks=[{id:'com-task',goal:b.goal,phase:'draft'}];return response(data.tasks[0]);});
+    h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);if(b.action==='task.update')return response({...data.tasks[0],...b});assert.deepEqual(b.answers,{connection:'serial',port:'COM2'});data.tasks=[{id:'com-task',goal:b.goal,phase:'draft'}];return response(data.tasks[0]);});
     form.dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,1);assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);
+    assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
   } finally {h.close();}
 });
 test("serial device configuration renders a COM selector and preserves a mapped legacy path and schema enum",async()=>{
@@ -3467,7 +3484,7 @@ test("legacy serial channel schemas and task choices show COM labels without cha
     const data={...pluginData([pkg]),tasks:[task],serialPortOptions:comFixture()};await openPluginFixture(h,data);
     h.$('.pl-row').click();[...h.w.document.querySelectorAll('.pl-editor button')].find(b=>b.textContent==='添加设备').click();
     assert.equal([...h.$('.pl-editor form').querySelectorAll('select')].find(s=>s.value==='COM2').selectedOptions[0].textContent,'COM2');
-    h.$('#btn-plugins').click();await settle();h.$('.pl-crumbs button').click();h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+    h.$('#btn-plugins').click();await settle();await openFixtureReview(h,data);
     const form=h.$('.pl-editor form'),port=form.querySelector('select');assert.deepEqual([...port.options].map(o=>o.textContent),['请选择','COM1','COM2']);
     port.value='/dev/ttyS3';port.dispatchEvent(new h.w.Event('input'));
     h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);assert.equal(b.answers.port,'/dev/ttyS3');return response(task);});
@@ -3822,9 +3839,8 @@ test("viewing an installed plugin task never restarts it or sends a model messag
     const data=pluginData([packageFixture('meter')]);
     data.tasks=[{id:'done',goal:'Read meter',phase:'installed',plugin:'meter',threadId:'a'}];
     await openPluginFixture(h,data);
-    h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    assert.match(h.$('.pl-editor').textContent,/已保存/);
-    [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='查看对话').click();await settle();
+    h.t.selectThread('a');
+    await settle();
     assert.equal(h.t.store.curThreadId,'a');assert.equal(h.$('#plugins-page').hidden,true);
     assert.equal(h.calls.filter(c=>c.key.startsWith('POST ')).length,0);
   }finally{h.close();}
@@ -4021,7 +4037,7 @@ test("live progress classification matches history and never hides an approval",
 });
 
 test("built-in creation defaults to conversation and preserves one draft while changing protocol",async()=>{
-  const h=await harness({state:'dead'});
+  const h=await harness();
   try {
     const data=pluginData();data.protocols=[{id:'modbus-rtu',configSchema:{type:'object',properties:{}}},{id:'modbus-tcp',configSchema:{type:'object',properties:{}}}];
     await openPluginFixture(h,data);pluginCreate(h);
@@ -4035,7 +4051,7 @@ test("built-in creation defaults to conversation and preserves one draft while c
     h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
     assert.equal(saved.action,'task.create');assert.equal(saved.protocol,'modbus-tcp');assert.equal(protocol.disabled,true);
     hold.resolve(response({id:'native',goal:goal.value,protocol:saved.protocol,phase:'draft'}));await settle();
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);assert.match(h.$('.pl-feedback').textContent,/任务已保存/);
+    assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
   }finally{h.close();}
 });
 
@@ -4056,7 +4072,27 @@ test("native creation binds the selected protocol task before starting its goal 
   }finally{h.close();}
 });
 
-test("plugin conversation opening failure preserves the saved task and retries without creating another task or repeating its initial goal",async()=>{
+test("a server-bound plugin conversation sends its first goal without a second bind or a catalog record",async()=>{
+  const h=await harness(),goal='Read the documented channels';
+  try{
+    const staged={id:'server-bound',goal,phase:'draft',conversationOnly:true};
+    const bound={...staged,phase:'working',threadId:'bound-here'};
+    h.routes.set('POST /api/plugins',opts=>{
+      const req=JSON.parse(opts.body);
+      if(req.action==='task.get')return response(bound);
+      assert.equal(req.action,'task.create');return response(staged);
+    });
+    h.routes.set('POST /api/threads',()=>response({thread:{id:bound.threadId},boundPluginTask:bound}));
+    await openPluginFixture(h,pluginData());pluginCreate(h);
+    const input=h.$('.pl-composer textarea');input.value=goal;input.dispatchEvent(new h.w.Event('input'));
+    h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
+    assert.equal(h.t.store.curThreadId,bound.threadId);
+    const turns=h.calls.filter(c=>c.key==='POST /api/threads/bound-here/turns');
+    assert.equal(turns.length,1);assert.equal(JSON.parse(turns[0].opts.body).text,goal);
+    assert.equal(h.calls.some(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.update'),false);
+  }finally{h.close();}
+});
+test("plugin conversation opening failure preserves the form and retries without repeating its initial goal",async()=>{
  const h=await harness();try{
   const data=pluginData(),task={id:'recover-thread-start',goal:'Read eight documented channels',phase:'draft',protocol:'modbus-rtu'};
   let starts=0;
@@ -4065,8 +4101,8 @@ test("plugin conversation opening failure preserves the saved task and retries w
   await openPluginFixture(h,data);pluginCreate(h);
   const goal=h.$('.pl-composer textarea');goal.value=task.goal;goal.dispatchEvent(new h.w.Event('input'));
   h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
-  assert.match(h.$('.pl-feedback').textContent,/任务已保存，打开对话失败/);
-  const retry=[...h.w.document.querySelectorAll('.pl-editor button')].find(b=>b.textContent==='继续分析');assert.ok(retry);retry.click();await settle();
+  assert.match(h.$('.pl-create-status').textContent,/打开对话失败/);
+  h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
   assert.equal(starts,2);
   assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
   const turns=h.calls.filter(c=>c.key==='POST /api/threads/recovered-plugin-thread/turns');
@@ -4091,48 +4127,51 @@ async function submitReturnFixture(h,fixture) {
  h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
  return {task,nonce};
 }
-test('returning from plugin creation opens the submitted task and its latest review instead of the old start form',async()=>{
+test('plugin creation opens its conversation and the Plugins entry always opens the installed list',async()=>{
  const h=await harness(),f=confirmationFixture();try{
-  const {task,nonce}=await submitReturnFixture(h,f);assert.equal(h.$('#plugins-page').hidden,true);
-  h.$('#btn-plugins').click();await settle();
-  assert.equal(h.$('.pl-create-form'),null);assert.equal(h.$('.pl-task-goal').textContent,task.goal);
-  assert.equal(h.$('.pl-editor > .pl-status').textContent,'处理中');
+  const {task,nonce}=await submitReturnFixture(h,f);
+  assert.equal(h.t.store.curThreadId,task.threadId);
+  assert.equal(h.$('#plugins-page').hidden,true);
+  assert.match(h.$('.plugin-task-view').textContent,/创建进度/);
   f.task.threadId=task.threadId;f.data.tasks=[f.task];h.emit('turn_completed',{threadId:task.threadId});await settle();
-  h.t.selectThread(task.threadId);h.$('#btn-plugins').click();await settle();
-  assert.equal(h.$('.pl-create-form'),null);assert.equal(h.$('.pl-task-card .pl-status').textContent,'待确认');
-  assert.equal(h.$('.pl-task-card .pl-primary').textContent,'确认并开始采集');
-  assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
-  [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='创建另一个插件').click();await settle();
-  assert.equal(h.$('.pl-composer textarea').value,'');assert.equal(h.$('[data-protocol]').value,'auto');
-  const goal=h.$('.pl-composer textarea');goal.value='A different device';goal.dispatchEvent(new h.w.Event('input'));
+  assert.equal(h.$('.plugin-task-view .pl-status').textContent,'待确认');
+  h.$('#btn-plugins').click();await settle();
+  assert.equal(h.$('#pl-catalog-label').textContent,'已安装');
+  assert.equal(h.$('.pl-task-goal'),null);
+  h.t.selectThread(task.threadId);await settle();
+  assert.equal(h.$('#plugins-page').hidden,true);
+  assert.equal(h.$('.plugin-task-view .pl-primary').textContent,'确认并开始采集');
+  assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
+  assert.equal(h.calls.filter(c=>c.key.endsWith('/turns')).length,1);
+  h.$('#btn-plugins').click();await settle();pluginCreate(h);
+  const goal=h.$('.pl-composer textarea');assert.equal(goal.value,'');goal.value='A different device';goal.dispatchEvent(new h.w.Event('input'));
   assert.notEqual(JSON.parse(h.w.sessionStorage.getItem('gw-plugin-create-v1')).nonce,nonce);
   assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
  }finally{h.close();}
 });
-test('returning after a created plugin is saved shows its existing device state without starting another creation',async()=>{
+test('saved plugin creation shows device status in chat and its installed package in Plugins on mobile',async()=>{
  const h=await harness({mobile:true}),f=confirmationFixture();try{
   const {task}=await submitReturnFixture(h,f);f.task.threadId=task.threadId;f.saved(false);f.data.tasks=[f.task];
-  h.emit('turn_completed',{threadId:task.threadId});await settle();h.$('#btn-plugins').click();await settle();
-  assert.equal(h.$('.pl-create-form'),null);assert.equal(h.$('.pl-task-card .pl-status').textContent,'已保存未启动');
-  assert.equal(h.$('.pl-task-card .pl-primary').textContent,'启动采集');assert.equal(f.data.instances.length,1);
-  await h.t.setLanguage('en',true);assert.ok([...h.$('.pl-editor').querySelectorAll('button')].some(b=>b.textContent==='Create another plugin'));
-  assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
+  h.emit('turn_completed',{threadId:task.threadId});await settle();
+  assert.equal(h.$('.plugin-task-view .pl-status').textContent,'已保存未启动');
+  assert.equal(h.$('.plugin-task-view .pl-primary').textContent,'启动采集');
+  h.$('#btn-plugins').click();await settle();
+  assert.equal(h.$('.pl-row-title').textContent,f.definition.name);
+  assert.equal(h.$('.pl-task-goal'),null);
+  assert.equal(f.data.instances.length,1);
   assert.equal(h.calls.some(c=>c.key==='POST /api/plugins'&&['native.save','task.activate','instance.save'].includes(JSON.parse(c.opts.body).action)),false);
  }finally{h.close();}
 });
-test('a saved creation waiting for the model returns to its task while an unsubmitted next draft survives navigation',async()=>{
- const h=await harness({state:'dead'}),f=confirmationFixture();try{
-  const {task}=await submitReturnFixture(h,f);assert.equal(h.$('.pl-create-form'),null);
-  h.t.selectThread(null);h.$('#btn-plugins').click();await settle();assert.equal(h.$('.pl-create-form'),null);
-  assert.equal(h.$('.pl-task-goal').textContent,task.goal);assert.match(h.$('.pl-editor').textContent,/继续对话|继续分析/);
-  [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='创建另一个插件').click();
-  const goal=h.$('.pl-composer textarea');goal.value='Unsubmitted next plugin';goal.dispatchEvent(new h.w.Event('input'));
-  h.t.selectThread(null);h.$('#btn-plugins').click();await settle();assert.equal(h.$('.pl-composer textarea'),goal);
-  assert.equal(goal.value,'Unsubmitted next plugin');assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
+test('offline plugin input survives navigation as a local draft',async()=>{
+ const h=await harness({state:'dead'});try{
+  await openPluginFixture(h,pluginData());await submitPluginGoal(h,'Change my existing meter');
+  h.t.selectThread(null);h.$('#btn-plugins').click();await settle();pluginCreate(h);
+  assert.equal(h.$('.pl-composer textarea').value,'Change my existing meter');
+  assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);
  }finally{h.close();}
 });
 test("creation groups all protocols, identifies unknown protocols and keeps protocol hints without example buttons",async()=>{
- const h=await harness({state:'dead'});try{
+ const h=await harness();try{
   const data=pluginData();data.protocols=creationProtocols();await openPluginFixture(h,data);pluginCreate(h);
   const protocol=h.$('[data-protocol]'),goal=h.$('.pl-composer textarea');assert.equal(protocol.value,'auto');
   assert.deepEqual([...protocol.querySelectorAll('optgroup')].map(g=>g.label),['采集设备','消息接入','提供数据服务','自定义开发']);
@@ -4144,7 +4183,7 @@ test("creation groups all protocols, identifies unknown protocols and keeps prot
   protocol.value='mqtt-client';protocol.dispatchEvent(new h.w.Event('change'));goal.value='Subscribe to temperature messages';goal.dispatchEvent(new h.w.Event('input'));
   protocol.value='modbus-rtu';protocol.dispatchEvent(new h.w.Event('change'));assert.equal(goal.value,'Subscribe to temperature messages','switching protocol never replaces entered text');
   protocol.value='auto';protocol.dispatchEvent(new h.w.Event('change'));
-  let sent;h.routes.set('POST /api/plugins',opts=>{sent=JSON.parse(opts.body);return response({id:'identify',goal:sent.goal,protocol:sent.protocol,phase:'draft'});});
+  let sent;h.routes.set('POST /api/plugins',opts=>{if(!sent)sent=JSON.parse(opts.body);return response({id:'identify',goal:sent.goal,protocol:sent.protocol,phase:'draft'});});
   h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();assert.equal(sent.protocol,'auto');assert.equal(sent.answers.connection,'unknown');
  }finally{h.close();}
 });
@@ -4157,7 +4196,7 @@ test("creation restores a tab draft after reload, preserves retry identity and e
   const drop=new first.w.Event('drop',{cancelable:true});Object.defineProperty(drop,'dataTransfer',{value:{types:['Files'],files:[new first.w.File(['sample'],'message.txt')]}});first.$('.pl-composer').dispatchEvent(drop);
   snapshot=first.w.sessionStorage.getItem('gw-plugin-create-v1');assert.equal(JSON.parse(snapshot).hasFiles,true);
  }finally{first.close();}
- const h=await harness({state:'dead'});try{
+ const h=await harness();try{
   h.w.sessionStorage.setItem('gw-plugin-create-v1',snapshot);await openPluginFixture(h,data);pluginCreate(h);
   assert.equal(h.$('[data-protocol]').value,'mqtt-client');assert.equal(h.$('.pl-composer textarea').value,'Receive documented temperature messages');assert.match(h.$('.pl-draft-banner').textContent,/附件需重新添加/);assert.equal(h.$('.pl-attachment'),null);
   const address=[...h.$('.pl-connection').querySelectorAll('label')].find(l=>l.textContent.includes('设备或服务器地址')).querySelector('input');assert.equal(address.value,'127.0.0.1:1883');
@@ -4168,12 +4207,12 @@ test("creation restores a tab draft after reload, preserves retry identity and e
  }finally{h.close();}
 });
 test("editing an unacknowledged plugin submission starts the edited request with a fresh identity",async()=>{
- const h=await harness({state:'dead'});try{
+ const h=await harness();try{
   const requests=[],data=pluginData();data.protocols=creationProtocols();
   await openPluginFixture(h,data);pluginCreate(h);
   const goal=h.$('.pl-composer textarea'),protocol=h.$('[data-protocol]');
   h.routes.set('POST /api/plugins',opts=>{
-    const body=JSON.parse(opts.body);requests.push(body);assert.equal(body.matchSubmission,true);
+    const body=JSON.parse(opts.body);if(body.action==='task.update')return response(body);requests.push(body);assert.equal(body.matchSubmission,true);
     if(requests.length<=2)return response({error:'response lost'},503);
     if(body.requestId===requests[0].requestId)return response({code:'task_request_changed'},409);
     return response({id:'edited-task',goal:body.goal,phase:'draft',protocol:body.protocol});
@@ -4187,7 +4226,7 @@ test("editing an unacknowledged plugin submission starts the edited request with
   assert.equal(requests[2].requestId,requests[0].requestId);
   assert.notEqual(requests[3].requestId,requests[0].requestId);
   assert.equal(requests[3].goal,'Read humidity');assert.equal(requests[3].protocol,'modbus-rtu');
-  assert.equal(h.$('.pl-task-goal').textContent,'Read humidity');
+  assert.equal(h.$('.msg-user .bubble').textContent,'Read humidity');
  }finally{h.close();}
 });
 test("creation handles unavailable or malformed draft storage and clears a submitted or logged-out draft",async()=>{
@@ -4195,9 +4234,9 @@ test("creation handles unavailable or malformed draft storage and clears a submi
   const h=await harness({state:'dead'});try{h.w.sessionStorage.setItem('gw-plugin-create-v1',saved);await openPluginFixture(h,pluginData());pluginCreate(h);assert.equal(h.$('[data-protocol]').value,'auto');assert.equal(h.$('.pl-composer textarea').value,'');}finally{h.close();}
  }
  for(const storageDenied of [false,true]){
-  const h=await harness({state:'dead',storageDenied});try{
+  const h=await harness({storageDenied});try{
    await openPluginFixture(h,pluginData());pluginCreate(h);const goal=h.$('.pl-composer textarea');goal.value='Identify device protocol';goal.dispatchEvent(new h.w.Event('input'));
-   h.routes.set('POST /api/plugins',()=>response({id:'durable',goal:goal.value,phase:'draft',protocol:'auto'}));h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();assert.match(h.$('.pl-editor').textContent,/Identify device protocol/);
+   h.routes.set('POST /api/plugins',()=>response({id:'durable',goal:goal.value,phase:'draft',protocol:'auto'}));h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();assert.match(h.$('.msg-user .bubble').textContent,/Identify device protocol/);
    if(!storageDenied){assert.equal(h.w.sessionStorage.getItem('gw-plugin-create-v1'),null);h.w.sessionStorage.setItem('gw-plugin-create-v1','private draft');h.t.store.resetPlugins();assert.equal(h.w.sessionStorage.getItem('gw-plugin-create-v1'),null);}
   }finally{h.close();}
  }
@@ -4246,7 +4285,7 @@ function nativeReviewFixture(config=true){
 test("native generated draft is a read-only preview and advanced forms load only on demand",async()=>{
   const h=await harness();
   try{
-    const {data,task,draft}=nativeReviewFixture();await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+    const {data,task,draft}=nativeReviewFixture();await openPluginFixture(h,data);await openFixtureReview(h,data);
     assert.ok(h.$('.pl-native-review'));assert.equal(h.$('.pl-native-review input'),null);assert.match(h.$('.pl-review-table').textContent,/Temperature.*float32.*ABCD/);
     assert.match(h.$('.pl-native-review').textContent,/192.0.2.10:502/);assert.ok(!h.$('.pl-native-review').textContent.includes('generated-meter'));
     assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);
@@ -4261,7 +4300,7 @@ test("native generated draft is a read-only preview and advanced forms load only
 test("native preview saves generated metadata directly and missing connections resume the task",async()=>{
   const h=await harness({state:'dead'});
   try{
-    const {data,task,draft}=nativeReviewFixture(false);await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+    const {data,task,draft}=nativeReviewFixture(false);await openPluginFixture(h,data);await openFixtureReview(h,data);
     const actions=h.$('.pl-native-review > .pl-actions');assert.ok(!actions.textContent.includes('试读一次'));assert.ok(actions.textContent.includes('补齐连接信息'));
     let submitted;h.routes.set('POST /api/plugins',opts=>{submitted=JSON.parse(opts.body);data.plugins=[{...draft,installed:true,enabled:true,tools:[]}];task.phase='installed';return response({id:draft.id});});
     [...actions.querySelectorAll('button')].find(b=>b.textContent==='保存插件').click();await settle();
@@ -4275,7 +4314,7 @@ test("a native draft asks only persisted missing facts when the conversation nee
   const h=await harness({state:'dead'});
   try{
     const {data,task}=nativeReviewFixture(false);task.phase='needs_input';task.questions=[{id:'device-host',title:'设备地址是多少？'},{id:'station',title:'站号是多少？'}];
-    await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+    await openPluginFixture(h,data);await openFixtureReview(h,data);
     assert.equal(h.$('.pl-native-review'),null);assert.equal(h.w.document.querySelectorAll('[data-question]').length,2);assert.equal(h.$('.pl-point'),null);
     assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);
   }finally{h.close();}
@@ -4303,7 +4342,7 @@ test("creation actions follow content and enable analysis from an entered requir
  }finally{h.close();}
 });
 test("dropped documents enable analysis without a typed goal and failed uploads preserve selected files",async()=>{
- const h=await harness({state:'dead'});try{
+ const h=await harness();try{
   await openPluginFixture(h,pluginData());pluginCreate(h);const file=new h.w.File(['register map'],'registers.txt',{type:'text/plain'});
   const drop=new h.w.Event('drop',{cancelable:true});Object.defineProperty(drop,'dataTransfer',{value:{types:['Files'],files:[file]}});
   h.$('.pl-composer').dispatchEvent(drop);assert.equal(drop.defaultPrevented,true);assert.equal(h.$('.pl-create-send').disabled,false);
@@ -4315,19 +4354,19 @@ test("dropped documents enable analysis without a typed goal and failed uploads 
   h.$('.pl-attachment button').click();assert.equal(h.$('.pl-create-send').disabled,true);
  }finally{h.close();}
 });
-test("document-only analysis saves a task after verified upload and exposes a clear offline recovery",async()=>{
- const h=await harness({state:'dead'});try{
+test("document-only analysis saves a task after verified upload and starts the conversation",async()=>{
+ const h=await harness();try{
   const data=pluginData();data.protocols=[{id:'modbus-rtu'}];await openPluginFixture(h,data);pluginCreate(h);h.$('[data-protocol]').value='modbus-rtu';h.$('[data-protocol]').dispatchEvent(new h.w.Event('change'));
   const file=new h.w.File(['x'],'meter.txt',{type:'text/plain'}),input=h.$('.pl-create-form input[type=file]');
   Object.defineProperty(input,'files',{value:[file],configurable:true});input.dispatchEvent(new h.w.Event('change'));
   const picker=h.$('.pl-attachment');assert.equal(h.calls.filter(c=>c.key==='POST /api/uploads').length,0);
   h.routes.set('POST /api/uploads',()=>response({id:'material'}));h.routes.set('POST /api/uploads/material/0',()=>response({offset:1}));
   h.routes.set('POST /api/uploads/material/complete',()=>response({id:'material',size:1}));
-  let taskRequest;h.routes.set('POST /api/plugins',opts=>{taskRequest=JSON.parse(opts.body);return response({id:'docs',goal:'Analyze the uploaded materials',documentsOnly:true,phase:'draft'});});
+  let taskRequest;h.routes.set('POST /api/plugins',opts=>{if(!taskRequest)taskRequest=JSON.parse(opts.body);return response({id:'docs',goal:'Analyze the uploaded materials',documentsOnly:true,phase:'draft'});});
   h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
   assert.equal(taskRequest.goal,'');assert.equal(taskRequest.protocol,'modbus-rtu');assert.equal(taskRequest.answers.connection,'serial');assert.deepEqual(taskRequest.attachments,['material']);
-  assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);assert.match(h.$('.pl-feedback').textContent,/模型连接后可继续分析/);
-  assert.match(h.$('.pl-editor').textContent,/Analyze the uploaded materials/);
+  assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
+  assert.match(h.$('.msg-user .bubble').textContent,/Analyze the uploaded materials/);
  }finally{h.close();}
 });
 test("failed thread binding resumes the same saved task and sends the initial goal once",async()=>{
@@ -4336,8 +4375,8 @@ test("failed thread binding resumes the same saved task and sends the initial go
   let binds=0;h.routes.set('POST /api/plugins',opts=>{const b=JSON.parse(opts.body);if(b.action==='task.create')return response(task);assert.equal(b.action,'task.update');if(++binds===1)return response({error:'binding failed'},503);return response({...task,threadId:b.threadId});});
   await openPluginFixture(h,data);pluginCreate(h);const goal=h.$('.pl-composer textarea');goal.value=task.goal;goal.dispatchEvent(new h.w.Event('input'));
   h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
-  assert.match(h.$('.pl-feedback').textContent,/任务已保存.*binding failed/);assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
-  [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='继续分析').click();await settle();
+  assert.match(h.$('.pl-create-status').textContent,/binding failed/);assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
+  h.$('.pl-create-form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await settle();
   assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);const turns=h.calls.filter(c=>/POST \/api\/threads\/[^/]+\/turns$/.test(c.key));
   assert.equal(turns.length,1);assert.equal(JSON.parse(turns[0].opts.body).text,task.goal);
   assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins'&&JSON.parse(c.opts.body).action==='task.create').length,1);
@@ -4350,7 +4389,7 @@ test("MQTT protocol selection uses network fields and previews topics without me
   data.protocols=[{id:'modbus-rtu'},{id:'mqtt-client',name:'MQTT Client（TLS）'}];data.tasks=[{id:'mqtt-task',goal:'Receive line messages',protocol:'mqtt-client',phase:'review',nativeDraft:draft}];
   await openPluginFixture(h,data);pluginCreate(h);const protocol=h.$('[data-protocol]');protocol.value='mqtt-client';protocol.dispatchEvent(new h.w.Event('change'));
   assert.match([...protocol.options].find(o=>o.value==='mqtt-client').textContent,/MQTT/);const address=[...h.$('.pl-connection').querySelectorAll('label')].find(n=>n.textContent.includes('设备或服务器地址'));assert.equal(address.parentElement.hidden,false);
-  h.$('#pl-tab-tasks').click();h.$('.pl-row').click();assert.equal(h.$('.pl-native-review input'),null);
+  await openFixtureReview(h,data);assert.equal(h.$('.pl-native-review input'),null);
   assert.match(h.$('.pl-review-table').textContent,/订阅.*Telemetry.*line\/\+\/telemetry.*发布.*Status/);assert.doesNotMatch(h.$('.pl-review-table').textContent,/寄存器|协议地址/);
   assert.ok([...h.$('.pl-native-review').querySelectorAll('button')].some(b=>b.textContent==='保存并配置设备'));assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);
  }finally{h.close();}
@@ -4461,7 +4500,7 @@ test("Dial-in at scale: past 200 devices the page stops polling, asks the list f
   await openPluginFixture(h,data);[...h.w.document.querySelectorAll('.pl-row')].find(r=>r.textContent.includes('DTU meter')).click();await settle();await settle();
   h.$('.pl-dialin-row .pl-link').click();await settle();await settle();
   h.t.store.refreshPlugins();await new Promise(r=>setTimeout(r,450));await settle();
-  assert.deepEqual(posted.filter(b=>b.action==='list').at(-1),{action:'list',runtimeData:['m0']});
+  assert.deepEqual(posted.filter(b=>b.action==='list').at(-1),{action:'list',view:'catalog',runtimeData:['m0']});
   const before=posted.length;
   h.t.store.pluginData({ids:['m7','m9']});await new Promise(r=>setTimeout(r,350));await settle();
   assert.equal(posted.slice(before).filter(b=>b.action==='runtime').length,0,'devices not on screen are not fetched');
@@ -4822,7 +4861,13 @@ test("MQTT writes: device row shows its last write, the form follows the readbac
   }
   [...h.w.document.querySelectorAll('button')].find(b=>b.textContent==='返回设备状态').click();
   h.$('#pl-package-info').click();
-  [...h.w.document.querySelectorAll('button')].find(b=>b.textContent==='编辑主题').click();
+  assert.equal([...h.$('.pl-package-management').querySelectorAll('button')].some(b=>b.textContent==='编辑主题'),false);
+  [...h.$('.pl-detail-header').querySelectorAll('button')].find(b=>b.textContent==='添加到对话').click();
+  assert.equal(h.t.store.resources.get(h.t.store.curThreadId)[0].id,pkg.id);
+  // Older chats can still finish a new, uninstalled MQTT draft.
+  data.tasks=[{id:'mqtt-draft',goal:'Create MQTT plugin',phase:'review',protocol:'mqtt-client',nativeDraft:{...pkg,id:'new-boiler'}}];
+  await openFixtureReview(h,data);
+  const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
   const pointCards=()=>[...h.w.document.querySelectorAll('fieldset.pl-point')].filter(f=>f.querySelector('legend').textContent==='消息点位');
   const pubCards=()=>[...h.w.document.querySelectorAll('fieldset.pl-point')].filter(f=>f.querySelector('legend').textContent==='发布主题');
   const [first,second]=pointCards(),area=first.querySelector('.pl-write');
@@ -5111,14 +5156,14 @@ function mcReviewFixture(){
 }
 test("MC generated preview shows symbolic devices and omits Modbus function codes and station fields",async()=>{
  const h=await harness();try{
-  const {data}=mcReviewFixture();await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
+  const {data}=mcReviewFixture();await openPluginFixture(h,data);await openFixtureReview(h,data);
   const root=h.$('.pl-native-review');assert.match(root.textContent,/MELSEC MC.*D100/);assert.equal(root.textContent.includes('FCundefined'),false);assert.equal(root.textContent.includes('站号 / Unit ID'),false);assert.equal(root.querySelector('input'),null);
   assert.match(root.textContent,/192.0.2.10:5000/);assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);
  }finally{h.close();}
 });
 test("MC advanced point editing handles bit devices, read-only word bits and native byte order without JSON",async()=>{
  const h=await harness();try{
-  const {data,draft}=mcReviewFixture();await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
+  const {data,draft}=mcReviewFixture();await openPluginFixture(h,data);await openFixtureReview(h,data);const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
   const point=advanced.querySelector('.pl-point'),device=modbusField(point,'软元件地址'),type=modbusField(point,'数据类型'),order=modbusField(point,'字节序'),write=modbusField(point,'允许写入 PLC'),bit=modbusField(point,'位序号（0–15）');
   assert.equal(advanced.textContent.includes('功能码'),false);assert.equal(write.checked,false);assert.equal(order.value,'BA');assert.equal(bit.disabled,true);
   device.value='m10';device.dispatchEvent(new h.w.Event('input',{bubbles:true}));assert.equal(device.value,'M10');assert.equal(type.value,'bool');assert.equal(bit.disabled,true);assert.equal(write.disabled,false);
@@ -5138,20 +5183,20 @@ test("MC status keeps write uncertainty visible and the write form sends only an
 
 function s7ReviewFixture(){
  const f=mcReviewFixture();f.task.protocol=f.draft.protocol='siemens-s7';f.draft.points=[{key:'value',name:'Value',device:'DB1.DBW0',type:'uint16',byteOrder:'AB',writable:false}];Object.assign(f.task.nativeConfig,{rack:0,slot:1});f.task.nativeConfig.channels.device.port=102;
- f.data.protocols=[{id:'siemens-s7',name:'Siemens S7（经典 TCP）',configSchema:{type:'object',properties:{rack:{type:'integer',title:'机架号',default:0},slot:{type:'integer',title:'插槽号',default:1},remoteTsap:{type:'integer',title:'远端 TSAP（0 按机架和插槽计算）',default:0,advanced:true}}}}];return f;
+ f.data.protocols=[{id:'siemens-s7',name:'Siemens S7（经典 TCP）',configSchema:{type:'object',properties:{rack:{type:'integer',title:'机架号',default:0},slot:{type:'integer',title:'插槽号',default:1},remoteTsap:{type:'integer',title:'远端 TSAP（0 使用 S7 数据通信，按机架和插槽计算）',default:0,advanced:true}}}}];return f;
 }
 test("S7 generated review shows absolute addresses and rack/slot without Modbus fields or manual metadata",async()=>{
- const h=await harness();try{const {data}=s7ReviewFixture();await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();const root=h.$('.pl-native-review');assert.match(root.textContent,/Siemens S7.*DB1.DBW0/);assert.equal(root.textContent.includes('FCundefined'),false);assert.equal(root.textContent.includes('站号 / Unit ID'),false);assert.match(root.textContent,/机架号0插槽号1/);assert.equal(root.querySelector('input'),null);assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);}finally{h.close();}
+ const h=await harness();try{const {data}=s7ReviewFixture();await openPluginFixture(h,data);await openFixtureReview(h,data);const root=h.$('.pl-native-review');assert.match(root.textContent,/Siemens S7.*DB1.DBW0/);assert.equal(root.textContent.includes('FCundefined'),false);assert.equal(root.textContent.includes('站号 / Unit ID'),false);assert.match(root.textContent,/机架号0插槽号1/);assert.equal(root.querySelector('input'),null);assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);}finally{h.close();}
 });
 test("S7 point editor derives address width, protects inputs and keeps TSAP overrides folded",async()=>{
  const h=await harness();try{
-  const {data,draft}=s7ReviewFixture();await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
+  const {data,draft}=s7ReviewFixture();await openPluginFixture(h,data);await openFixtureReview(h,data);const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
   const card=advanced.querySelector('.pl-point'),address=modbusField(card,'绝对地址'),type=modbusField(card,'数据类型'),write=modbusField(card,'允许写入 PLC'),order=modbusField(card,'字节序');assert.equal(advanced.textContent.includes('功能码'),false);assert.equal(card.textContent.includes('位序号'),false);assert.equal(write.checked,false);assert.equal(order.value,'AB');
   address.value='db1.dbx2.3';address.dispatchEvent(new h.w.Event('input',{bubbles:true}));assert.equal(address.value,'DB1.DBX2.3');assert.equal(type.value,'bool');assert.equal(write.disabled,false);
   write.checked=true;address.value='I0.0';address.dispatchEvent(new h.w.Event('input',{bubbles:true}));assert.equal(write.disabled,true);assert.equal(write.checked,false);
   address.value='DB1.DBB2';address.dispatchEvent(new h.w.Event('input',{bubbles:true}));assert.equal(type.value,'uint8');assert.equal(order.value,'AB');
   address.value='DB1.DBD4';address.dispatchEvent(new h.w.Event('input',{bubbles:true}));type.value='float32';type.dispatchEvent(new h.w.Event('change',{bubbles:true}));assert.equal(order.value,'ABCD');assert.equal(write.disabled,false);
-  const tsap=modbusField(advanced,'远端 TSAP（0 按机架和插槽计算）');assert.equal(tsap.closest('details').open,false);
+  const tsap=modbusField(advanced,'远端 TSAP（0 使用 S7 数据通信，按机架和插槽计算）');assert.equal(tsap.closest('details').open,false);
   let saved;h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);if(body.action==='native.save')saved=body;return response({id:draft.id});});[...advanced.querySelectorAll('button')].find(b=>b.textContent==='保存插件').click();await settle();assert.equal(saved.definition.protocol,'siemens-s7');const p=saved.definition.points[0];assert.equal(p.device,'DB1.DBD4');assert.equal(p.type,'float32');assert.equal(p.writable,false);for(const key of ['function','address','bit'])assert.equal(Object.hasOwn(p,key),false);
  }finally{h.close();}
 });
@@ -5165,7 +5210,7 @@ test("S7 write form sends a single explicitly writable bit and preserves uncerta
 test("UA generated review keeps metadata automatic and its array editor closes write permission",async()=>{
  const h=await harness();try{
   const f=mcReviewFixture();f.task.protocol=f.draft.protocol='opcua-client';f.draft.points=[{key:'temperature',name:'Temperature',nodeId:'ns=2;s=Temperature',type:'float64',scale:1,offset:0,writable:true}];f.data.protocols=[{id:'opcua-client',name:'OPC UA Client（签名加密）',configSchema:{type:'object',properties:{}}}];
-  await openPluginFixture(h,f.data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();const review=h.$('.pl-native-review');assert.match(review.textContent,/ns=2;s=Temperature/);assert.equal(review.querySelector('input'),null);assert.doesNotMatch(review.textContent,/FCundefined|字节序|站号/);
+  await openPluginFixture(h,f.data);await openFixtureReview(h,f.data);const review=h.$('.pl-native-review');assert.match(review.textContent,/ns=2;s=Temperature/);assert.equal(review.querySelector('input'),null);assert.doesNotMatch(review.textContent,/FCundefined|字节序|站号/);
   const advanced=review.querySelector('details');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));const card=advanced.querySelector('.pl-point');assert.equal(modbusField(card,'节点 NodeId').value,'ns=2;s=Temperature');const index=modbusField(card,'数组下标（-1 表示标量）'),write=modbusField(card,'允许写入节点');index.value='2';index.dispatchEvent(new h.w.Event('input'));assert.equal(write.checked,false);assert.equal(write.disabled,true);
   let saved;h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);if(body.action==='native.save')saved=body;return response({id:f.draft.id});});[...advanced.querySelectorAll('button')].find(b=>b.textContent==='保存插件').click();await settle();assert.equal(saved.definition.points[0].arrayIndex,2);assert.equal(saved.definition.points[0].writable,false);assert.equal(Object.hasOwn(saved.definition.points[0],'address'),false);
  }finally{h.close();}
@@ -5203,7 +5248,13 @@ test("UA browsing renders server names as text and requires a type before adding
  const h=await harness();try{
   const point={key:'value',name:'Value',nodeId:'ns=2;s=value',type:'float64',writable:false},pkg={...packageFixture('ua-browse'),runtime:'native',protocol:'opcua-client',points:[point]},data=pluginData([pkg]);data.instances=[{id:'browse-i',plugin:pkg.id,name:'UA device',enabled:true,config:{}}];await openPluginFixture(h,data);h.$('.pl-row').click();[...h.$('.pl-instance').querySelectorAll('button')].find(b=>b.textContent==='浏览节点').click();
   const old=h.w.setTimeout.bind(h.w);h.w.setTimeout=(fn,ms,...rest)=>old(fn,ms===250?0:ms,...rest);let calls=[];h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);calls.push(body);return response(body.tool==='opcua_browse'?{accepted:true,requestId:8}:{browse:{requestId:8,pending:false,statusCode:0,hasMore:false,nodes:[{nodeId:'ns=2;s=temp',browseName:'temp',displayName:'<img src=x onerror=alert(1)>',nodeClass:2}]}});});h.$('.pl-editor form').dispatchEvent(new h.w.Event('submit',{cancelable:true}));await new Promise(resolve=>setTimeout(resolve,15));await settle();assert.equal(calls[0].tool,'opcua_browse');assert.equal(calls[0].arguments.nodeId,'i=85');assert.equal(h.$('.pl-editor img'),null);assert.match(h.$('.pl-editor').textContent,/<img src=x/);
-  const add=[...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='添加为采集点');assert.equal(add.disabled,true);const type=modbusField(add.parentNode,'数据类型');type.value='float32';type.dispatchEvent(new h.w.Event('change'));assert.equal(add.disabled,false);add.click();const cards=h.$('.pl-editor').querySelectorAll('.pl-point');assert.equal(cards.length,2);assert.equal(modbusField(cards[1],'节点 NodeId').value,'ns=2;s=temp');assert.equal(modbusField(cards[1],'允许写入节点').checked,false);
+  const add=[...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='添加到对话');
+  assert.equal(add.disabled,true);const type=modbusField(add.parentNode,'数据类型');type.value='float32';type.dispatchEvent(new h.w.Event('change'));assert.equal(add.disabled,false);
+  h.t.elms.input.value='Existing draft';add.click();await settle();
+  assert.equal(h.t.store.resources.get(h.t.store.curThreadId)[0].id,pkg.id);
+  assert.match(h.t.elms.input.value,/Existing draft[\s\S]*ns=2;s=temp[\s\S]*float32/);
+  assert.ok(!calls.some(c=>c.action==='native.save'));
+
  }finally{h.close();}
 });
 
@@ -5286,7 +5337,7 @@ test("chat reuses library IDs without uploading bytes and removing a draft prese
   } finally {h.close();}
 });
 
-test("plugin creation chooses an existing document and saves its ID before opening a task", async () => {
+test("plugin creation passes an existing document into the new conversation", async () => {
   const h = await harness(); try {
     const file = libraryFile("e"); libraryFixture(h, [file]); await openPluginFixture(h, pluginData()); pluginCreate(h);
     h.$(".pl-create-library").click(); await loadLibraryStyles(h);
@@ -5294,7 +5345,6 @@ test("plugin creation chooses an existing document and saves its ID before openi
     [...h.$(".lib-picker .lib-dialog-actions").querySelectorAll("button")].at(-1).click(); await settle();
     assert.match(h.$(".pl-attachments").textContent, /device-manual/);
     let submitted;
-    h.t.store.connState = "dead";
     h.routes.set("POST /api/plugins", opts => {
       const body = JSON.parse(opts.body);
       if (body.action === "task.create") {submitted = body; return response({id:"library-task", goal:"Analyze document", phase:"draft", protocol:"custom", references:[]});}
@@ -5303,7 +5353,7 @@ test("plugin creation chooses an existing document and saves its ID before openi
     h.$(".pl-editor form").dispatchEvent(new h.w.Event("submit", {cancelable:true})); await settle();
     assert.deepEqual(submitted.attachments, [file.id]);
     assert.equal(h.calls.some(call => call.key.startsWith("POST /api/uploads")), false);
-    assert.match(h.$(".pl-editor").textContent, /Analyze document|任务/);
+    assert.match(h.$(".msg-user .bubble").textContent, /Analyze document/);
   } finally {h.close();}
 });
 
@@ -5789,8 +5839,7 @@ test("plugin creation shows the same complete initial context live and after his
     const task={id:'complete-context',goal:'Read eight channels',phase:'draft',protocol:'modbus-rtu',messageContext:context};
     const data=pluginData();data.tasks=[task];h.routes.set('POST /api/threads',()=>response({thread:{id:'context-thread'}}));
     h.routes.set('POST /api/plugins',opts=>response({...task,...JSON.parse(opts.body)}));
-    await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='继续对话').click();await settle();
+    await openPluginFixture(h,data);await submitPluginGoal(h,task.goal);
     const shown=h.$('.msg-user .bubble').textContent;assert.match(shown,/COM1/);assert.match(shown,/9600 8 N 1/);assert.equal(h.$('.msg-user .attachment-name').textContent,file.name);
     const sent=JSON.parse(h.calls.find(c=>c.key==='POST /api/threads/context-thread/turns').opts.body);
     const {timeZone,...body}=sent;assert.deepEqual(body,{text:task.goal});assert.ok(Number.isInteger(timeZone.offsetMinutes)&&typeof timeZone.name==='string');
@@ -5820,7 +5869,7 @@ test("a failed initial plugin send preserves display context for a manual retry 
     const data=pluginData();data.tasks=[task];h.routes.set('POST /api/threads',()=>response({thread:{id:'context-retry'}}));
     h.routes.set('POST /api/plugins',opts=>response({...task,...JSON.parse(opts.body)}));
     h.routes.set('POST /api/threads/context-retry/turns',()=>response({error:'offline'},503));
-    await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();[...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='继续对话').click();await settle();
+    await openPluginFixture(h,data);await submitPluginGoal(h,task.goal);
     assert.equal(h.$('.msg-user'),null);assert.equal(h.$('#input').value,task.goal);
     h.routes.set('POST /api/threads/context-retry/turns',()=>response({turn:{id:'accepted'}}));
     await h.t.doSend();assert.match(h.$('.msg-user .bubble').textContent,/9600 8 N 1/);assert.equal(h.$('.msg-user .attachment-name').textContent,file.name);
@@ -5845,8 +5894,7 @@ test("a bound plugin task restores its first goal only when the saved chat histo
       if(direct)h.t.selectThread(task.threadId);
       else{
         await openPluginFixture(h,data);
-        h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-        [...h.$('.pl-editor').querySelectorAll('button')].find(b=>b.textContent==='查看对话').click();
+        h.t.store.showPluginTask(task.id);
       }
       await settle();
       assert.equal(h.t.store.curThreadId,task.threadId);
@@ -5895,6 +5943,22 @@ async function openConfirmation(h,fixture) {
 }
 const confirmationField=(h,title)=>[...h.$('.pl-task-card').querySelectorAll('.pl-field')]
   .find(label=>label.querySelector(':scope > span')?.textContent===title)?.querySelector(':scope > input,:scope > select,:scope > textarea');
+test('a legacy definition proposal attaches the installed plugin to the current chat without applying it',async()=>{
+  const h=await harness(),f=confirmationFixture();
+  try{
+    f.data.tasks=[];f.data.plugins=[{...f.definition,version:'1.0.0',installed:true}];
+    f.task.conversationOnly=true;f.task.nativeDraft={...f.definition,version:'1.0.1'};
+    f.task.setup={definitionOnly:true,ready:true,state:'review',revision:'package-v1'};
+    await openConfirmation(h,f);
+    let card=h.$('.pl-task-card');
+    assert.equal(card.querySelector('input,select,form'),null);
+    assert.equal(card.querySelector('button').textContent,'添加到对话');
+    assert.match(card.textContent,/1\.0\.1/);
+    card.querySelector('button').click();await settle();
+    assert.equal(h.t.store.resources.get(h.t.store.curThreadId)[0].id,f.definition.id);
+    assert.ok(!h.calls.some(c=>c.key==='POST /api/plugins'&&['task.activate','native.save','task.create'].includes(JSON.parse(c.opts.body).action)));
+  }finally{h.close();}
+});
 test('task confirmation stays in conversation and save-for-later creates its device through one request',async()=>{
   const h=await harness(),f=confirmationFixture();
   try {
@@ -5957,14 +6021,16 @@ test('task confirmation preserves edits on background updates and requires expli
     [...h.$('.pl-task-card').querySelectorAll('button')].find(b=>b.textContent==='重新载入配置').click();await settle();assert.equal(confirmationField(h,'设备名称').value,'Changed elsewhere');
   }finally{h.close();}
 });
-test('task confirmation resumes saved templates without asking for a new device or losing submitted settings',async()=>{
+test('a saved template keeps its submitted settings in chat and the package offers device configuration',async()=>{
   const h=await harness(),f=confirmationFixture({installed:true});
   try {
     await openConfirmation(h,f);assert.equal(h.$('.pl-task-card .pl-primary').textContent,'继续配置并启动');
     h.$('#btn-plugins').click();await settle();h.$('.pl-row').click();await settle();
-    assert.ok(h.$('.pl-editor .pl-task-card'));assert.equal(h.$('.pl-editor .pl-task-card .pl-primary').textContent,'继续配置并启动');
-    assert.match(h.$('.pl-editor .pl-task-card').textContent,/9600 8 N 1/);
-    assert.equal([...h.$('.pl-editor').querySelectorAll('button')].some(b=>b.textContent==='添加设备'),false);
+    assert.equal(h.$('.pl-editor .pl-task-card'),null);
+    assert.ok([...h.$('.pl-editor').querySelectorAll('button')].some(b=>b.textContent==='添加设备'));
+    h.t.selectThread('a');await settle();
+    assert.equal(h.$('#plugins-page').hidden,true);
+    assert.match(h.$('.plugin-task-view .pl-task-card').textContent,/9600 8 N 1/);
     h.$('#btn-new').click();await settle();await h.t.setLanguage('en');assert.equal(h.$('.plugin-task-view .pl-task-card'),null);
   }finally{h.close();}
 });
@@ -6001,119 +6067,30 @@ test('task confirmation refreshes generated cards through the signed local API w
   }finally{h.close();}
 });
 
-test('deleted plugin conversations retain the installed task and continue once in a new conversation',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
-  delete f.task.threadId;f.task.deletedThreadId='a';f.task.threadDeletedAt=123;
-  const original=JSON.stringify({plugins:f.data.plugins,instances:f.data.instances,config:f.task.setup.config});
-  try {
-    await openPluginFixture(h,f.data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    assert.match(h.$('.pl-task-conversation').textContent,/原会话已删除/);
-    assert.notEqual(h.$('.pl-task-card .pl-status').textContent,'正在更新配置');assert.equal(h.$('.pl-task-actions .pl-primary').disabled,false);
-    const gate=deferred();let starts=0;
-    h.routes.set('POST /api/threads',opts=>{assert.equal(JSON.parse(opts.body).pluginTaskId,f.task.id);starts++;return gate.promise;});
-    h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);assert.equal(body.action,'task.update');assert.equal(body.threadId,'replacement');assert.equal(body.phase,undefined);assert.equal(body.questions,undefined);return response({...f.task,threadId:'replacement',threadDeletedAt:undefined,deletedThreadId:undefined});});
-    const control=h.$('.pl-task-conversation button');control.click();control.onclick({currentTarget:control});await settle();assert.equal(starts,1);
-    gate.resolve(response({thread:{id:'replacement'}}));await settle();
-    assert.equal(h.t.store.curThreadId,'replacement');assert.equal(f.task.phase,'installed');
-    const turns=h.calls.filter(c=>c.key==='POST /api/threads/replacement/turns');assert.equal(turns.length,1);
-    const text=JSON.parse(turns[0].opts.body).text;assert.match(text,/沿用已保存的需求、配置和进度/);assert.notEqual(text,f.task.goal);
-    assert.equal(JSON.stringify({plugins:f.data.plugins,instances:f.data.instances,config:f.task.setup.config}),original);
-    assert.equal(h.calls.some(c=>c.key==='POST /api/plugins'&&['task.create','task.activate','native.save','instance.save','instance.start','instance.stop'].includes(JSON.parse(c.opts.body).action)),false);
-    assert.equal(h.calls.some(c=>c.key==='GET /api/threads/a/items'),false);
-  }finally{h.close();}
-});
-
-test('successful conversation deletion detaches plugin links while a refused deletion preserves them',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
-  try {
-    await openConfirmation(h,f);h.t.openThreadOptions('a');
-    h.routes.set('POST /api/threads/a/delete',()=>response({error:'not deleted'},409));
-    await h.$('#btn-thread-delete').onclick();assert.equal(f.task.threadId,'a');assert.equal(f.task.threadDeletedAt,undefined);
-    h.routes.set('POST /api/threads/a/delete',()=>response({ok:true}));
-    await h.$('#btn-thread-delete').onclick();await settle();
-    assert.equal(f.task.threadId,undefined);assert.equal(f.task.deletedThreadId,'a');assert.ok(f.task.threadDeletedAt);
-    assert.equal(f.task.phase,'installed');assert.equal(f.data.instances[0].enabled,true);assert.equal(f.data.tasks.length,1);
-    h.$('#btn-plugins').click();await settle();h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    assert.match(h.$('.pl-task-conversation').textContent,/原会话已删除/);assert.equal(h.$('.pl-task-conversation').hidden,false);
-  }finally{h.close();}
-});
-
-test('cross-tab deletion updates an open plugin task and ignores unrelated or late old-thread events',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
-  try {
-    await openPluginFixture(h,f.data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    h.emit('thread_deleted',{threadId:'unrelated'});await settle();assert.equal(f.task.threadId,'a');
-    h.emit('thread_deleted',{threadId:'a'});await settle();
-    assert.equal(f.task.threadId,undefined);assert.equal(h.$('.pl-task-conversation').hidden,false);
-    assert.equal(f.data.instances[0].enabled,true);assert.equal(f.task.phase,'installed');
-    f.task.threadId='replacement';delete f.task.threadDeletedAt;delete f.task.deletedThreadId;
-    h.emit('thread_deleted',{threadId:'a'});await settle();assert.equal(f.task.threadId,'replacement');assert.equal(f.task.threadDeletedAt,undefined);
-    await h.t.setLanguage('en',true);assert.equal(h.$('.pl-task-conversation').hidden,true);
-  }finally{h.close();}
-});
-
-test('a detached task without a device shows the deleted conversation state and translated continuation action',async()=>{
-  const h=await harness(),data=pluginData();data.tasks=[{id:'detached',goal:'Keep my source',phase:'working',protocol:'custom',deletedThreadId:'old',threadDeletedAt:123}];
-  try {
-    await openPluginFixture(h,data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    assert.match(h.$('.pl-editor').textContent,/原会话已删除/);
-    assert.ok([...h.$('.pl-editor').querySelectorAll('button')].some(b=>b.textContent==='新建会话继续'));
-    await h.t.setLanguage('en',true);assert.match(h.$('.pl-editor').textContent,/original conversation was deleted/);
-    assert.ok([...h.$('.pl-editor').querySelectorAll('button')].some(b=>b.textContent==='Continue in a new conversation'));
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,0);
-  }finally{h.close();}
-});
-
-test('replacement conversation binding can retry without creating a second thread or losing the saved configuration',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(false);
-  delete f.task.threadId;f.task.deletedThreadId='a';f.task.threadDeletedAt=123;
-  try {
-    h.routes.set('GET /api/plugins',()=>response(JSON.parse(JSON.stringify(f.data))));
-    h.$('#btn-plugins').click();await settle();h.$('link[href^="/plugins.css"]').dispatchEvent(new h.w.Event('load'));await settle();
-    h.$('#pl-tab-tasks').click();h.$('.pl-row').click();
-    let binds=0;h.routes.set('POST /api/threads',()=>response({thread:{id:'retry-thread'}}));
-    h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);assert.equal(body.action,'task.update');assert.equal(body.threadId,'retry-thread');return ++binds===1?response({error:'temporary binding failure'},503):response({...f.task,threadId:'retry-thread'});});
-    h.$('.pl-task-conversation button').click();await settle();assert.match(h.$('.pl-feedback').textContent,/temporary binding failure/);
-    h.$('#btn-plugins').click();await settle();h.$('.pl-task-conversation button').click();await settle();
-    assert.equal(binds,2);assert.equal(h.calls.filter(c=>c.key==='POST /api/threads').length,1);
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/threads/retry-thread/turns').length,1);
-    assert.equal(f.data.instances[0].enabled,false);assert.equal(f.task.phase,'installed');
-  }finally{h.close();}
-});
-
-const openDeleteTask=async(h,f)=>{await openPluginFixture(h,f.data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();[...h.$('.pl-detail-top').querySelectorAll('button')].find(b=>b.textContent==='删除任务').click();};
-test('task delete requires confirmation and cancellation preserves the task and existing acquisition',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
-  try {
-    await openDeleteTask(h,f);assert.equal(h.$('.pl-confirm').open,true);assert.match(h.$('.pl-confirm').textContent,/已安装插件、设备配置、采集、关联会话和资料仍保留/);
-    assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);assert.equal(h.w.document.activeElement.textContent,'取消');
-    h.$('.pl-confirm').dispatchEvent(new h.w.Event('cancel',{cancelable:true}));assert.equal(h.$('.pl-confirm'),null);
-    assert.equal(f.data.tasks.length,1);assert.equal(f.data.instances[0].enabled,true);assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,0);
-    await h.t.setLanguage('en',true);assert.ok([...h.$('.pl-detail-top').querySelectorAll('button')].some(b=>b.textContent==='Delete task'));
-  }finally{h.close();}
-});
-test('task delete sends one confirmed request and keeps installed plugins devices history and conversation drafts',async()=>{
-  const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
-  try {
-    await openConfirmation(h,f);h.$('#input').value='Keep this draft';await openDeleteTask(h,f);
-    const before=JSON.stringify({plugins:f.data.plugins,instances:f.data.instances}),hold=deferred();
-    h.routes.set('POST /api/plugins',opts=>{const body=JSON.parse(opts.body);assert.deepEqual(body,{action:'task.delete',id:f.task.id,confirm:true});return hold.promise;});
-    const confirm=h.$('.pl-confirm .pl-primary');confirm.click();confirm.onclick();assert.equal(h.calls.filter(c=>c.key==='POST /api/plugins').length,1);assert.equal(h.$('.pl-confirm button').disabled,true);
-    f.data.tasks=[];hold.resolve(response({ok:true}));await settle();
-    assert.equal(h.$('.pl-confirm'),null);assert.equal(h.$('.pl-task-goal'),null);assert.equal(h.$('#pl-tab-tasks').getAttribute('aria-selected'),'true');
-    assert.equal(JSON.stringify({plugins:f.data.plugins,instances:f.data.instances}),before);assert.equal(h.$('#input').value,'Keep this draft');
-    assert.match(h.t.getView('a').pluginNode.textContent,/创建任务已删除/);assert.equal(h.t.getView('a').pluginNode.querySelector('button'),null);
-    assert.equal(h.calls.some(c=>c.key.endsWith('/delete')),false);
-  }finally{h.close();}
-});
-test('task delete errors remain retryable and a busy model blocks deletion before any request',async()=>{
-  const h=await harness(),f=confirmationFixture();
-  try {
-    await openDeleteTask(h,f);h.routes.set('POST /api/plugins',()=>response({error:'retry deletion'},503));
-    h.$('.pl-confirm .pl-primary').click();await settle();assert.match(h.$('.pl-confirm .pl-error').textContent,/retry deletion/);assert.equal(h.$('.pl-confirm .pl-primary').disabled,false);assert.equal(f.data.tasks.length,1);
-    h.t.store.turn={threadId:'a'};const before=h.calls.length;h.$('.pl-confirm .pl-primary').click();await settle();assert.equal(h.calls.length,before);assert.match(h.$('.pl-confirm .pl-error').textContent,/创建任务正在执行/);
-    h.t.store.turn=null;h.routes.set('POST /api/plugins',()=>{f.data.tasks=[];return response({ok:true,cleanupPending:true});});h.$('.pl-confirm .pl-primary').click();await settle();assert.match(h.$('.pl-feedback').textContent,/闲置文件将在空闲时清理/);
-  }finally{h.close();}
+test('deleting a conversation removes its creation workflow and a fresh form can modify the installed plugin',async()=>{
+  for(const remote of [false,true]){
+    const h=await harness(),f=confirmationFixture({installed:true});f.saved(true);
+    try {
+      await openConfirmation(h,f);
+      const before=JSON.stringify([f.data.plugins,f.data.instances]);
+      if(remote){
+        h.emit('thread_deleted',{threadId:'unrelated'});await settle();
+        assert.equal(h.t.store.curThreadId,'a');
+        f.data.tasks=[];h.emit('thread_deleted',{threadId:'a'});
+      }else{
+        h.t.openThreadOptions('a');
+        h.routes.set('POST /api/threads/a/delete',()=>response({error:'busy'},409));
+        await h.$('#btn-thread-delete').onclick();assert.equal(h.t.store.curThreadId,'a');
+        h.routes.set('POST /api/threads/a/delete',()=>{f.data.tasks=[];return response({ok:true});});
+        await h.$('#btn-thread-delete').onclick();
+      }
+      await settle();assert.equal(h.t.store.curThreadId,null);
+      h.$('#btn-plugins').click();await settle();assert.equal(h.$('#pl-catalog-menu'),null);
+      assert.equal(JSON.stringify([f.data.plugins,f.data.instances]),before);
+      pluginCreate(h);assert.equal(h.$('.pl-composer textarea').value,'');
+      assert.equal(h.calls.some(c=>c.key==='POST /api/threads'),false);
+    }finally{h.close();}
+  }
 });
 test('cross-tab task deletion removes cached configuration cards and ignores late history snapshots',async()=>{
   const h=await harness(),f=confirmationFixture();
@@ -6328,7 +6305,7 @@ test('saved unavailable source bindings remain labelled and unchanged without ap
 
 test('Modbus device write permissions follow coil/holding and bit rules and remain explicit when saved',async()=>{
  const h=await harness();try{
-  const f=nativeReviewFixture();f.draft.points[0].writable=true;await openPluginFixture(h,f.data);h.$('#pl-tab-tasks').click();h.$('.pl-row').click();const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
+  const f=nativeReviewFixture();f.draft.points[0].writable=true;await openPluginFixture(h,f.data);await openFixtureReview(h,f.data);const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
   const card=advanced.querySelector('.pl-point'),write=modbusField(card,'允许写入设备'),fc=modbusField(card,'功能码'),type=modbusField(card,'数据类型');assert.equal(write.checked,true);assert.equal(write.disabled,false);
   fc.value='4';fc.dispatchEvent(new h.w.Event('change'));assert.equal(write.checked,false);assert.equal(write.disabled,true);
   fc.value='3';fc.dispatchEvent(new h.w.Event('change'));type.value='bool';type.dispatchEvent(new h.w.Event('change'));assert.equal(write.disabled,true);

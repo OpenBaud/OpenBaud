@@ -23,7 +23,8 @@ def port():
 
 class Meter:
     """Small independent FC03 peer, replying with a known IEEE754 float."""
-    def __init__(self,serial=False):
+    def __init__(self,serial=False,values=(25.5,)):
+        self.values=values
         self.serial=serial;self.stop=threading.Event();self.errors=[];self.reads=0
         if serial:
             self.master,self.slave=pty.openpty();self.path=os.ttyname(self.slave)
@@ -56,8 +57,10 @@ class Meter:
                             buffered+=part
                             while len(buffered)>=12:
                                 q,buffered=buffered[:12],buffered[12:]
-                                assert q[2:]==bytes.fromhex('00000006010300000002'),q.hex()
-                                data=b'\x01\x03\x04'+struct.pack('>f',25.5)
+                                registers=int.from_bytes(q[10:12],'big')
+                                assert q[2:10]==bytes.fromhex('0000000601030000') and registers in range(2,2*len(self.values)+1,2),q.hex()
+                                values=self.values[:registers//2]
+                                data=bytes((1,3,2*registers))+struct.pack('>'+len(values)*'f',*values)
                                 reply=q[:2]+b'\0\0'+struct.pack('>H',len(data))+data
                                 peer.sendall(reply[:4]);time.sleep(.002);peer.sendall(reply[4:]);self.reads+=1
         except (OSError,ConnectionError):
@@ -72,6 +75,7 @@ class Meter:
 class Api:
     def __init__(self,root,home,ports,fixture=None):
         self.root=root;self.home=home;self.port=port();self.packages=[];self.instances=[];self.checks=[]
+        self.setup_ids={}
         (home/'.codex').mkdir();(home/'device-type').write_text('audit')
         (home/'device-config').write_text(json.dumps({'audit':{'file-map':ports}}))
         self.env=dict(os.environ,HOME=str(home),CODEX_HOME=str(home/'.codex'),GW_PLUGIN_USER_HOME=str(home),
@@ -109,9 +113,10 @@ class Api:
         assert json.loads((installed/'gateway-plugin.json').read_text())==draft
         assert json.loads((installed/'.codex-plugin/plugin.json').read_text())['name']==draft['id']
         assert self.action('task.get',id=task['id'])['phase']=='installed'
+        self.setup_ids[draft['id']]=task['id']
         return draft
     def save(self,draft,config):
-        task=next(t for t in self.action('list')['tasks'] if t.get('plugin')==draft['id'])
+        task=self.action('task.get',id=self.setup_ids[draft['id']])
         saved=self.action('task.activate',id=task['id'],revision=task['setup']['revision'],name='Isolated '+draft['protocol'],start=False,config=config)
         i=next(i for i in self.action('list')['instances'] if i['id']==saved['setup']['instanceId'])
         self.instances.append(i['id']);assert not i['enabled'];return i

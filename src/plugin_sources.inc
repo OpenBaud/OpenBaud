@@ -76,12 +76,26 @@ static int sources_action(const cJSON *req,cJSON **out)
 static cJSON *device_context(const cJSON *refs,const cJSON *snapshot,int cap,int *status)
 {
     cJSON *root=cJSON_CreateObject(),*devices=cJSON_AddArrayToObject(root,"devices");const cJSON *r;
+    cJSON *packages=cJSON_AddArrayToObject(root,"plugins");
     text(root,"kind","plugin-devices");cJSON_AddNumberToObject(root,"version",1);
     text(root,"note","Devices or services the user attached to this message from the gateway's plugins; the user means these. "
         "Readings are the latest the gateway held when the message was sent. For fresh readings call gateway_plugins "
         "action=variables with instanceId; for a device tool call action=call with id=instanceId, tool and arguments. "
-        "Writes follow the gateway's write rules and the user's confirmation. Never invent readings.");
+        "Writes follow the gateway's write rules and the user's confirmation. Never invent readings. "
+        "An attached pluginId identifies an installed package. To edit its definition, read gateway_plugins "
+        "plugin.get with that id. For native plugins use native.save with the same id, a new version and "
+        "the returned baseHash. For custom plugins build a private temporary copy following the builder skill, then install it with id and baseHash. "
+        "Keep device configuration separate. Neither edit needs a creation task.");
     cJSON_ArrayForEach(r,refs) {
+        if(!strcmp(js(r,"kind"),"plugin")){
+            const char *id=js(r,"id");const cJSON *pkg=find("plugins",id);
+            if(!pf_name(id)||lookup(packages,"pluginId",id)){*status=400;break;}
+            if(!cJSON_IsTrue(field(pkg,"installed"))){*status=404;break;}
+            const cJSON *manifest=field(pkg,"manifest");
+            cJSON *p=cJSON_CreateObject();text(p,"pluginId",id);text(p,"name",js(manifest,"name"));
+            text(p,"version",js(manifest,"version"));text(p,"protocol",js(manifest,"protocol"));
+            cJSON_AddItemToArray(packages,p);continue;
+        }
         const char *id=js(r,"instanceId");cJSON *in=strcmp(js(r,"kind"),"device")||!*id||strlen(id)>64?NULL:find("instances",id);
         if(!in){*status=strcmp(js(r,"kind"),"device")||!*id||strlen(id)>64?400:404;break;}
         const cJSON *seen;int again=0;cJSON_ArrayForEach(seen,devices)if(!strcmp(js(seen,"instanceId"),id))again=1;
@@ -90,7 +104,7 @@ static cJSON *device_context(const cJSON *refs,const cJSON *snapshot,int cap,int
         cJSON_ArrayForEach(entry,snapshot)if(!strcmp(js(entry,"id"),id)){runtime=entry;break;}
         cJSON *d=cJSON_CreateObject();cJSON_AddItemToArray(devices,d);
         cJSON_AddNumberToObject(d,"ref",cJSON_GetArraySize(devices));text(d,"instanceId",id);text(d,"name",js(in,"name"));
-        text(d,"plugin",*js(pkg,"name")?js(pkg,"name"):js(in,"plugin"));text(d,"protocol",js(manifest,"protocol"));
+        text(d,"pluginId",js(in,"plugin"));text(d,"plugin",*js(pkg,"name")?js(pkg,"name"):js(in,"plugin"));text(d,"protocol",js(manifest,"protocol"));
         flag(d,"enabled",cJSON_IsTrue(field(in,"enabled")));text(d,"phase",runtime?js(runtime,"phase"):"stopped");
         if(*js(runtime,"error"))text(d,"error",js(runtime,"error"));
         if(*js(field(runtime,"data"),"state"))text(d,"state",js(field(runtime,"data"),"state"));

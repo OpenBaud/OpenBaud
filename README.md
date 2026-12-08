@@ -6,7 +6,7 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**当前版本**　[v0.3.5 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.5) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
+**当前版本**　[v0.3.6 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.6) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
 
 ## 演示视频
 
@@ -22,12 +22,12 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 适用于使用 systemd 的 AArch64 Linux 网关。处理器需要 ARMv8 Crypto Extensions，系统需要 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0`、`libz.so.1`、Bash、Python 3 和 `flock`。安装前确认 TCP 8080 端口空闲。使用其他库版本的系统可以从源码构建。
 
-1. 从 [v0.3.5 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.5) 下载 ARM64 程序包和 `SHA256SUMS`，放到网关同一目录。在此目录执行：
+1. 从 [v0.3.6 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.6) 下载 ARM64 程序包和 `SHA256SUMS`，放到网关同一目录。在此目录执行：
 
    ```sh
    sha256sum -c SHA256SUMS &&
-   tar -xzf openbaud-0.3.5-linux-arm64.tar.gz &&
-   cd openbaud-0.3.5-linux-arm64 &&
+   tar -xzf openbaud-0.3.6-linux-arm64.tar.gz &&
+   cd openbaud-0.3.6-linux-arm64 &&
    sudo ./install.sh
    ```
 
@@ -43,15 +43,15 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 ### 一键升级网关
 
-已启用一键升级的 v0.3.1 至 v0.3.4 网关，可以直接在「设备维护」中检查并安装 v0.3.5。
+已启用一键升级的 v0.3.1 至 v0.3.5 网关，可以直接在「设备维护」中检查并安装 v0.3.6。
 
-已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.5 程序包，在解压目录运行一次：
+已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.6 程序包，在解压目录运行一次：
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.5。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
+脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.6。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
 
 以后在 **设置 → 设备维护 → OpenBaud 在线升级** 点击 **检查网关更新**。发现新版本时可先查看版本说明，再点击 **确认升级网关**。下载时采集继续运行，切换程序时服务会短暂重启。网关核对程序包 SHA-256、架构和版本，重启后验证控制台以及升级前运行的采集实例。验证失败时自动恢复旧程序。升级事务中途断电时，下次启动会先恢复未确认的程序切换。在线升级更新网关主程序和内嵌 Web 界面，SDK、已安装的插件及设备配置保存在原处。
 
@@ -65,11 +65,11 @@ sudo ./enable-updates.sh
 | 温度点位 | 保持寄存器，协议地址 0（从 0 开始计数） |
 | 数值格式 | 16 位有符号整数，每个计数代表 0.1 °C |
 
-1. 在网关的「插件」页选择「创建插件」，选中 Modbus TCP。附上寄存器表，填入实际 IP 地址，然后描述需求：
+1. 在网关的「插件」页选择「添加插件」，选中 Modbus TCP。附上寄存器表，填入实际 IP 地址，然后描述需求：
 
    > 每 10 秒读取一次这台仪表的温度。请按附件里的寄存器定义换算成 °C，先让我试读一次。
 
-2. 核对生成的站号、寄存器地址和换算系数，点击「试读一次」。在这个例子中，如果仪表返回原始值 235，页面应显示 23.5 °C。与仪表读数核对后，选择「保存并运行」。
+2. 插件创建后会自动安装。在插件详情中选择「添加设备」，填写连接参数并点击「试读一次」。要调整插件的点位定义，选择「添加到对话」。在这个例子中，如果仪表返回原始值 235，页面应显示 23.5 °C。与仪表读数核对后，勾选「保存后启动」并点击「保存配置」。
 3. 在该设备上勾选「记录历史」。积累几次采样后，打开「设备历史」，选择温度点位，即可查看这段时间的变化。
 4. 在「网关应用」中选择「创建应用」，引用这个温度点位，输入「做一个温度看板，显示最新值和最近一小时的曲线，缺测时留空」。生成的应用可通过只读凭据读取实时值和已记录的历史数据。
 

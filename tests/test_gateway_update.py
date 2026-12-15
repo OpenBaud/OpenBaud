@@ -6,9 +6,39 @@ import runpy
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 SOURCE = Path(__file__).resolve().parents[1] / "tools/openbaud-update"
+
+
+class InstallationCheckTest(unittest.TestCase):
+    def setUp(self):
+        script = SOURCE.parents[1] / "deploy/finalize-install.py"
+        self.check = runpy.run_path(str(script))["check_online_update"]
+        self.start = {"job": "first", "phase": "checking"}
+
+    def test_waits_for_result_of_same_job(self):
+        for phase in ("current", "available"):
+            api = Mock(side_effect=[self.start, self.start, {"job": "first", "phase": phase}])
+            with self.subTest(phase=phase), patch("time.sleep"), patch.dict(self.check.__globals__, api=api):
+                self.check("token")
+                endpoint = "/api/settings/gateway-update"
+                self.assertEqual(api.call_args_list, [
+                    call("token", endpoint + "/check", {}), call("token", endpoint), call("token", endpoint)
+                ])
+
+    def test_failed_or_replaced_check_does_not_pass(self):
+        for status in ({"job": "first", "phase": "failed"}, {"job": "other", "phase": "current"}):
+            api = Mock(side_effect=[self.start, status])
+            with self.subTest(status=status), patch("time.sleep"), patch.dict(self.check.__globals__, api=api):
+                with self.assertRaises(RuntimeError):
+                    self.check("token")
+
+    def test_update_check_timeout(self):
+        with patch.dict(self.check.__globals__, api=lambda *args: self.start), \
+                patch("time.monotonic", side_effect=[0, 61]):
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                self.check("token")
 
 
 class GatewayUpdateTest(unittest.TestCase):

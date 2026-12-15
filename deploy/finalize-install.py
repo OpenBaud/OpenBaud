@@ -217,6 +217,22 @@ def prepare_field_interconnect():
     return True
 
 
+def check_online_update(token):
+    endpoint = "/api/settings/gateway-update"
+    state = api(token, endpoint + "/check", {})
+    job = state["job"]
+    deadline = time.monotonic() + 60
+    while state["phase"] == "checking":
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Online update check timed out.")
+        time.sleep(1)
+        state = api(token, endpoint)
+        if state.get("job") != job:
+            raise RuntimeError("Another update operation replaced the installation check.")
+    if state["phase"] not in ("current", "available"):
+        raise RuntimeError("Online update check failed. Review Device maintenance for details.")
+
+
 def finalize(args):
     if os.geteuid() != 0 or platform.machine() != "aarch64":
         raise RuntimeError("Run as root on the new ARM64 gateway.")
@@ -261,7 +277,7 @@ def finalize(args):
         shutil.copytree(GATEWAY.parent / "plugin-sdk/example", example)
         run(GATEWAY, "--plugin", "build", example)
         run(GATEWAY, "--plugin", "test", example)
-    api(token, "/api/settings/gateway-update/check", {})
+    check_online_update(token)
     print("Online update check passed.")
     model = api(token, "/api/settings")["model"]
     print("Model configured." if model["configured"] else "AI chat requires model settings and an API key.")

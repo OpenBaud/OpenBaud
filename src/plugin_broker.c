@@ -228,6 +228,8 @@ int plugin_broker_call(plugin_broker *b,const char *tool,cJSON **out)
 { if(!b||strcmp(tool,"read_status")) return 404;*out=status(b,NULL,NULL);return 0; }
 void plugin_broker_free(plugin_broker *b)
 {
-    if(!b) return;atomic_store(&b->stop,1);if(b->started&&!b->joined) pthread_join(b->thread,NULL);
+    if(!b) return;
+    atomic_store(&b->stop,1);
+    if(b->started&&!b->joined) pthread_join(b->thread,NULL);
     identity_free(b);free(b->paused);pthread_mutex_destroy(&b->lock);pc_wipe(b,sizeof(*b));free(b);
 }

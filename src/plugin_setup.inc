@@ -102,6 +102,8 @@ static cJSON *setup_config(const cJSON *task,const cJSON *definition)
             }
         } else if(!strcmp(js(channel,"transport"),"tcp")&&!field(prior_channel,"host")&&*js(answers,"address"))setup_address(channel,js(answers,"address"));
     }
+    if(!strcmp(js(definition,"protocol"),"dlt645-2007")&&!field(previous,"meterAddress")&&*js(answers,"meterAddress"))
+        text(config,"meterAddress",js(answers,"meterAddress"));
     if(!strcmp(js(definition,"protocol"),"modbus-rtu-slave")) {
         if(!field(previous,"path")&&*js(answers,"port"))text(config,"path",js(answers,"port"));
         if(!field(previous,"baud")&&*js(answers,"parameters")) {

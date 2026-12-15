@@ -1482,6 +1482,8 @@ static cJSON *submission_snapshot(const cJSON *source)
         const cJSON *value = field(source_answers, keys[i]);
         if (cJSON_IsString(value)) text(answers, keys[i], value->valuestring);
     }
+    if (!strcmp(protocol, "dlt645-2007") && *js(source_answers, "meterAddress"))
+        text(answers, "meterAddress", js(source_answers, "meterAddress"));
     const char *plc_model = js(source_answers, "plcModel");
     if (*plc_model && (!strcmp(protocol, "siemens-s7") || !strcmp(protocol, "melsec-mc")))
         text(answers, "plcModel", plc_model);
@@ -2505,11 +2507,11 @@ static int native_action(const cJSON *req,cJSON **out)
         if(!prior)prior=field(find("plugins",js(task,"plugin")),"manifest");
         if(!*js(m,"id")) {
             const char *existing=js(prior,"id");
-            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
+            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"dlt645-2007")?"dlt645":!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
             text(m,"id",*existing?existing:generated);
         }
         if(!*js(m,"version"))text(m,"version",*js(prior,"version")?js(prior,"version"):"1.0.0");
-        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
+        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"dlt645-2007")?"DL/T 645-2007":!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
         if(!strcmp(js(m,"protocol"),"opcua-server")||!strcmp(js(m,"protocol"),"mqtt-broker")||(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))) cJSON_DeleteItemFromObjectCaseSensitive(m,"points");
         /* Protocol may have been supplied by the task rather than by the model. */
         if(!strcmp(js(m,"protocol"),"mqtt-client")) {
@@ -2522,6 +2524,7 @@ static int native_action(const cJSON *req,cJSON **out)
         put(m,"configSchema",plugin_native_schema(js(m,"protocol")));
         put(m,"tools",plugin_native_tools(js(m,"protocol")));
     }
+    if(!strcmp(js(m,"protocol"),"dlt645-2007"))plugin_dlt645_defaults(field(m,"points"));
     if(!plugin_native_validate_draft(m,why,sizeof(why))) { cJSON_Delete(m);return error(out,400,why); }
     if(!descriptor(m)||!bounded_json(m,16384)){cJSON_Delete(m);return error(out,400,"请填写有效插件 ID、名称和版本，配置不能超过 16KB");}
     if(!strcmp(action,"native.prepare")||!strcmp(action,"native.save")){

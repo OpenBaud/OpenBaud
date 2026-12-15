@@ -76,7 +76,13 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);   /* §9-3:子进程死亡瞬间 write 触发,必须忽略 */
 #endif
     if (gw_block_signals()) return 1;
-    if (!getenv("CODEX_HOME") && setenv("CODEX_HOME", "/root/.codex", 1)) return 1;
+    const char *codex_home = getenv("CODEX_HOME");
+    if (!codex_home || !*codex_home) {
+        codex_home = "/root/.codex";
+        if (setenv("CODEX_HOME", codex_home, 1)) return 1;
+    }
+    if (mkdir(codex_home, 0700) && errno != EEXIST)
+        gw_log("无法创建 Codex 数据目录: %s", strerror(errno));
     settings_init();
     recovery_init();
     cx_maintenance_t codex_mode = installer_init();

@@ -4111,7 +4111,7 @@ test("plugin conversation opening failure preserves the form and retries without
  }finally{h.close();}
 });
 
-const creationProtocols=()=>['modbus-rtu','modbus-tcp','melsec-mc','siemens-s7','opcua-client','mqtt-client','mqtt-broker','modbus-tcp-server','modbus-rtu-slave','opcua-server'].map(id=>({id,name:id,configSchema:{type:'object',properties:{}}}));
+const creationProtocols=()=>['modbus-rtu','dlt645-2007','modbus-tcp','melsec-mc','siemens-s7','opcua-client','mqtt-client','mqtt-broker','modbus-tcp-server','modbus-rtu-slave','opcua-server'].map(id=>({id,name:id,configSchema:{type:'object',properties:{}}}));
 async function submitReturnFixture(h,fixture) {
  const task={id:fixture.task.id,goal:fixture.task.goal,protocol:fixture.task.protocol,phase:'draft'};
  fixture.data.tasks=[];
@@ -4175,7 +4175,7 @@ test("creation groups all protocols, identifies unknown protocols and keeps prot
   const data=pluginData();data.protocols=creationProtocols();await openPluginFixture(h,data);pluginCreate(h);
   const protocol=h.$('[data-protocol]'),goal=h.$('.pl-composer textarea');assert.equal(protocol.value,'auto');
   assert.deepEqual([...protocol.querySelectorAll('optgroup')].map(g=>g.label),['采集设备','消息接入','提供数据服务','自定义开发']);
-  assert.equal(protocol.options.length,12);assert.equal(new Set([...protocol.options].map(o=>o.value)).size,12);
+  assert.equal(protocol.options.length,13);assert.equal(new Set([...protocol.options].map(o=>o.value)).size,13);
   assert.match(goal.placeholder,/识别协议/);assert.equal(h.$('.pl-create-examples'),null);
   for(const [id,expected] of [['mqtt-client',/主题|消息/],['opcua-client',/NodeId/],['melsec-mc',/软元件/],['siemens-s7',/绝对地址/],['custom',/私有协议/]]){
    protocol.value=id;protocol.dispatchEvent(new h.w.Event('change'));assert.match(goal.placeholder,expected);assert.equal(h.$('.pl-create-examples'),null);
@@ -4282,6 +4282,70 @@ function nativeReviewFixture(config=true){
   if(config)task.nativeConfig={channels:{device:{transport:'tcp',host:'192.0.2.10',port:502}},unitId:1,pollInterval:10,timeoutMs:1000};
   const data=pluginData();data.protocols=[{id:'modbus-tcp',configSchema:{type:'object',properties:{}}}];data.tasks=[task];return {data,task,draft};
 }
+test("DL/T 645-2007 creation keeps leading zeroes and a serial-only meter address",async()=>{
+  const h=await harness();
+  try{
+    const data=pluginData();data.protocols=creationProtocols();data.serialPorts=['COM1'];
+    data.serialPortOptions=[{name:'COM1',path:'/dev/ttyS8'}];await openPluginFixture(h,data);pluginCreate(h);
+    const protocol=h.$('[data-protocol]'),meter=h.$('input[name=meterAddress]');
+    assert.equal(protocol.querySelector('[value="dlt645-2007"]').parentElement.label,'采集设备');
+    protocol.value='dlt645-2007';protocol.dispatchEvent(new h.w.Event('change'));h.$('.pl-connection-toggle').click();
+    assert.ok(!meter.disabled&&!meter.closest('[hidden]'));
+    meter.value='001234567890';meter.dispatchEvent(new h.w.Event('input'));
+    assert.equal(JSON.parse(h.w.sessionStorage.getItem('gw-plugin-create-v1')).meterAddress,meter.value);
+    protocol.value='modbus-rtu';protocol.dispatchEvent(new h.w.Event('change'));assert.ok(meter.disabled);
+    protocol.value='dlt645-2007';protocol.dispatchEvent(new h.w.Event('change'));
+    let created;h.routes.set('POST /api/plugins',opts=>{
+      const body=JSON.parse(opts.body);
+      if(body.action==='task.create'){
+        created=body;
+        data.tasks=[{id:'meter-task',goal:body.goal,protocol:body.protocol,phase:'draft',
+          messageContext:{source:'submission',protocol:body.protocol,answers:body.answers}}];
+      }
+      return response(data.tasks[0]);
+    });
+    const goal=h.$('.pl-composer textarea');goal.value='读取正向有功总电能';goal.dispatchEvent(new h.w.Event('input'));
+    h.$('.pl-create-send').click();await settle();
+    assert.equal(created.answers.meterAddress,'001234567890');assert.equal(created.answers.connection,'serial');
+    assert.match(h.$('.msg-user .bubble').textContent,/DL\/T 645-2007[\s\S]*电表地址：001234567890/);
+  }finally{h.close();}
+});
+test("DL/T 645-2007 review edits DI and optional signed BCD without Modbus or write controls",async()=>{
+  const h=await harness();
+  try{
+    const {data,task,draft}=nativeReviewFixture(false);
+    const point={key:'voltage',name:'Voltage',di:'02010100',unit:'V'};
+    task.protocol=draft.protocol='dlt645-2007';draft.points=[point];data.protocols=creationProtocols();
+    task.nativeConfig={meterAddress:'00123',channels:{device:{transport:'serial',path:'COM1',baud:2400,dataBits:8,parity:'even',stopBits:1}},pollInterval:10,timeoutMs:1000};
+    await openPluginFixture(h,data);await openFixtureReview(h,data);
+    assert.match(h.$('.pl-review-table').textContent,/Voltage.*02010100.*按 DI 自动识别/);
+    assert.match(h.$('.pl-native-review').textContent,/电表地址00123/);
+    const advanced=h.$('.pl-review-advanced');advanced.open=true;advanced.dispatchEvent(new h.w.Event('toggle'));
+    const card=advanced.querySelector('.pl-point');
+    assert.doesNotMatch(card.textContent,/功能码|字节序|允许写入/);
+    const field=title=>[...card.querySelectorAll('label')].find(l=>l.textContent===title).querySelector('input');
+    const custom=field('自定义 BCD 格式');custom.checked=true;custom.dispatchEvent(new h.w.Event('change'));
+    field('数据标识 DI').value='f0020100';field('数据字节数').value='3';field('最高位为符号位').checked=true;
+    let saved;h.routes.set('POST /api/plugins',opts=>{saved=JSON.parse(opts.body);return response({configurationValid:true});});
+    [...advanced.querySelectorAll('button')].find(b=>b.textContent==='校验配置').click();await settle();
+    assert.deepEqual(saved.definition.points,[{...point,di:'F0020100',type:'float64',bytes:3,decimals:2,signed:true}]);
+  }finally{h.close();}
+});
+test("DL/T 645-2007 shows units and per-DI failures and allows history only",async()=>{
+  const h=await harness();
+  try{
+    const points=[{key:'p',di:'02030000',name:'Power',unit:'kW'},{key:'u',di:'02010100',name:'Voltage',unit:'V'}];
+    const pkg={...packageFixture('meter'),runtime:'native',protocol:'dlt645-2007',points};
+    const data=pluginData([pkg]);data.instances=[{id:'electricity',plugin:pkg.id,enabled:true}];
+    data.runtime=[{id:'electricity',phase:'running',data:{protocol:pkg.protocol,ok:false,channels:[
+      {...points[0],value:-2.3456,quality:'good'},{...points[1],value:null,quality:'bad',status:'电表异常应答',exceptionCode:2}]}}];
+    await openPluginFixture(h,data);h.$('.pl-row').click();
+    h.$('.pl-data').open=true;h.$('.pl-data').dispatchEvent(new h.w.Event('toggle'));
+    assert.match(h.$('.pl-data tbody').textContent,/02030000.*-2.3456 kW.*只读.*02010100.*电表异常应答 0x02/);
+    assert.match(h.$('.pl-instance').textContent,/部分点位读取失败/);
+    assert.ok(h.$('.pl-instance .pl-row-toggle input'));assert.doesNotMatch(h.$('.pl-instance').textContent,/写入设备/);
+  }finally{h.close();}
+});
 test("native generated draft is a read-only preview and advanced forms load only on demand",async()=>{
   const h=await harness();
   try{

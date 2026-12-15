@@ -9,11 +9,13 @@
 #include "plugin_ua.h"
 #include "dialin.h"
 #include "protocol/proto_modbus.h"
+#include "protocol/proto_dlt645.h"
 #include <arpa/inet.h>
 #include <math.h>
 
 #define POINTS 32
 struct plugin_native {
+    struct dlt645_master *meter;
     plugin_mc *mc;
     plugin_s7 *s7;
     plugin_ua *ua;
@@ -52,9 +54,11 @@ static int integer(const cJSON *o,const char *k,int lo,int hi) {
     const cJSON *v=get(o,k); return cJSON_IsNumber(v)&&isfinite(v->valuedouble)&&v->valuedouble>=lo&&v->valuedouble<=hi&&floor(v->valuedouble)==v->valuedouble;
 }
 #include "plugin_local_io.inc"
+#include "plugin_dlt645.inc"
 static int width(const char *type) { return !strcmp(type,"int32")||!strcmp(type,"uint32")||!strcmp(type,"float32")?2:1; }
 static int native_validate(const cJSON *d,char *error,size_t size,int draft)
 {
+    if(!strcmp(str(d,"protocol"),"dlt645-2007")) return dlt645_points(get(d,"points"),NULL,error,size);
     if(!strcmp(str(d,"protocol"),"local-io")) return local_validate(d,error,size);
     if(!strcmp(str(d,"protocol"),"opcua-client")||!strcmp(str(d,"protocol"),"opcua-server")) return plugin_ua_validate(d,error,size);
     if(!strcmp(str(d,"protocol"),"siemens-s7")) return plugin_s7_validate(d,error,size);
@@ -118,7 +122,17 @@ int plugin_native_config(const cJSON *d,const cJSON *c,char *error,size_t size)
     int tcp=!strcmp(str(d,"protocol"),"modbus-tcp");
     const cJSON *ch=get(get(c,"channels"),"device");
     double poll=number(c,"pollInterval",-1);
-    if(!integer(c,"unitId",tcp?0:1,tcp?255:247)||!isfinite(poll)||poll<0.1||poll>3600||!integer(c,"timeoutMs",200,5000))
+    int meter=!strcmp(str(d,"protocol"),"dlt645-2007");
+    if(meter) {
+        uint8_t address[6];
+        if(!pc_dlt645_address(str(c,"meterAddress"),address))
+            return fail(error,size,"请填写 1–12 位十进制电表地址，不能使用广播地址");
+        if((get(c,"preambleBytes")&&!integer(c,"preambleBytes",0,4))||
+           (get(ch,"rs485")&&!cJSON_IsBool(get(ch,"rs485")))||cJSON_IsTrue(get(ch,"listen")))
+            return fail(error,size,"请检查唤醒字节数（0–4）和串口参数");
+        if(!isfinite(poll)||poll<0.1||poll>3600||!integer(c,"timeoutMs",200,5000))
+            return fail(error,size,"请检查采集周期（0.1–3600 秒）和超时（200–5000 毫秒）");
+    } else if(!integer(c,"unitId",tcp?0:1,tcp?255:247)||!isfinite(poll)||poll<0.1||poll>3600||!integer(c,"timeoutMs",200,5000))
         return fail(error,size,"请填写有效站号、采集周期（0.1–3600 秒）和超时（200–5000 毫秒）");
     if(cJSON_IsTrue(get(ch,"listen")))return fail(error,size,"内置 Modbus 仅支持主站客户端");
     if(tcp) {
@@ -126,13 +140,13 @@ int plugin_native_config(const cJSON *d,const cJSON *c,char *error,size_t size)
         if(strcmp(str(ch,"transport"),"tcp")||inet_pton(AF_INET,str(ch,"host"),&address)!=1||!integer(ch,"port",1,65535))
             return fail(error,size,"请填写 Modbus TCP 设备 IPv4 地址和端口");
     } else {
-        int baud=(int)number(ch,"baud",0);
+        int baud=integer(ch,"baud",1200,115200)?(int)number(ch,"baud",0):0;
         const char *parity=str(ch,"parity");
         if(strcmp(str(ch,"transport"),"serial")||!*str(ch,"path")||strlen(str(ch,"path"))>128||
            (baud!=1200&&baud!=2400&&baud!=4800&&baud!=9600&&baud!=19200&&baud!=38400&&baud!=57600&&baud!=115200)||
-           !integer(ch,"baud",1200,115200)||!integer(ch,"dataBits",8,8)||!integer(ch,"stopBits",1,2)||
+           !integer(ch,"dataBits",8,8)||!integer(ch,"stopBits",1,2)||
            (strcmp(parity,"none")&&strcmp(parity,"even")&&strcmp(parity,"odd")))
-            return fail(error,size,"请检查 RTU 串口、波特率、8 位数据位、校验和停止位");
+            return fail(error,size,"请检查串口、波特率、8 位数据位、校验和停止位");
     }
     return 1;
 }
@@ -146,8 +160,9 @@ cJSON *plugin_native_schema(const char *protocol)
     if(!strcmp(protocol,"mqtt-broker")) return plugin_broker_schema();
     if(!strcmp(protocol,"mqtt-client")) return plugin_mqtt_schema();
     if(!strcmp(protocol,"modbus-dialin")) return dialin_schema();
-    cJSON *s=cJSON_Parse("{\"type\":\"object\",\"required\":[\"channels\",\"unitId\",\"pollInterval\",\"timeoutMs\"],\"properties\":{\"unitId\":{\"type\":\"integer\",\"title\":\"站号 / Unit ID\",\"minimum\":1,\"maximum\":247,\"default\":1},\"pollInterval\":{\"type\":\"number\",\"title\":\"采集周期（秒）\",\"minimum\":0.1,\"maximum\":3600,\"default\":10},\"timeoutMs\":{\"type\":\"integer\",\"title\":\"响应超时（毫秒）\",\"minimum\":200,\"maximum\":5000,\"default\":1000},\"channels\":{\"type\":\"object\",\"title\":\"连接设置\",\"required\":[\"device\"],\"properties\":{}}}}");
     const char *rtu="{\"type\":\"object\",\"title\":\"串口\",\"required\":[\"transport\",\"path\",\"baud\",\"dataBits\",\"parity\",\"stopBits\"],\"properties\":{\"transport\":{\"type\":\"string\",\"title\":\"传输方式\",\"enum\":[\"serial\"],\"default\":\"serial\"},\"path\":{\"type\":\"string\",\"title\":\"串口\",\"format\":\"serial-port\"},\"baud\":{\"type\":\"integer\",\"title\":\"波特率\",\"enum\":[1200,2400,4800,9600,19200,38400,57600,115200],\"default\":9600},\"dataBits\":{\"type\":\"integer\",\"title\":\"数据位\",\"enum\":[8],\"default\":8},\"parity\":{\"type\":\"string\",\"title\":\"校验\",\"enum\":[\"none\",\"even\",\"odd\"],\"default\":\"none\"},\"stopBits\":{\"type\":\"integer\",\"title\":\"停止位\",\"enum\":[1,2],\"default\":1}}}";
+    if(!strcmp(protocol,"dlt645-2007")) return dlt645_schema(cJSON_Parse(rtu));
+    cJSON *s=cJSON_Parse("{\"type\":\"object\",\"required\":[\"channels\",\"unitId\",\"pollInterval\",\"timeoutMs\"],\"properties\":{\"unitId\":{\"type\":\"integer\",\"title\":\"站号 / Unit ID\",\"minimum\":1,\"maximum\":247,\"default\":1},\"pollInterval\":{\"type\":\"number\",\"title\":\"采集周期（秒）\",\"minimum\":0.1,\"maximum\":3600,\"default\":10},\"timeoutMs\":{\"type\":\"integer\",\"title\":\"响应超时（毫秒）\",\"minimum\":200,\"maximum\":5000,\"default\":1000},\"channels\":{\"type\":\"object\",\"title\":\"连接设置\",\"required\":[\"device\"],\"properties\":{}}}}");
     const char *tcp="{\"type\":\"object\",\"title\":\"网络\",\"required\":[\"transport\",\"host\",\"port\"],\"properties\":{\"transport\":{\"type\":\"string\",\"title\":\"传输方式\",\"enum\":[\"tcp\"],\"default\":\"tcp\"},\"host\":{\"type\":\"string\",\"title\":\"设备 IPv4 地址\"},\"port\":{\"type\":\"integer\",\"title\":\"端口\",\"minimum\":1,\"maximum\":65535,\"default\":502}}}";
     int is_tcp=!strcmp(protocol,"modbus-tcp");
     cJSON *props=cJSON_GetObjectItem(s,"properties"),*unit=cJSON_GetObjectItem(props,"unitId");
@@ -158,16 +173,16 @@ cJSON *plugin_native_schema(const char *protocol)
 }
 int plugin_native_supported(const char *protocol)
 {
-    return !strcmp(protocol,"local-io")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
+    return !strcmp(protocol,"local-io")||!strcmp(protocol,"dlt645-2007")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
 }
 cJSON *plugin_native_protocols(void)
 {
     cJSON *list=cJSON_CreateArray();
-    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server","local-io"};
-    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server","本机数字量 I/O"};
+    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server","local-io","dlt645-2007"};
+    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server","本机数字量 I/O","DL/T 645-2007"};
     for(unsigned i=0;i<sizeof(ids)/sizeof(*ids);i++) {
         cJSON *p=cJSON_CreateObject(); cJSON_AddStringToObject(p,"id",ids[i]); cJSON_AddStringToObject(p,"name",names[i]);
-        cJSON_AddStringToObject(p,"connection",!strcmp(ids[i],"local-io")?"local":i==0||!strcmp(ids[i],"modbus-rtu-slave")?"serial":"network");
+        cJSON_AddStringToObject(p,"connection",!strcmp(ids[i],"local-io")?"local":!strcmp(ids[i],"modbus-rtu")||!strcmp(ids[i],"dlt645-2007")||!strcmp(ids[i],"modbus-rtu-slave")?"serial":"network");
         cJSON_AddItemToObject(p,"configSchema",plugin_native_schema(ids[i])); cJSON_AddItemToArray(list,p);
     }
     return list;
@@ -311,6 +326,11 @@ static void decode(plugin_native *n,const unsigned char *b)
 plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io io,void *owner,const char *id,int trial)
 {
     plugin_native *n=calloc(1,sizeof(*n));if(!n)return NULL;
+    if(!strcmp(str(d,"protocol"),"dlt645-2007")) {
+        n->io=io;n->owner=owner;n->trial=trial;
+        if(!dlt645_init(n,d,c)) { free(n);return NULL; }
+        return n;
+    }
     if(!strcmp(str(d,"protocol"),"local-io")) {
         n->local_io=1;n->io=io;n->owner=owner;n->trial=trial;
         n->poll_ms=(unsigned)(number(c,"pollInterval",1)*1000);
@@ -340,16 +360,30 @@ plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io 
     n->gap_ms=n->tcp?1:(unsigned)ceil(38500/baud)+1;
     return n;
 }
-void plugin_native_free(plugin_native *n) { if(n){if(n->dialin&&n->started&&!n->trial)dialin_detach(n->token);cJSON_Delete(n->config);plugin_ua_free(n->ua);plugin_s7_free(n->s7);plugin_mc_free(n->mc);plugin_mqtt_free(n->mqtt);plugin_broker_free(n->broker);plugin_modbus_server_free(n->server);cJSON_Delete(n->definition);cJSON_Delete(n->values);cJSON_Delete(n->last);free(n);} }
+void plugin_native_free(plugin_native *n) { if(n){if(n->dialin&&n->started&&!n->trial)dialin_detach(n->token);cJSON_Delete(n->config);free(n->meter);plugin_ua_free(n->ua);plugin_s7_free(n->s7);plugin_mc_free(n->mc);plugin_mqtt_free(n->mqtt);plugin_broker_free(n->broker);plugin_modbus_server_free(n->server);cJSON_Delete(n->definition);cJSON_Delete(n->values);cJSON_Delete(n->last);free(n);} }
 void plugin_native_complete(plugin_native *n,plugin_work_item *item) { if(n&&n->ua) plugin_ua_complete(n->ua,item);else if(n&&n->mqtt) plugin_mqtt_complete(n->mqtt,item); }
-int plugin_native_stop(plugin_native *n) { if(n&&n->local_io){n->stopped=1;return 0;} if(n&&n->ua) return plugin_ua_stop(n->ua); if(n&&n->s7) return plugin_s7_stop(n->s7); if(n&&n->mc) return plugin_mc_stop(n->mc); if(n&&n->broker) return plugin_broker_stop(n->broker);if(n&&n->definition){master_write_failed(n);n->stopped=1;if(n->dialin&&n->started&&!n->trial){dialin_detach(n->token);n->started=0;}}return n&&n->mqtt?plugin_mqtt_stop(n->mqtt):0; }
+int plugin_native_stop(plugin_native *n) { if(n&&(n->local_io||n->meter)){n->stopped=1;return 0;} if(n&&n->ua) return plugin_ua_stop(n->ua); if(n&&n->s7) return plugin_s7_stop(n->s7); if(n&&n->mc) return plugin_mc_stop(n->mc); if(n&&n->broker) return plugin_broker_stop(n->broker);if(n&&n->definition){master_write_failed(n);n->stopped=1;if(n->dialin&&n->started&&!n->trial){dialin_detach(n->token);n->started=0;}}return n&&n->mqtt?plugin_mqtt_stop(n->mqtt):0; }
 void plugin_native_flush(plugin_native *n) { if(n&&n->mqtt) plugin_mqtt_flush(n->mqtt); }
 size_t plugin_native_goodbye(plugin_native *n,uint8_t *out,size_t cap,int *handle) { *handle=0; return n&&n->mqtt?plugin_mqtt_goodbye(n->mqtt,out,cap,handle):0; }
 int plugin_native_fd(const plugin_native *n) { return n&&n->ua?plugin_ua_fd(n->ua):n&&n->server?plugin_modbus_server_fd(n->server):-1; }
-int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,cJSON **out) { if(n&&n->local_io)return local_call(n,tool,arguments,out);if(n&&n->ua) return plugin_ua_call(n->ua,tool,arguments,out);if(n&&n->s7) return plugin_s7_call(n->s7,tool,arguments,out);if(n&&n->mc) return plugin_mc_call(n->mc,tool,arguments,out);if(n&&n->server) return plugin_modbus_server_call(n->server,tool,arguments,out);if(n&&n->broker) return plugin_broker_call(n->broker,tool,out);if(n&&n->mqtt)return plugin_mqtt_call(n->mqtt,tool,arguments,out);return n?master_call(n,tool,arguments,out):404; }
+int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,cJSON **out) {
+    if(n&&n->meter) {
+        if(strcmp(tool,"read_status"))return 404;
+        *out=n->last?cJSON_Duplicate(n->last,1):cJSON_CreateObject();
+        return 0;
+    }
+    if(n&&n->local_io)return local_call(n,tool,arguments,out);
+    if(n&&n->ua) return plugin_ua_call(n->ua,tool,arguments,out);
+    if(n&&n->s7) return plugin_s7_call(n->s7,tool,arguments,out);
+    if(n&&n->mc) return plugin_mc_call(n->mc,tool,arguments,out);
+    if(n&&n->server) return plugin_modbus_server_call(n->server,tool,arguments,out);
+    if(n&&n->broker) return plugin_broker_call(n->broker,tool,out);
+    if(n&&n->mqtt)return plugin_mqtt_call(n->mqtt,tool,arguments,out);
+    return n?master_call(n,tool,arguments,out):404;
+}
 int plugin_native_write(plugin_native *n,const pc_device_value *values,size_t count,uint64_t *id)
 {
-    if(!n||n->server||n->broker||!count||count>PC_DEVICE_WRITE_MAX)return 2;
+    if(!n||n->meter||n->server||n->broker||!count||count>PC_DEVICE_WRITE_MAX)return 2;
     cJSON *args=cJSON_CreateObject(),*rows=cJSON_AddArrayToObject(args,"values"),*out=NULL;
     for(size_t i=0;i<count;i++) { cJSON *row=cJSON_CreateObject();cJSON_AddStringToObject(row,"key",values[i].key);cJSON_AddNumberToObject(row,"value",values[i].value);if(values[i].float32)cJSON_AddBoolToObject(row,"_float32",1);cJSON_AddItemToArray(rows,row); }
     int code=plugin_native_call(n,n->local_io?"local_io_write":n->mqtt?"mqtt_write":n->mc?"mc_write":n->s7?"s7_write":n->ua?"opcua_write":"modbus_write",args,&out);
@@ -392,6 +426,7 @@ void plugin_native_cancel_write(plugin_native *n,uint64_t id)
 }
 void plugin_native_event(plugin_native *n,int event,const void *data,size_t length)
 {
+    if(n->meter) { dlt645_event(n,event,data,length);return; }
     if(n->local_io) { if(event==4&&!n->stopped)local_sample(n,1);return; }
     if(n->ua) { plugin_ua_event(n->ua,event);return; }
     if(n->s7) { plugin_s7_event(n->s7,event,data,length);return; }

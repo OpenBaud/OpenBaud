@@ -111,7 +111,7 @@ static cJSON *device_context(const cJSON *refs,const cJSON *snapshot,int cap,int
         const cJSON *at=field(runtime,"receivedAt");if(!cJSON_IsNumber(at))at=field(runtime,"publishedAt");
         if(cJSON_IsNumber(at)&&at->valuedouble>0)cJSON_AddNumberToObject(d,"lastPacketMs",at->valuedouble);
         const char *protocol=js(manifest,"protocol");
-        if(!strcmp(protocol,"local-io")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||
+        if(!strcmp(protocol,"dlt645-2007")||!strcmp(protocol,"local-io")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||
            (!strcmp(protocol,"mqtt-client")&&cJSON_GetArraySize(field(manifest,"points"))))
             flag(d,"recordsHistory",!cJSON_IsFalse(field(in,"history")));
         cJSON *tools=cJSON_AddArrayToObject(d,"tools");

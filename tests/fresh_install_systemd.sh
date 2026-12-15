@@ -1,6 +1,8 @@
 #!/bin/bash
 # Exercise the shipped archive in an empty systemd root filesystem on native ARM64 CI.
 set -euo pipefail
+mode=${1:-random}
+[[ $mode == random || $mode == custom ]] || exit 2
 image=openbaud-install-ci
 name=openbaud-install-guest
 docker build -t "$image" -f - . <<'DOCKER'
@@ -31,23 +33,40 @@ ready() {
     return 1
 }
 ready
-guest bash -euc 'cd /release; sha256sum -c SHA256SUMS; tar -C /opt -xzf openbaud-*-linux-arm64.tar.gz
-    cd /opt/openbaud-*-linux-arm64; ./install.sh; ./install.sh
+guest env TOKEN_MODE="$mode" bash -euc 'cd /release; sha256sum -c SHA256SUMS; tar -C /opt -xzf openbaud-*-linux-arm64.tar.gz
+    cd /opt/openbaud-*-linux-arm64
+    if printf "%s\n" short | ./install.sh --token-stdin; then exit 1; fi
+    test ! -e /var/lib/openbaud-install/pending
+    test ! -e /root/.codex
+    python3 ./finalize-install.py --help >/dev/null
+    test -f plugin-sdk/DLT645-2007.md
+    if [[ $TOKEN_MODE == custom ]]; then
+        printf "%s\n" "CI-token\"with\\signs\$" | ./install.sh --token-stdin
+    else
+        ./install.sh
+    fi
+    ./install.sh
     test "$(stat -c %a /etc/gw-agent/auth.env)" = 600
     test -f /root/plugins/gateway-plugin-builder/.mcp.json
     test -f /usr/local/gw-agent/plugin-sdk/gw_plugin.h
     test -f /etc/codex/requirements.toml
+    test -d /root/.codex
+    test "$(stat -c %a /root/.codex)" = 700
     test ! -e /usr/local/bin/codex
     systemctl is-enabled --quiet gw-agent.service
     ! systemctl show -p ExecStart gw-agent.service | grep -q -- --manage-hardware'
 probe() {
-    docker exec -i "$name" python3 - "$1" <<'PY'
-import json, os, sys
+    docker exec -i "$name" python3 - "$1" "$mode" <<'PY'
+import json, os, re, shlex, sys
 from http.client import HTTPConnection
 from pathlib import Path
 
 os.umask(0o077)
-admin = Path("/etc/gw-agent/auth.env").read_text().strip().split("=", 1)[1]
+admin = shlex.split(Path("/etc/gw-agent/auth.env").read_text().strip().split("=", 1)[1])[0]
+if sys.argv[2] == "custom":
+    assert admin == r'CI-token"with\signs$'
+else:
+    assert re.fullmatch(r"[0-9a-f]{64}", admin)
 record = Path("/root/ci-readonly-key.json")
 keys = "/api/settings/api-keys"
 
@@ -82,6 +101,6 @@ docker stop -t 30 "$name" >/dev/null
 docker start "$name" >/dev/null
 ready
 # install.sh on a completed installation only verifies the existing process and HTTP login.
-guest bash -euc 'cd /opt/openbaud-*-linux-arm64; ./install.sh'
+guest bash -euc 'cd /opt/openbaud-*-linux-arm64; ./install.sh --token-stdin < /dev/null'
 test "$previous" = "$(guest sha256sum /etc/gw-agent/auth.env)"
 probe after

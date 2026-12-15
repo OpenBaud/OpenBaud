@@ -13,10 +13,11 @@ from test_plugin_mc import PLC as McPeer,point as mc_point,config as mc_config
 from test_plugin_s7 import PLC as S7Peer,point as s7_point,config as s7_config
 from test_mqtt_broker import Client as MqttClient
 from test_plugin_dialin import Dtu
+from test_plugin_dlt645 import Meter as DltMeter, config as dlt_config, ENERGY, VOLTAGE, reply as dlt_reply
 
 ROOT=Path(__file__).resolve().parents[1]
 PROTOCOLS={'modbus-rtu','modbus-tcp','modbus-dialin','mqtt-client','mqtt-broker','modbus-tcp-server',
-           'modbus-rtu-slave','melsec-mc','siemens-s7','opcua-client','opcua-server','local-io'}
+           'modbus-rtu-slave','melsec-mc','siemens-s7','opcua-client','opcua-server','local-io','dlt645-2007'}
 
 def port():
     with socket.socket() as s:s.bind(('127.0.0.1',0));return s.getsockname()[1]
@@ -210,9 +211,10 @@ def main():
     with contextlib.ExitStack() as stack:
         tcp,rtu=Meter(),Meter(serial=True);stack.callback(tcp.close);stack.callback(rtu.close)
         bus=Bus();stack.callback(bus.close)
+        meter=DltMeter();stack.callback(meter.close)
         mc,s7=McPeer(),S7Peer();stack.callback(mc.close);stack.callback(s7.close)
         home=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='gw-create-all-',dir=root/'.build')))
-        api=Api(root,home,{'COM1':rtu.path,'COM2':bus.path});stack.callback(api.close)
+        api=Api(root,home,{'COM1':rtu.path,'COM2':bus.path,'COM3':meter.path});stack.callback(api.close)
         point=dict(key='temperature',name='Temperature',function=3,address=0,type='float32',byteOrder='ABCD')
         for protocol,channel in [('modbus-tcp',dict(transport='tcp',host='127.0.0.1',port=tcp.port)),
                                  ('modbus-rtu',dict(transport='serial',path='COM1',baud=9600,dataBits=8,parity='none',stopBits=1))]:
@@ -223,6 +225,36 @@ def main():
             assert data['protocol']==protocol
             api.passed(protocol,value=25.5,trial=True,wireReads=tcp.reads if protocol=='modbus-tcp' else rtu.reads)
             api.action('instance.stop',id=i['id'])
+        catalog=next(p for p in api.catalog['protocols'] if p['id']=='dlt645-2007')
+        assert catalog['connection']=='serial'
+        specs=catalog['configSchema']['properties']
+        serial=specs['channels']['properties']['device']['properties']
+        assert serial['baud']['default']==2400 and serial['parity']['default']=='even' and 'unitId' not in specs
+        cfg=dlt_config('COM3')
+        draft=api.create('dlt645-2007',dict(points=[ENERGY,VOLTAGE]),cfg)
+        assert draft['id'].startswith('dlt645-') and draft['name']=='DL/T 645-2007'
+        assert [p['unit'] for p in draft['points']]==['kWh','V']
+        assert [t['name'] for t in draft['tools']]==['read_status']
+        api.action('native.validate',definition=dict(draft,points=[dict(ENERGY,writable=True)]),expected=400)
+        def respond():
+            meter.expect('00010000');meter.send(dlt_reply('00010000','12345678'))
+            meter.expect('02010100');meter.send(dlt_reply('02010100','2215'))
+        trial=api.action('native.trial',definition=draft,config=cfg)
+        respond()
+        for _ in range(120):
+            state=api.action('native.trial.get',id=trial['id'])
+            if state['phase']!='running':break
+            time.sleep(.025)
+        assert state['phase']=='trial_success' and not state['connectedChannels'],state
+        api.action('native.trial.stop',id=trial['id'])
+        meter.reset()
+        i=api.save(draft,cfg)
+        api.action('instance.start',id=i['id']);respond()
+        data=api.wait(i,lambda d:d.get('ok'))
+        assert [p['value'] for p in data['channels']]==[123456.78,221.5]
+        assert data['meterAddress']==cfg['meterAddress']
+        api.passed('dlt645-2007',readOnly=True,trial=True,energy=123456.78,voltage=221.5)
+        api.action('instance.stop',id=i['id'])
         # Modbus RTU over TCP (docs/94): the device dials in with its registration packet, is polled and written.
         dial_port=port();cfg=dict(channels={'device':dict(transport='dialin',port=dial_port,registration='AUDIT-01')},unitId=1,pollInterval=.2,timeoutMs=500)
         draft=api.create('modbus-dialin',dict(points=[dict(key='value',name='Value',function=3,address=0,type='int16',scale=0.1,writable=True)]),cfg);i=api.save(draft,cfg)

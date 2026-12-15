@@ -6,7 +6,7 @@ OpenBaud is an IoT system for edge gateways. Give the AI agent an instrument’s
 
 The gateway communicates with devices, stores readings, and runs applications locally. The agent uses a DeepSeek model and Codex to configure devices and build apps.
 
-**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.7 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7).
+**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.8 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.8).
 
 ## Video demos
 
@@ -22,20 +22,24 @@ The gateway communicates with devices, stores readings, and runs applications lo
 
 Use an AArch64 Linux gateway with systemd and ARMv8 Crypto Extensions. The package requires glibc 2.29 or later, `libcrypto.so.1.1`, `libcurl.so.4`, `libsystemd.so.0`, `libz.so.1`, Bash, Python 3 and `flock`. TCP port 8080 must be available. Build from source if your system uses a different library ABI.
 
-1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.7 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7) to the same directory on the gateway. Run:
+1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.8 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.8) to the same directory on the gateway. Run:
 
    ```sh
    sha256sum -c SHA256SUMS &&
-   tar -xzf openbaud-0.3.7-linux-arm64.tar.gz &&
-   cd openbaud-0.3.7-linux-arm64 &&
+   tar -xzf openbaud-0.3.8-linux-arm64.tar.gz &&
+   cd openbaud-0.3.8-linux-arm64 &&
    sudo ./install.sh
    ```
 
-2. The installer generates a console credential, installs the SDK, Gateway Plugin Builder and updater, and enables and starts `gw-agent.service`. Run `sudo cat /etc/gw-agent/auth.env`, then use the value after `GW_TOKEN=` to sign in at `http://<gateway-ip>:8080` on a trusted LAN. The generic service leaves networking and hardware management to the existing system services.
+2. The installer generates a random console credential, installs the SDK, Gateway Plugin Builder and updater, and enables and starts `gw-agent.service`. Run `sudo cat /etc/gw-agent/auth.env`, then use the value after `GW_TOKEN=` to sign in at `http://<gateway-ip>:8080` on a trusted LAN. The generic service leaves networking and hardware management to the existing system services.
+
+   To choose the initial credential, use `sudo ./install.sh --token-stdin` in step 1. Enter 8–95 printable ASCII characters without spaces. Use the exact value you entered to sign in. Rerunning the installer preserves an existing credential.
 
 3. For AI conversations, open Settings, find Codex on the overview, select **Install Codex**, check for a version and install it. The gateway needs access to GitHub for the download. Configure your model provider and API key under model settings and verify the connection. The local console works before AI setup. Building custom C plugins on the gateway also requires `clang` and `wasm-ld`.
 
-4. For business applications, create an independent third-party read-only API key in Settings and save the secret when it is shown. The API reference under Device maintenance covers devices, points, current readings and history queries. Each integration's key can be revoked independently.
+   To compile custom C plugins on a new gateway, install Codex and run `sudo python3 ./finalize-install.py` from the extracted installation directory. On Ubuntu 20.04 ARM64, the script can install Clang and the WebAssembly linker. On other systems install them first. The script enables Gateway Plugin Builder, builds and tests the SDK example and checks for updates. On a new M150UB, add `--m150ub` to initialize and verify field interconnection. It stays disabled by default.
+
+4. Give each business application a separate read-only API key. See [Read gateway data from another server](#read-gateway-data-from-another-server).
 
 For existing installations use the upgrade procedure below. If first installation is interrupted, rerun `sudo ./install.sh` from the same extracted release. Inspect the service with `systemctl status gw-agent.service` and `journalctl -u gw-agent.service -b`. For a foreground trial, set the `GW_TOKEN` environment variable and run `./gw-agent --port 8080` in the extracted directory. The running account needs write access to the state directory, which defaults to `/usr/local/gw-agent`.
 
@@ -43,15 +47,15 @@ For existing installations use the upgrade procedure below. If first installatio
 
 ### One-click gateway updates
 
-If updates are already enabled on v0.3.1 through v0.3.6, check for updates in **Device maintenance** and install v0.3.7 directly.
+If updates are already enabled on v0.3.1 through v0.3.7, check for updates in **Device maintenance** and install v0.3.8 directly.
 
-If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.7 archive and run the following once from the extracted directory.
+If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.8 archive and run the following once from the extracted directory.
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.7. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
+The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.8. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
 
 For subsequent releases, open **Settings → Device maintenance → OpenBaud updates** and choose **Check for gateway updates**. Review the release notes and select **Install gateway update**. Collection continues during download and pauses briefly for the service restart. The updater verifies the package digest, architecture and executable version, then checks the console and previously running collection instances. Failed health checks restore the previous executable. After a power interruption, the boot guard restores an unconfirmed switch before starting the service. Online updates replace the gateway program and embedded UI. On startup, the gateway refreshes the instructions for its installed Gateway Plugin Builder. The SDK, installed plugins and device configuration stay in their existing locations.
 
@@ -77,10 +81,19 @@ This example uses a Modbus TCP temperature instrument. Use the connection settin
 
    The dashboard can use a read-only credential to access live readings and recorded history.
 
+## Read gateway data from another server
+
+Starting with release `v0.3.3`, OpenBaud supports read-only keys for external systems. A reporting service or dashboard can use HTTP to read devices, points, current values, and history without installing an app on the gateway.
+
+1. In **Settings → Device maintenance → Third-party API credentials**, an administrator enters the system name and selects **Create read-only key**. The key appears once and can be revoked independently.
+2. Configure the gateway address (default `http://<gateway-IP>:8080`) in the external service and send its key in the `X-GW-Token` header on each request.
+3. Open `/api-docs.html` on the gateway for parameters, JSON responses, and client code examples. To read a point’s history, call `POST /api/history/query` with its history series ID and a time range in Unix milliseconds.
+
 ## Supported protocols
 
 | What you want to connect | Gateway protocol or role |
 | --- | --- |
+| Electricity meters over RS-485 | [DL/T 645-2007](sdk/DLT645-2007.md) (pure C, read-only master) |
 | Modbus instruments over serial or Ethernet | Modbus RTU, Modbus TCP, Modbus RTU over TCP |
 | Mitsubishi or Siemens PLCs | MELSEC MC (3E frames over TCP), Siemens S7 (classic S7 over TCP) |
 | Industrial devices or supervisory systems using OPC UA | OPC UA Client, OPC UA Server |

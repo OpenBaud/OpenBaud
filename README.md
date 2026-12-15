@@ -6,7 +6,7 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 网关负责与设备通信、保存历史读数和运行应用。智能体使用 DeepSeek 模型，由 Codex 执行配置和应用开发任务。
 
-**当前版本**　[v0.3.7 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
+**当前版本**　[v0.3.8 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.8) 提供 Linux ARM64 程序、SHA-256 校验文件和对应源码。
 
 ## 演示视频
 
@@ -22,20 +22,24 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 适用于使用 systemd 的 AArch64 Linux 网关。处理器需要 ARMv8 Crypto Extensions，系统需要 glibc 2.29 或更高版本、`libcrypto.so.1.1`、`libcurl.so.4`、`libsystemd.so.0`、`libz.so.1`、Bash、Python 3 和 `flock`。安装前确认 TCP 8080 端口空闲。使用其他库版本的系统可以从源码构建。
 
-1. 从 [v0.3.7 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.7) 下载 ARM64 程序包和 `SHA256SUMS`，放到网关同一目录。在此目录执行：
+1. 从 [v0.3.8 发布页](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.8) 下载 ARM64 程序包和 `SHA256SUMS`，放到网关同一目录。在此目录执行：
 
    ```sh
    sha256sum -c SHA256SUMS &&
-   tar -xzf openbaud-0.3.7-linux-arm64.tar.gz &&
-   cd openbaud-0.3.7-linux-arm64 &&
+   tar -xzf openbaud-0.3.8-linux-arm64.tar.gz &&
+   cd openbaud-0.3.8-linux-arm64 &&
    sudo ./install.sh
    ```
 
-2. 安装器生成控制台口令，安装插件 SDK、Gateway Plugin Builder 和在线升级器，并启动开机自启的 `gw-agent.service`。用 `sudo cat /etc/gw-agent/auth.env` 查看 `GW_TOKEN=` 后面的值，在可信局域网打开 `http://<网关IP>:8080` 并用此值登录。通用服务默认沿用设备原有的联网和硬件管理方式。
+2. 安装器随机生成控制台口令，安装插件 SDK、Gateway Plugin Builder 和在线升级器，并启动开机自启的 `gw-agent.service`。用 `sudo cat /etc/gw-agent/auth.env` 查看 `GW_TOKEN=` 后面的值，在可信局域网打开 `http://<网关IP>:8080` 并用此值登录。通用服务默认沿用设备原有的联网和硬件管理方式。
 
-3. 需要 AI 对话时，在设置的「概览」找到「Codex 程序」，点击「安装 Codex」→「检查版本」→ 安装所选版本。网关需要能访问 GitHub。在「模型服务」填写模型和自己的 API Key，保存后验证连接。配置完成前也可使用本地控制台。现场编译自定义 C 插件还需安装 `clang` 和 `wasm-ld`。
+   如需自选初始口令，在第 1 步用 `sudo ./install.sh --token-stdin` 替代 `sudo ./install.sh`。按提示输入 8–95 个不含空格的 ASCII 可见字符，登录时输入原口令。重复运行安装器会保留已有口令。
 
-4. 向业务系统开放数据时，在设置中创建独立的第三方只读 API Key，并保存首次显示的密钥。「设备维护」中的「查看接口文档」列出设备、点位、实时值和历史查询用法。可以为各系统分别撤销密钥。
+3. 需要 AI 对话时，在设置的「概览」找到「Codex 程序」，点击「安装 Codex」→「检查版本」→ 安装所选版本。网关需要能访问 GitHub。在「模型服务」填写模型和自己的 API Key，保存后验证连接。配置完成前也可使用本地控制台。
+
+   如需在网关上编译自定义 C 插件，安装 Codex 后，在首次安装的解压目录运行 `sudo python3 ./finalize-install.py`。脚本可为 Ubuntu 20.04 ARM64 补装 Clang 和 WebAssembly 链接器，启用 Gateway Plugin Builder，编译并测试 SDK 示例，再检查在线更新。其他系统请先安装编译依赖。新装 M150UB 可加 `--m150ub` 初始化并验证现场互联，默认保持停用。
+
+4. 为业务系统创建独立的只读 API 密钥，详见[从另一台服务器读取网关数据](#从另一台服务器读取网关数据)。
 
 已有网关请使用下方升级流程。初次安装如中断，可从同一个解压目录重新运行 `sudo ./install.sh`。检查服务状态和启动日志可用 `systemctl status gw-agent.service` 和 `journalctl -u gw-agent.service -b`。仅临时试用时，也可在解压目录设置环境变量 `GW_TOKEN`，前台运行 `./gw-agent --port 8080`。运行账号需要能写入状态目录，默认为 `/usr/local/gw-agent`。
 
@@ -43,15 +47,15 @@ OpenBaud 是为边缘网关设计的物联网系统。把仪表的寄存器表�
 
 ### 一键升级网关
 
-已启用一键升级的 v0.3.1 至 v0.3.6 网关，可以直接在「设备维护」中检查并安装 v0.3.7。
+已启用一键升级的 v0.3.1 至 v0.3.7 网关，可以直接在「设备维护」中检查并安装 v0.3.8。
 
-已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.7 程序包，在解压目录运行一次：
+已通过 `gw-agent.service` 运行 v0.3.0 的网关，先校验并解压 v0.3.8 程序包，在解压目录运行一次：
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.7。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
+脚本使用系统服务的访问口令检查本机状态，从此版本的 GitHub Release 下载并验证程序，安装 v0.3.8。默认端口为 8080，其他端口可作为参数传入，例如 `sudo ./enable-updates.sh 8090`。需要 Python 3、systemd、`/etc/gw-agent/auth.env` 和由服务运行的 `/usr/local/gw-agent/gw-agent`。以终端方式启动的网关需先配置为此服务。
 
 以后在 **设置 → 设备维护 → OpenBaud 在线升级** 点击 **检查网关更新**。发现新版本时可先查看版本说明，再点击 **确认升级网关**。下载时采集继续运行，切换程序时服务会短暂重启。网关核对程序包 SHA-256、架构和版本，重启后验证控制台以及升级前运行的采集实例。验证失败时自动恢复旧程序。升级事务中途断电时，下次启动会先恢复未确认的程序切换。在线升级更新网关主程序和内嵌 Web 界面。重启时，网关会自动同步已安装的 Gateway Plugin Builder 操作说明。SDK、已安装的插件及设备配置保存在原处。
 
@@ -73,10 +77,19 @@ sudo ./enable-updates.sh
 3. 在该设备上勾选「记录历史」。积累几次采样后，打开「设备历史」，选择温度点位，即可查看这段时间的变化。
 4. 在「网关应用」中选择「创建应用」，引用这个温度点位，输入「做一个温度看板，显示最新值和最近一小时的曲线，缺测时留空」。生成的应用可通过只读凭据读取实时值和已记录的历史数据。
 
+## 从另一台服务器读取网关数据
+
+从公开版 `v0.3.3` 起，网关支持为外部业务系统签发只读密钥。报表、看板或其他业务软件可以通过 HTTP 读取设备、点位、实时值和历史数据，无需在网关安装应用。
+
+1. 管理员在 **设置 → 设备维护 → 第三方 API 凭据** 填写系统名称，点击 **创建只读密钥**。密钥仅显示一次，每个系统可以单独撤销。
+2. 在业务软件的服务端配置网关地址（默认 `http://<网关IP>:8080`），每次请求通过 `X-GW-Token` 请求头传入该系统的密钥。
+3. 在网关打开 `/api-docs.html` 查看接口参数、JSON 响应和业务代码示例。**获取点位历史数据** 对应 `POST /api/history/query`，用点位的历史序列 ID 和起止时间（Unix 毫秒）查询。
+
 ## 内置协议
 
 | 你要连接什么 | 网关支持的协议或角色 |
 | --- | --- |
+| RS-485 多功能电能表 | [DL/T 645-2007](sdk/DLT645-2007.md)（纯 C，只读主站） |
 | 串口或以太网上的 Modbus 仪表 | Modbus RTU、Modbus TCP、Modbus RTU over TCP |
 | 三菱或西门子 PLC | MELSEC MC（3E TCP）、Siemens S7（经典 TCP） |
 | 使用 OPC UA 的工业设备或上位机 | OPC UA Client、OPC UA Server |

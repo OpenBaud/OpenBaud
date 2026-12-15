@@ -13,7 +13,7 @@ MODBUS_SRC = src/protocol/proto_value.c src/protocol/proto_modbus.c src/protocol
 HISTORY_SRC = src/history.c src/history_store.c
 
 SRC = src/main.c src/gw.c src/codex_conn.c src/settings.c src/permissions.c src/recovery.c src/platform_setup.c src/installer.c src/net_setup.c src/httpd.c src/api_keys.c src/disk.c src/uploads.c src/telemetry.c src/modem.c src/netman.c src/led.c src/device.c src/managers.c src/rndis.c src/wan.c src/web_assets.c vendor/cJSON.c vendor/tomlc17/tomlc17.c
-PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
+PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/protocol/proto_dlt645.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
 SRC += $(PLUGIN_SRC)
 SRC += $(PROTOCOL_SRC)
 SRC += $(MODBUS_SRC)
@@ -24,7 +24,7 @@ SRC += src/model_probe.c
 SRC += src/buttons.c
 
 PLUGIN_OBJ = $(PLUGIN_SRC:.c=.o) $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o)
-NATIVE_OBJ = src/plugin_ua.o $(UA_SRC:.c=.o) src/plugin_native.o src/plugin_mc.o src/protocol/proto_mc.o src/plugin_s7.o src/protocol/proto_s7.o src/plugin_mqtt.o src/plugin_spool.o src/dialin.o src/plugin_broker.o src/plugin_modbus_server.o src/modbus_listener.o src/modbus_rtu.o src/tls_listener.o src/protocol/proto_broker.o src/plugin_work.o $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o) $(HISTORY_SRC:.c=.o)
+NATIVE_OBJ = src/plugin_ua.o $(UA_SRC:.c=.o) src/plugin_native.o src/protocol/proto_dlt645.o src/plugin_mc.o src/protocol/proto_mc.o src/plugin_s7.o src/protocol/proto_s7.o src/plugin_mqtt.o src/plugin_spool.o src/dialin.o src/plugin_broker.o src/plugin_modbus_server.o src/modbus_listener.o src/modbus_rtu.o src/tls_listener.o src/protocol/proto_broker.o src/plugin_work.o $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o) $(HISTORY_SRC:.c=.o)
 WAMR = .build/wamr/libgateway_wamr.a
 LDLIBS := $(WAMR) $(LDLIBS) -ldl
 OBJ = $(SRC:.c=.o)
@@ -71,7 +71,7 @@ clean:
 	rm -f tests/installer_child tests/platform_fixture
 	rm -f tests/test_catalog_budget tests/test_resource_limits tests/test_plugin_spool tests/test_dialin tests/bench_mqtt_spool_seed
 	rm -f tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_*.wasm
-	rm -f tests/test_serial_ports
+	rm -f tests/test_serial_ports tests/test_proto_dlt645 tests/test_proto_dlt645.san
 	rm -f tests/test_permissions
 	rm -f tests/test_history_store tests/test_history_owner tests/history_review_seed
 	rm -f tests/test_proto_ua tests/test_proto_ua.san tests/ua_crypto_oracle tools/ua_service_probe tools/ua_client_probe
@@ -178,7 +178,7 @@ tests/plugin_%.wasm: tests/plugin_%.c sdk/gw_plugin.h
 tests/test_serial_ports: tests/test_serial_ports.c src/serial_ports.o src/gw.o vendor/cJSON.o
 	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $^
 
-test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_echo.wasm tests/plugin_trap.wasm tests/plugin_oob.wasm tests/plugin_constructor.wasm
+test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/test_proto_dlt645 tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_echo.wasm tests/plugin_trap.wasm tests/plugin_oob.wasm tests/plugin_constructor.wasm
 	./tests/test_serial_ports
 	python3 tests/test_plugin_context.py
 	python3 tests/test_plugin_setup.py
@@ -188,6 +188,9 @@ test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/plugin_
 	python3 tests/test_card_controls.py
 	python3 tests/test_plugin_runtime.py
 	python3 tests/test_plugin_native.py
+	./tests/test_proto_dlt645
+	python3 tests/test_plugin_dlt645.py
+	python3 tests/test_dlt645_history.py
 	./tests/test_modbus_acquisition
 	python3 tests/test_plugin_modbus_write.py
 	python3 tests/test_plugins.py
@@ -509,6 +512,23 @@ test-rtu-sanitize: tests/test_proto_rtu.san tests/plugin_runtime_fixture.san
 	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plugin_rtu_slave.py --fixture tests/plugin_runtime_fixture.san
 
 .PHONY: test-rtu test-rtu-sanitize
+
+tests/test_proto_dlt645: tests/test_proto_dlt645.c src/protocol/proto_dlt645.c src/protocol/proto_dlt645.h
+	$(CC) -O2 -g -std=c11 -Wall -Wextra -Werror -Isrc/protocol -o $@ $(filter %.c,$^)
+
+tests/test_proto_dlt645.san: tests/test_proto_dlt645.c src/protocol/proto_dlt645.c src/protocol/proto_dlt645.h
+	$(CC) $(PROTOCOL_SAN_FLAGS) -o $@ $(filter %.c,$^)
+
+test-dlt645: tests/test_proto_dlt645 tests/plugin_runtime_fixture tests/httpd_fixture
+	./tests/test_proto_dlt645
+	python3 tests/test_plugin_dlt645.py
+	python3 tests/test_dlt645_history.py
+
+test-dlt645-sanitize: tests/test_proto_dlt645.san tests/plugin_runtime_fixture.san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./tests/test_proto_dlt645.san
+	ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1 python3 tests/test_plugin_dlt645.py --fixture tests/plugin_runtime_fixture.san
+
+.PHONY: test-dlt645 test-dlt645-sanitize
 
 tests/test_proto_mc: tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_mc.h src/protocol/proto_value.c src/protocol/proto_write.h
 	$(CC) -O2 -g -std=c11 -Wall -Wextra -Werror -Isrc/protocol -o $@ tests/test_proto_mc.c src/protocol/proto_mc.c src/protocol/proto_value.c -lm

@@ -43,6 +43,7 @@ int plugin_native_validate(const cJSON *definition, char *error, size_t size);
 int plugin_native_validate_draft(const cJSON *definition, char *error, size_t size);
 int plugin_native_supported(const char *protocol);
 cJSON *plugin_local_io_points(void);
+void plugin_dlt645_defaults(cJSON *points);
 cJSON *plugin_native_protocols(void);
 cJSON *plugin_native_tools(const char *protocol);
 int plugin_native_config(const cJSON *definition, const cJSON *config, char *error, size_t size);

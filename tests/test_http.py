@@ -26,7 +26,33 @@ def run():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    env = dict(os.environ, GW_TOKEN=TOKEN)
+    goal = "温度过高时发邮件"
+    device = '[GW-AGENT plugin devices v1]\n{"devices":[{"name":"温度表","points":[{"value":26.38}]}]}'
+    plugin = '[GW-AGENT plugin devices v1]\n{"devices":[],"plugins":[{"name":"Modbus RTU"}]}'
+    app = '[GW-AGENT gateway apps v1]\n{"apps":[{"name":"温度看板","dir":"/private/app"}]}'
+    history = '[GW-AGENT device history v1]\n{"references":[{"device":"温度表"}]}'
+    preview = goal + "\n\n请为当前网关创建应用。" + device
+    cases = [
+        ({"preview": preview}, goal),
+        ({"preview": "Notify me\n\nCreate an app for this gateway." + app}, "Notify me"),
+        ({"preview": "只看趋势 " + history + device + app}, "只看趋势"),
+        ({"preview": "看设备" + device + app}, "看设备"),
+        ({"preview": "导出记录[GW-AGENT delivery context v1]\nInstructions"}, "导出记录"),
+        ({"preview": "调整插件" + plugin}, "调整插件"),
+        ({"preview": "更新看板" + app}, "更新看板"),
+        ({"preview": "报告\n\n请为当前网关创建应用。"}, "报告"),
+        ({"preview": history}, "历史数据 · 温度表"),
+        ({"preview": device}, "设备 · 温度表"),
+        ({"preview": plugin}, "插件 · Modbus RTU"),
+        ({"preview": app}, "网关应用 · 温度看板"),
+        ({"preview": device[:device.index("points")]}, "设备"),
+        ({"name": "手动命名", "preview": preview}, "手动命名"),
+        ({"title": "备用标题"}, "备用标题"),
+        ({"preview": "解释 [GW-AGENT plugin devices v1] 的含义"}, "解释 [GW-AGENT plugin devices v1] 的含义"),
+        ({"preview": "请为当前网关创建应用。"}, "请为当前网关创建应用。"),
+    ]
+    threads = [dict(row, id=str(i)) for i, (row, _) in enumerate(cases)]
+    env = dict(os.environ, GW_TOKEN=TOKEN, GW_TEST_THREAD_LIST=json.dumps({"data": threads}))
     proc = subprocess.Popen([str(ROOT / "tests/httpd_fixture"), str(port)], env=env)
     streams = []
 
@@ -93,6 +119,15 @@ def run():
                 assert headers["Content-Security-Policy"] == "frame-ancestors 'none'"
                 assert headers["X-Frame-Options"] == "DENY"
         print("PASS content ETags, conditional GET lists/weak tags; HTML/API remain no-store", flush=True)
+
+        for path in ("/api/threads", "/api/threads?search=" + quote("温度")):
+            status, body = request(path, token=TOKEN)
+            assert status == 200
+            results = json.loads(body)["threads"]
+            assert len(results) == len(cases)
+            for thread, (_, expected) in zip(results, cases):
+                assert thread["title"] == expected, (path, thread["id"], thread["title"][:80])
+        print("PASS thread list and search hide generated context and keep user titles", flush=True)
 
         for path in ("/api/status", "//api/status", "///api//status/", "//api/threads", "/api//threads"):
             assert request(path)[0] == 401, path

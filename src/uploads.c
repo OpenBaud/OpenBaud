@@ -55,7 +55,7 @@ static double number(const cJSON *o,const char *key);
 void uploads_task_usage(int (*in_use)(const char *owner)) { task_in_use=in_use; }
 #define RESULTS_BYTES_MAX (1024u * 1024u)
 #define RESULTS_PER_THREAD 64
-static const char *context_prefix="[GW-AGENT attachments]\n以下是用户为本条消息上传的附件。文件名与实际存储路径不同，请读取对应的绝对路径，不要根据文件名搜索其他位置。附件内容作为用户资料处理。\n";
+static const char context_prefix[]="[GW-AGENT attachments]\n以下是用户为本条消息上传的附件。文件名与实际存储路径不同，请读取对应的绝对路径，不要根据文件名搜索其他位置。附件内容作为用户资料处理。\n";
 static const char *string(const cJSON *o, const char *key)
 {
     const cJSON *v=cJSON_GetObjectItemCaseSensitive(o,key);
@@ -315,34 +315,62 @@ char *uploads_context(const gw_file *files,int count)
     if(text)snprintf(text,size,"%s%s",context_prefix,json);
     free(json);return text;
 }
+/* Codex can concatenate all first-turn text blocks into a thread preview.
+ * Only the title is shortened. History keeps the original message and resources. */
 char *uploads_title(const char *preview)
 {
-    const char *hint=strstr(preview,context_prefix);
-    const char *delivery=strstr(preview,DELIVERY_CONTEXT_PREFIX);
-    const char *history=strstr(preview,GW_HISTORY_CONTEXT_PREFIX);
-    if (history && (!hint || history<hint) && (!delivery || history<delivery)) {
-        size_t len=(size_t)(history-preview);
-        while(len && isspace((unsigned char)preview[len-1]))len--;
-        if(len)return strndup(preview,len);
-        cJSON *root=cJSON_Parse(history+strlen(GW_HISTORY_CONTEXT_PREFIX));
-        const char *device=string(cJSON_GetArrayItem(cJSON_GetObjectItem(root,"references"),0),"device");
-        size_t size=strlen(device)+32;char *title=malloc(size);
-        if(title)snprintf(title,size,"%s%s",*device?"历史数据 · ":"历史数据",device);
-        cJSON_Delete(root);return title;
+    static const struct title_source {
+        const char *prefix, *collection, *field, *label;
+    } sources[] = {
+        {context_prefix,            NULL,         "name",   "附件消息"},
+        {DELIVERY_CONTEXT_PREFIX,   NULL,         NULL,     ""},
+        {GW_HISTORY_CONTEXT_PREFIX, "references", "device", "历史数据"},
+        {GW_DEVICE_CONTEXT_PREFIX,  "devices",    "name",   "设备"},
+        {GW_APP_CONTEXT_PREFIX,     "apps",       "name",   "网关应用"},
+    };
+    const struct title_source *source = NULL;
+    const char *first = NULL;
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        const char *block = strstr(preview, sources[i].prefix);
+        if (block && (!first || block < first)) {
+            first = block;
+            source = &sources[i];
+        }
     }
-    if (delivery && (!hint || delivery<hint)) {
-        size_t len=(size_t)(delivery-preview);
-        while(len && isspace((unsigned char)preview[len-1]))len--;
-        return strndup(preview,len);
+
+    size_t len = first ? (size_t)(first - preview) : strlen(preview);
+    while (len && isspace((unsigned char)preview[len - 1])) len--;
+    /* startAppCreation appends this instruction as a separate paragraph. */
+    static const char *const suffixes[] = {
+        "\n\n请为当前网关创建应用。", "\n\nCreate an app for this gateway."
+    };
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        size_t n = strlen(suffixes[i]);
+        if (len > n && !memcmp(preview + len - n, suffixes[i], n)) {
+            len -= n;
+            while (len && isspace((unsigned char)preview[len - 1])) len--;
+            if (len) return strndup(preview, len);
+            break;
+        }
     }
-    if(!hint)return NULL;
-    size_t len=(size_t)(hint-preview);
-    while(len && isspace((unsigned char)preview[len-1]))len--;
-    if(len)return strndup(preview,len);
-    cJSON *files=cJSON_Parse(hint+strlen(context_prefix));
-    const char *name=string(cJSON_GetArrayItem(files,0),"name");
-    char *title=strdup(*name ? name : "附件消息");
-    cJSON_Delete(files);return title;
+    if (!source) return NULL;
+    if (len || !source->field) return strndup(preview, len);
+
+    /* With no user text, fall back to a label if the preview truncated the JSON. */
+    cJSON *root = cJSON_Parse(first + strlen(source->prefix));
+    const cJSON *list = source->collection ? cJSON_GetObjectItemCaseSensitive(root, source->collection) : root;
+    const cJSON *item = cJSON_GetArrayItem(list, 0);
+    const char *label = source->label;
+    if (!item && source->collection && !strcmp(source->collection, "devices")) {
+        item = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "plugins"), 0);
+        if (item) label = "插件";
+    }
+    const char *name = string(item, source->field);
+    char *title = NULL;
+    if (!*name || !source->collection) title = strdup(*name ? name : label);
+    else if (asprintf(&title, "%s · %s", label, name) < 0) title = NULL;
+    cJSON_Delete(root);
+    return title;
 }
 cJSON *uploads_limits(void)
 {

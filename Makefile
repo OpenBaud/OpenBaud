@@ -129,6 +129,7 @@ tests/history_review_seed: tests/history_review_seed.c src/history_store.c src/h
 
 test: gw-agent tests/test_codex tests/test_permissions tests/httpd_fixture tests/event_fixture tests/test_status tests/device_fixture tests/slow_fs.so tests/test_power tests/test_led tests/test_history_store tests/test_history_owner
 	./tests/test_codex
+	python3 tests/test_codex_profile.py
 	./tests/test_permissions
 	./tests/test_history_store
 	./tests/test_history_owner

@@ -26,6 +26,7 @@ jobs:
             python3 tests/test_http.py
             python3 tests/test_third_party_keys.py
             ./tests/test_codex
+            python3 -B tests/test_codex_profile.py
             ./tests/test_modbus_acquisition
             ./tests/test_lanbridge_config "$(mktemp -d)"
             python3 tests/test_plugin_dialin.py

@@ -11,6 +11,9 @@ typedef struct {
 } model_settings;
 void settings_init(void);
 void settings_model_copy(model_settings *out);
+/* Optional app-server overrides. Caller closes the catalog fd (if >= 0)
+ * after spawn and frees the optional skills argument. */
+int settings_codex_profile(const model_settings *model, char **skills_arg);
 int settings_provider_id(char out[GW_SECURITY_ID_LEN + 1]);
 cJSON *settings_snapshot(void); /* never returns credentials */
 /* Private options for the basic Responses probe. The caller wipes values before freeing. */

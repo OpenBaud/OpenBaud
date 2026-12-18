@@ -28,7 +28,7 @@ To choose the initial token, run sudo ./install.sh --token-stdin and enter it wh
 Open port 8080 on your trusted LAN, install Codex from Settings and configure your model provider.
 Run sudo python3 ./finalize-install.py to set up the Builder and verify C/WASM and updates.
 On a clean M150UB, add --m150ub to prepare and verify field interconnection.
-The service starts at boot. Existing gateways from v0.3.1 through v0.3.7 with updates enabled
+The service starts at boot. Existing gateways from v0.3.1 through v0.3.8 with updates enabled
 can install this release from Device maintenance. Existing v0.3.0 systemd services
 can bootstrap with sudo ./enable-updates.sh. See the guides for dependencies.
 

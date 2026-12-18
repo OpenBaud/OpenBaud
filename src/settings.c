@@ -1,7 +1,9 @@
 #include "settings.h"
+#include "codex_profile.h"
 #include "permissions.h"
 #include "tomlc17/tomlc17.h"
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <ctype.h>
 #include <strings.h>
@@ -108,6 +110,139 @@ void settings_init(void)
 }
 void settings_model_copy(model_settings *out)
 { pthread_mutex_lock(&lock); *out = current; pthread_mutex_unlock(&lock); }
+
+/* Build the child catalog in memory. Nothing in CODEX_HOME is replaced and
+ * the copy disappears with the app-server process, including on rollback. */
+static int sealed_catalog(const char *json)
+{
+    int fd = memfd_create("gw-codex-models", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (fd < 0) return -1;
+    size_t left = strlen(json);
+    while (left) {
+        ssize_t n = write(fd, json, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { close(fd); return -1; }
+        json += n;
+        left -= (size_t)n;
+    }
+    if (fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_GROW | F_SEAL_SHRINK | F_SEAL_SEAL) ||
+        lseek(fd, 0, SEEK_SET) < 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+static cJSON *load_catalog(const char *home, const char *path)
+{
+    if (!*path) return cJSON_Parse("{\"models\":[]}");
+    char *full = NULL;
+    if (!strncmp(path, "~/", 2)) {
+        const char *user = getenv("HOME");
+        if (asprintf(&full, "%s/%s", user && *user ? user : "/root", path + 2) < 0) return NULL;
+    } else if (*path != '/' && asprintf(&full, "%s/%s", home, path) < 0) return NULL;
+    char *json = read_bounded(full ? full : path, 4 * 1024 * 1024);
+    free(full);
+    if (!json) return NULL;
+    cJSON *catalog = gw_json_parse(json, strlen(json));
+    free(json);
+    return catalog;
+}
+
+static int flash_catalog(const char *home, toml_datum_t config)
+{
+    cJSON *catalog = load_catalog(home, toml_string(config, "model_catalog_json"));
+    cJSON *models = cJSON_GetObjectItemCaseSensitive(catalog, "models");
+    cJSON *model = NULL;
+    int fd = -1;
+    if (!cJSON_IsArray(models)) goto done;
+    /* A native definition, including an earlier manual installation, wins. */
+    cJSON_ArrayForEach(model, models) {
+        if (!strcmp(str(model, "slug"), GW_FLASH_MODEL)) {
+            cJSON_Delete(catalog);
+            return -1;
+        }
+    }
+    model = cJSON_Parse(gateway_flash_metadata);
+    if (!model || !cJSON_AddItemToArray(models, model)) {
+        cJSON_Delete(model);
+        goto done;
+    }
+    cJSON *messages = cJSON_AddObjectToObject(model, "model_messages");
+    if (!messages || !cJSON_AddStringToObject(messages, "instructions_template", gateway_flash_instructions) ||
+        !cJSON_AddStringToObject(model, "base_instructions", gateway_flash_instructions)) goto done;
+    char *json = cJSON_PrintUnformatted(catalog);
+    if (json) fd = sealed_catalog(json);
+    free(json);
+done:
+    cJSON_Delete(catalog);
+    if (fd < 0) gw_log("Codex 网关模型目录不可用，保留原模型配置");
+    return fd;
+}
+
+/* Codex combines skills.config rules across layers. Scope each rule to the
+ * bundled path, and never reverse an explicit choice in the user's file. */
+static char *flash_skills(const char *home, toml_datum_t config)
+{
+    static const char *const names[] = {"imagegen", "openai-docs", "skill-creator", "skill-installer"};
+    toml_datum_t rules = toml_get(toml_get(config, "skills"), "config");
+    char *arg = NULL;
+    size_t len;
+    FILE *out = open_memstream(&arg, &len);
+    if (!out) return NULL;
+    int added = 0;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char *path = NULL;
+        if (asprintf(&path, "%s/skills/.system/%s/SKILL.md", home, names[i]) < 0) break;
+        int explicit = 0;
+        for (int j = 0; rules.type == TOML_ARRAY && j < rules.u.arr.size; j++) {
+            toml_datum_t rule = rules.u.arr.elem[j];
+            if (!strcmp(toml_string(rule, "path"), path) || !strcmp(toml_string(rule, "name"), names[i])) {
+                explicit = 1;
+                break;
+            }
+        }
+        if (!explicit) {
+            cJSON *value = cJSON_CreateString(path);
+            char *quoted = value ? cJSON_PrintUnformatted(value) : NULL;
+            cJSON_Delete(value);
+            if (quoted) {
+                fprintf(out, "%s{path=%s,enabled=false}", added ? "," : "skills.config=[", quoted);
+                added++;
+            }
+            free(quoted);
+        }
+        free(path);
+    }
+    if (added) fputc(']', out);
+    int failed = ferror(out);
+    if (fclose(out) || failed || !added) { free(arg); return NULL; }
+    return arg;
+}
+
+int settings_codex_profile(const model_settings *model, char **skills_arg)
+{
+    *skills_arg = NULL;
+    if (model->invalid || strcmp(model->model, GW_FLASH_MODEL)) return -1;
+    const char *home = getenv("CODEX_HOME");
+    if (!home || !*home) home = "/root/.codex";
+    char *path;
+    if (asprintf(&path, "%s/config.toml", home) < 0) return -1;
+    char *data = read_bounded(path, 128 * 1024);
+    int absent = !data && errno == ENOENT;
+    free(path);
+    if (!data && !absent) return -1;
+    toml_result_t t = toml_parse(data ? data : "", data ? (int)strlen(data) : 0);
+    int fd = -1;
+    if (t.ok && !*toml_string(t.toptab, "profile") &&
+        (model->override || !strcmp(toml_string(t.toptab, "model"), GW_FLASH_MODEL))) {
+        fd = flash_catalog(home, t.toptab);
+        *skills_arg = flash_skills(home, t.toptab);
+    }
+    toml_free(t);
+    if (data) { explicit_bzero(data, strlen(data)); free(data); }
+    return fd;
+}
 
 /* A private installation ID keeps the managed provider stable without sharing a
  * predictable name with a native Codex provider table. */

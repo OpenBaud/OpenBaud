@@ -1153,10 +1153,25 @@ static int spawn_codex(void)
     if (!err) err = posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETPGROUP);
     model_settings cfg; settings_model_copy(&cfg);
     /* Keep fresh installs and reconnects on the same reasoning default. */
-    char *argv[22] = {g.codex_bin, "app-server", "--listen", "stdio://",
-                      "-c", "model_reasoning_effort=\"max\""};
-    char *overrides[7] = {0}; int argc = 6;
     const char *names[] = {"model", "model_provider", "name", "base_url", "env_key", "wire_api", "requires_openai_auth"};
+    enum { PROVIDER_ARGS = sizeof(names) / sizeof(names[0]) };
+    char *argv[6 + 2 * (PROVIDER_ARGS + 2) + 1] = {
+        g.codex_bin, "app-server", "--listen", "stdio://", "-c", "model_reasoning_effort=\"max\""
+    };
+    char *overrides[PROVIDER_ARGS] = {0}, *skills_arg = NULL;
+    int argc = 6;
+    int catalog = err ? -1 : settings_codex_profile(&cfg, &skills_arg);
+    if (catalog >= 0) {
+        /* Stdio has already been mapped. Pass only the sealed catalog to this
+         * child, never the parent's open files or an on-disk config patch. */
+        err = posix_spawn_file_actions_adddup2(&fa, catalog, 3);
+        argv[argc++] = "-c";
+        argv[argc++] = "model_catalog_json=\"/proc/self/fd/3\"";
+    }
+    if (skills_arg) {
+        argv[argc++] = "-c";
+        argv[argc++] = skills_arg;
+    }
     const char *values[] = {cfg.model, g.managed_provider, "Gateway model", cfg.base_url,
                             "GW_MODEL_API_KEY", "responses", "false"};
     if (cfg.override && !g.managed_provider[0]) {
@@ -1165,7 +1180,7 @@ static int spawn_codex(void)
         if (!provider_id[0]) err = EIO;
         else snprintf(g.managed_provider, sizeof(g.managed_provider), MANAGED_PROVIDER_PREFIX "%s", provider_id);
     }
-    for (int i = 0; cfg.override && !err && i < 7; i++) {
+    for (int i = 0; cfg.override && !err && i < PROVIDER_ARGS; i++) {
         if (i == 4 && cfg.keyless) continue;
         char key[128];
         if (i < 2) snprintf(key, sizeof(key), "%s", names[i]);
@@ -1220,7 +1235,9 @@ static int spawn_codex(void)
     free(child_env); explicit_bzero(secret, sizeof(secret)); explicit_bzero(&cfg, sizeof(cfg));
     explicit_bzero(gateway_token, sizeof(gateway_token)); explicit_bzero(gateway_env, sizeof(gateway_env));
     explicit_bzero(&proxy, sizeof(proxy)); explicit_bzero(proxy_addr, sizeof(proxy_addr)); explicit_bzero(proxy_env, sizeof(proxy_env));
-    for (int i = 0; i < 7; i++) free(overrides[i]);
+    if (catalog >= 0) close(catalog);
+    free(skills_arg);
+    for (int i = 0; i < PROVIDER_ARGS; i++) free(overrides[i]);
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&attr);
     close(in_pipe[0]); close(out_pipe[1]);
     if (err) { close(in_pipe[1]); close(out_pipe[0]); g.pid = -1; gw_log("codex 启动失败: %s", strerror(err)); return -1; }

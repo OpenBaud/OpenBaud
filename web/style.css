@@ -1294,10 +1294,12 @@ dialog h2 {
   padding: 10px;
   border-radius: 8px;
   font-size: 14px;
-  overflow-wrap: anywhere;
 }
 .search-result span {
   min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .search-empty {
   padding: 20px 8px;

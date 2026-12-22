@@ -5,7 +5,9 @@ the deterministic connector fixture, never a real conversation or field device.
 """
 import argparse,contextlib,copy,json,os,signal,subprocess,tempfile,time,urllib.error,urllib.request
 from pathlib import Path
+from unittest.mock import patch
 from test_plugin_creation import Api
+from test_plugin_lifecycle import create_registry_cli
 from test_plugin_modbus_write import Device,point
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -15,6 +17,7 @@ def main():
     parser=argparse.ArgumentParser();parser.add_argument('--fixture',type=Path,default=ROOT/'tests/httpd_fixture');args=parser.parse_args()
     with contextlib.ExitStack() as stack:
         home=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='gw-controls-',dir=ROOT/'.build')));log=home/'turn.json'
+        stack.enter_context(patch.dict(os.environ,GW_CODEX_BIN=create_registry_cli(home)))
         stale_flag=home/'force-stale-snapshot'
         turn_result=home/'turn-result'
         for key,value in dict(GW_TEST_CARD_THREAD=THREAD,GW_TEST_CARD_TURN_LOG=str(log),GW_TEST_CARD_TURN_RESULT=str(turn_result),GW_TEST_SNAPSHOT_FLAG=str(stale_flag)).items():

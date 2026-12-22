@@ -6,7 +6,9 @@ packages are used. No field addresses, system config or real user threads.
 import argparse,contextlib,copy,json,os,signal,socket,struct,subprocess,tempfile,time
 import urllib.error,urllib.request
 from pathlib import Path
+from unittest.mock import patch
 from test_plugin_creation import Api,port
+from test_plugin_lifecycle import create_registry_cli
 from test_plugin_modbus_write import Device,point
 from test_plugin_modbus_server import Client,config as server_config
 
@@ -29,6 +31,7 @@ def main():
         stack.callback(restore)
         device=Device();stack.callback(device.close)
         home=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='gw-cards-',dir=ROOT/'.build')))
+        stack.enter_context(patch.dict(os.environ,GW_CODEX_BIN=create_registry_cli(home)))
         api=Api(ROOT,home,{},fixture=fixture);stack.callback(api.close)
         def http(path,body=None,expected=200,method=None,auth=True,setup=True):
             headers={'Content-Type':'application/json'}

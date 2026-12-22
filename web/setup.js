@@ -982,6 +982,90 @@ $("#ntp-form").onsubmit = (event) => { event.preventDefault(); return recoveryAc
 /* GitHub release pages show "rust-v0.1.2" tags and "sha256:<hex>" digests; accept them as pasted. */
 const releaseVersion = text => text.trim().replace(/^(?:rust-)?v/i, "");
 const releaseDigest = text => text.trim().replace(/^sha256:\s*/i, "").toLowerCase();
+const cardPanel = el("details","setup-section");
+cardPanel.id = "conversation-card-settings";
+cardPanel.innerHTML = `<summary><span class="setup-section-label"><strong>会话卡片</strong><small>清理不再使用的卡片，保留原会话和设备</small></span></summary>
+  <div class="setup-actions">
+    <span id="card-usage"></span>
+    <button type="button" class="text-btn" id="card-refresh">刷新列表</button>
+  </div>
+  <div id="card-inventory"></div>
+  <p class="settings-note" id="card-cleanup-status" role="status"></p>
+  <button type="button" class="settings-action danger" id="card-remove" disabled>删除所选卡片</button>`;
+$("#third-party-keys").before(cardPanel);
+captureStaticLabels(cardPanel);
+const cardList = $("#card-inventory"), removeCards = $("#card-remove"), refreshCards = $("#card-refresh");
+let cardRevision = 0, cardVisible = false, cardBusy = false;
+const selectedCards = () => all("input:checked",cardList).map(input => input.card);
+const cardEditing = item => store.views.get(item.threadId)?.cardRecords?.get(item.id)?.hasDraft();
+function syncCardSelection() {
+  const n = selectedCards().length;
+  removeCards.disabled = cardBusy || !n;
+  uiText(removeCards, () => tr("删除所选卡片") + (n ? " ("+n+")" : ""));
+}
+function renderCardList(page) {
+  cardList.replaceChildren();
+  uiText($("#card-usage"), () => tr("已用卡片") + " " + page.cards.length + " / " + page.limit);
+  if (!page.cards.length) cardList.append(el("p","settings-note",() => tr("暂无会话卡片。")));
+  for (const item of page.cards) {
+    const row = el("label","setting-row setup-check"), check = el("input"), info = el("span");
+    const thread = store.threads.find(t => t.id === item.threadId)?.title || item.threadId;
+    const editing = cardEditing(item);
+    check.type = "checkbox"; check.card = item;
+    check.disabled = !!(item.busy || editing);
+    info.append(el("strong","",() => item.title || tr("未命名卡片")),
+      el("small","",() => thread + " · " + new Date(item.createdAt*1000).toLocaleString(uiLocale()) +
+        (editing ? " · " + tr("有未提交的修改") : item.busy ? " · " + tr("等待确认或执行结果") : "")));
+    row.append(check,info); cardList.append(row);
+  }
+}
+async function manageCards(selected) {
+  if (!cardVisible || cardBusy) return;
+  const revision = ++cardRevision, auth = store.authEpoch, message = $("#card-cleanup-status");
+  cardBusy = true; refreshCards.disabled = true; syncCardSelection();
+  uiText(message,selected ? "正在删除所选卡片…" : "正在读取卡片列表…");
+  try {
+    const body = selected ? {action:"card.remove",confirm:true,cards:selected.map(({id,threadId,revision,stateVersion,receipts}) =>
+      ({id,threadId,revision,stateVersion,receipts}))} : {action:"card.manage"};
+    const page = await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify(body)});
+    if (auth !== store.authEpoch) return;
+    if (selected) {
+      const ids = new Set(selected.map(c => c.id));
+      for (const threadId of new Set(selected.map(c => c.threadId))) {
+        const view = store.views.get(threadId);
+        if (!view) continue;
+        view.cardsEpoch++;
+        view.cards = view.cards.filter(c => !ids.has(c.id));
+        store.placeCards?.(view);
+      }
+    }
+    if (revision === cardRevision) {
+      renderCardList(page);
+      uiText(message,page.syncPending ? "卡片已删除，磁盘同步尚未确认，重启后请核对。" : selected ? "已删除所选卡片。" : "");
+    }
+  } catch (e) {
+    if (revision === cardRevision) uiText(message,e.message);
+  } finally {
+    cardBusy = false; refreshCards.disabled = false; syncCardSelection();
+    if (revision !== cardRevision && cardVisible) void manageCards();
+  }
+}
+cardList.onchange = syncCardSelection;
+refreshCards.onclick = () => void manageCards();
+removeCards.onclick = () => {
+  const items = selectedCards();
+  if (items.some(cardEditing)) {void manageCards();return;}
+  if (!items.length || !window.confirm(tr("确定永久删除所选卡片？") + " (" + items.length + ")\n" +
+    tr("卡片中的趋势、填写内容和操作记录将一并删除。会话、设备和设备历史数据会保留。"))) return;
+  void manageCards(items);
+};
+function syncCardView() {
+  const visible = cardPanel.open && !$("#panel-device").hidden && elms.settingsDialog.open && !elms.tokenGate.open;
+  if (visible === cardVisible) return;
+  cardVisible = visible; ++cardRevision;
+  cardList.replaceChildren(); uiText($("#card-usage"),""); uiText($("#card-cleanup-status"),""); syncCardSelection();
+  if (visible) void manageCards();
+}
 const keyPanel = $("#third-party-keys"), keyList = $("#api-key-list"), keyValue = $("#api-key-value");
 let keyRevision = 0, keyBusy = false, keysVisible = false;
 function keyViewOpen() {
@@ -1052,8 +1136,8 @@ function syncKeyView() {
   hideIssuedKey(); keyList.replaceChildren(); keyMessage(""); $("#api-key-name").value = "";
   if (visible) void readKeys();
 }
-const keyObserver = new MutationObserver(syncKeyView);
-for (const node of [keyPanel,elms.settingsDialog,elms.tokenGate,$("#panel-device")])
+const keyObserver = new MutationObserver(() => {syncKeyView(); syncCardView();});
+for (const node of [keyPanel,cardPanel,elms.settingsDialog,elms.tokenGate,$("#panel-device")])
   keyObserver.observe(node,{attributes:true,attributeFilter:["open","hidden"]});
 $("#api-key-form").onsubmit = event => {
   event.preventDefault();

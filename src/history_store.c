@@ -606,18 +606,28 @@ static void idx_path(const char *path, char *out, size_t cap)
 static int load_index(hs_store *s, int tier, seg *g, const char *ipath, uint64_t data_size)
 {
     uint8_t *b; size_t n;
-    if (read_file(ipath, &b, &n, FILE_MAX)) return -1;
+    int r = read_file(ipath, &b, &n, FILE_MAX);
+    if (r) return r;
     int bad = n < IDX_HDR || get32(b) != MAG_IDX || get16(b + 4) != FORMAT || get16(b + 6) != IDX_HDR ||
               get32(b + 44) != crc(b, 44) || get64(b + 16) != data_size;
     uint32_t count = bad ? 0 : get32(b + 8);
-    if (!bad && (n != IDX_HDR + (size_t)count * IDX_ENT || get32(b + 40) != crc(b + IDX_HDR, (size_t)count * IDX_ENT))) bad = 1;
+    if (!bad && (n != IDX_HDR + (uint64_t)count * IDX_ENT || get32(b + 40) != crc(b + IDX_HDR, n - IDX_HDR))) bad = 1;
+    /* A sealed segment never grows. Reserve exactly the validated entry count. */
+    if (!bad && count) {
+        g->ents = malloc((size_t)count * sizeof(*g->ents));
+        if (!g->ents) { free(b); return HS_ENOMEM; }
+        g->cap = count;
+    }
     for (uint32_t i = 0; !bad && i < count; i++) {
         struct ent e; ent_get(b + IDX_HDR + (size_t)i * IDX_ENT, &e);
-        if (e.off < SEG_HDR || e.off + e.len > data_size || seg_add_ent(g, &e)) bad = 1;
-        else note_ent(s, tier, &e);
+        if (e.off < SEG_HDR || e.off > data_size || e.len > data_size - e.off || seg_add_ent(g, &e)) bad = 1;
     }
     free(b);
-    if (bad) { g->n = 0; return -1; }
+    if (bad) {
+        free(g->ents); g->ents = NULL; g->n = g->cap = 0;
+        return HS_ECORRUPT;
+    }
+    for (size_t i = 0; i < g->n; i++) note_ent(s, tier, &g->ents[i]);
     g->sealed = 1; g->idx_size = n;
     return 0;
 }
@@ -659,7 +669,11 @@ static int load_segment(hs_store *s, size_t di, int tier, const char *path, int6
     g->size = file_size(path); g->min_ms = g->max_ms = win * DAY_MS;
     char ipath[PATH_CAP]; idx_path(path, ipath, sizeof(ipath));
     int r;
-    if (access(ipath, F_OK) == 0 && load_index(s, tier, g, ipath, g->size)) { unlink(ipath); fsync_parent(ipath); }
+    if (access(ipath, F_OK) == 0) {
+        r = load_index(s, tier, g, ipath, g->size);
+        if (r == HS_ENOMEM) return r;  /* low memory does not invalidate the on-disk index */
+        if (r) { unlink(ipath); fsync_parent(ipath); }
+    }
     if (!g->sealed) {
         if (g->size < SEG_HDR) { s->quarantined += g->size; char bad[PATH_CAP + 8]; pathf(bad, sizeof(bad), "%s.bad", path); rename(path, bad); return HS_OK; }
         if ((r = scan_active(s, di, tier, g))) { free(g->ents); return r; }
@@ -749,6 +763,10 @@ static int seal_seg(hs_store *s, size_t di, int tier, size_t k)
     int bad = atomic_write(ipath, b, len); free(b);
     if (bad) return fail(s, HS_EIO, "write %s: %s", ipath, strerror(errno));
     g->sealed = 1; g->dirty = 0; g->idx_size = len; s->tier_bytes[tier] += len;
+    if (g->n && g->n < g->cap) {
+        struct ent *p = realloc(g->ents, g->n * sizeof(*p));
+        if (p) { g->ents = p; g->cap = g->n; }
+    }
     return HS_OK;
 }
 static int active_seg(hs_store *s, size_t di, int tier, int64_t win, size_t need, size_t *out)

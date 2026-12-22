@@ -22,6 +22,66 @@ async function open(h){h.t.selectThread('a');await settle();const sheet=h.$('lin
 const find=(h,text)=>[...h.w.document.querySelectorAll('.gc-card button')].find(b=>b.textContent===text||b.getAttribute('aria-label')===text);
 const tests=[];function test(name,fn){tests.push([name,fn]);}
 
+async function cleanupPanel(h,state){
+  const previous=state.handler;
+  state.handler=req=>{
+    if(req.action==='card.manage')return response({limit:64,cards:state.cards.map(c=>({
+      id:c.id,threadId:c.threadId,title:c.spec.title,createdAt:1700000000,
+      revision:c.revision,stateVersion:0,receipts:0,busy:false
+    }))});
+    if(req.action==='card.remove'){
+      state.cards=state.cards.filter(c=>!req.cards.some(r=>r.id===c.id));
+      h.emit('cards_changed',{});
+      return response({cards:[],limit:64,syncPending:true});
+    }
+    return previous?.(req);
+  };
+  h.$('#btn-settings').click();await settle();h.$('#tab-device').click();await settle();
+  h.$('#conversation-card-settings').open=true;await settle();
+  return h.$('#card-inventory input');
+}
+function staticCard(){
+  const card=fixture([]);card.points=[];card.spec.blocks=[{type:'text',id:'note',text:'obsolete'}];return card;
+}
+test('deletion invalidates earlier card and history replies and shows a directory sync warning',async()=>{
+  const h=await harness();try{
+    const card=staticCard(),state=backend(h,[card]),list=deferred(),history=deferred();
+    let reads=0;
+    state.handler=req=>req.action==='card.list'&&++reads===1?list.promise:null;
+    await open(h);
+    const row=await cleanupPanel(h,state);
+    h.routes.set('GET /api/threads/a/items',()=>history.promise);
+    const loading=h.t.loadHistory(h.t.getView('a'));
+    h.emit('cards_changed',{});await settle();assert.equal(reads,1);
+    h.w.confirm=()=>true;row.click();h.$('#card-remove').click();await settle();
+    assert.equal(state.cards.length,0);assert.match(h.$('#card-cleanup-status').textContent,/同步/);
+    history.resolve(response({items:[],cards:[card]}));await loading;await settle();
+    assert.equal(h.t.getView('a').cards.length,0);
+    list.resolve(response({cards:[card]}));await settle();
+    assert.equal(reads,2);assert.equal(h.t.getView('a').cards.length,0);assert.equal(h.$('.gc-card'),null);
+  }finally{h.close();}
+});
+test('a cached inactive conversation refreshes once on return after another client removes a static card',async()=>{
+  const h=await harness();try{
+    const state=backend(h,[staticCard()]);await open(h);
+    h.t.selectThread('b');await settle();state.cards=[];h.emit('cards_changed',{});await settle();
+    h.t.selectThread('a');await settle();assert.equal(h.$('.gc-card'),null);
+    assert.equal(state.actions.filter(r=>r.action==='card.list'&&r.threadId==='a').length,1);
+  }finally{h.close();}
+});
+test('cancelling review protects edited values only and never executes a write',async()=>{
+  for(const edit of [false,true]){
+    const h=await harness();try{
+      const state=backend(h,[fixture(['write'])]);await open(h);
+      if(edit){const input=h.$('.gc-field input');input.value='34';input.dispatchEvent(new h.w.Event('input'));}
+      find(h,'核对写入').click();await settle();find(h,'取消核对').click();await settle();
+      assert.equal(state.actions.find(r=>r.action==='card.cancel_review').nonce,'private-review');
+      assert.equal(state.actions.some(r=>r.action==='card.execute'),false);
+      assert.equal((await cleanupPanel(h,state)).disabled,edit);
+    }finally{h.close();}
+  }
+});
+
 test('history renders real readings, segmented numeric SVG trends and inert text with one shared style module',async()=>{
   const h=await harness();try{
     const card=fixture();card.spec.title='<script>bad()</script>';card.spec.blocks.push({id:'text',type:'text',text:'<img src=x onerror=bad()>'},{id:'table',type:'table',columns:['Target','Value'],rows:[['<script>x</script>',17]]});
@@ -154,6 +214,11 @@ test('service block mounts the original compact source/mapping confirmation once
     f.task.setup={...f.task.setup,name:'Updated service',revision:'new-service-revision'};
     h.t.selectThread('a');await settle();await new Promise(resolve=>setTimeout(resolve,500));await settle();
     assert.equal(h.$('.gc-service .pl-task-card-title').textContent,'Updated service','cached nested service cards resume after visiting another page');
+    h.$('.gc-service .pl-task-connection').open=true;await settle();
+    const name=h.$('.gc-service form input[type="text"]');name.value='Unsaved service';
+    name.dispatchEvent(new h.w.Event('input',{bubbles:true}));
+    assert.ok((await cleanupPanel(h,state)).disabled);
+    assert.equal(h.$('#card-remove').disabled,true);
   }finally{h.close();}
 });
 test('malformed or unknown card components fail visibly without executing model HTML or arbitrary actions',async()=>{

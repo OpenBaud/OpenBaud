@@ -1,6 +1,7 @@
 /* Physical COM labels come from SCADA's selected board, never tty enumeration. */
 #include "serial_ports.h"
 #include <ctype.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/file.h>
@@ -149,7 +150,7 @@ void serial_ports_init(void)
         if (!name || strncmp(name, "COM", 3))
             continue;
         if (strlen(name) >= sizeof(ports[0].name) || name[3] < '1' || name[3] > '9' ||
-            !digits(name + 3) || strlen(name + 3) > 3 || atoi(name + 3) > 256 ||
+            !digits(name + 3) || strlen(name + 3) > 3 || atoi(name + 3) > SERIAL_COM_MAX ||
             !cJSON_IsString(entry) || strlen(entry->valuestring) >= sizeof(ports[0].path) ||
             !device_path(entry->valuestring) || count == SERIAL_PORT_MAX)
             goto invalid;
@@ -171,7 +172,99 @@ done:
     free(bytes);
     free(model);
 }
+void serial_ports_init_once(void)
+{
+    /* Settings and the plugin runtime can start independently. */
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, serial_ports_init);
+}
 const char *serial_ports_status(void) { return status; }
+
+static struct dirent *owner_entry(DIR *dir, int *incomplete)
+{
+    errno = 0;
+    struct dirent *entry = readdir(dir);
+    if (!entry && errno && errno != ENOENT && errno != ESRCH) *incomplete = 1;
+    return entry;
+}
+
+/* A NULL slot is a candidate. A resolved port never needs another lookup.
+ * Compare device numbers so a second node for the same tty also counts. */
+static void scan_owners(const struct stat *nodes, int nports, const char **states, int skip)
+{
+    int left = 0;
+    for (int i = 0; i < nports; i++) left += !states[i];
+    if (!left) return;
+
+    DIR *proc = opendir("/proc");
+    int incomplete = !proc;
+    long long deadline = gw_now_ms() + 500;
+    struct dirent *pid;
+    while (proc && left && (pid = owner_entry(proc, &incomplete))) {
+        if (!digits(pid->d_name)) continue;
+        if (gw_now_ms() >= deadline) { incomplete = 1; break; }
+        char dir[64];
+        snprintf(dir, sizeof(dir), "/proc/%.16s/fd", pid->d_name);
+        DIR *fds = opendir(dir);
+        if (!fds) {
+            if (errno != ENOENT && errno != ESRCH) incomplete = 1;
+            continue;
+        }
+        int self = atoi(pid->d_name) == getpid();
+        struct dirent *file;
+        while (left && (file = owner_entry(fds, &incomplete))) {
+            if (*file->d_name == '.' || (self && skip >= 0 && atoi(file->d_name) == skip)) continue;
+            if (gw_now_ms() >= deadline) { incomplete = 1; break; }
+            struct stat fd;
+            if (fstatat(dirfd(fds), file->d_name, &fd, 0)) {
+                if (errno != ENOENT && errno != ESRCH) incomplete = 1;
+                continue;
+            }
+            if (!S_ISCHR(fd.st_mode)) continue;
+            for (int i = 0; i < nports; i++) {
+                if (states[i] || nodes[i].st_rdev != fd.st_rdev) continue;
+                states[i] = "busy";
+                left--;
+            }
+        }
+        closedir(fds);
+    }
+    if (proc) closedir(proc);
+    if (incomplete)
+        for (int i = 0; i < nports; i++)
+            if (!states[i]) states[i] = "owner_unknown";
+}
+
+const char *serial_port_conflict(const struct stat *node, int skip)
+{
+    const char *state = NULL;
+    scan_owners(node, 1, &state, skip);
+    return state;
+}
+
+cJSON *serial_ports_inspect(void)
+{
+    cJSON *rows = cJSON_CreateArray();
+    struct stat nodes[SERIAL_PORT_MAX];
+    const char *states[SERIAL_PORT_MAX] = {0};
+    for (int i = 0; i < count; i++) {
+        const char *path = ports[i].path;
+        if (lstat(path, &nodes[i]))
+            states[i] = errno == ENOENT ? "missing" : "unreadable";
+        else if (!S_ISCHR(nodes[i].st_mode))
+            states[i] = "invalid";
+        else if (!listed(path) || access(path, R_OK | W_OK))
+            states[i] = "denied";
+    }
+    scan_owners(nodes, count, states, -1);
+    for (int i = 0; i < count; i++) {
+        cJSON *row = cJSON_CreateObject();
+        cJSON_AddStringToObject(row, "name", ports[i].name);
+        cJSON_AddStringToObject(row, "state", states[i] ? states[i] : "detected");
+        cJSON_AddItemToArray(rows, row);
+    }
+    return rows;
+}
 const char *serial_ports_resolve(const char *port)
 {
     for (int i = 0; i < count; i++)

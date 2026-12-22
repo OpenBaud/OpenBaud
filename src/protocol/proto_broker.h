@@ -47,6 +47,9 @@ void pc_broker_closed(pc_broker *,uint64_t connection);
  * After blocked_timeout the publisher disconnects; QoS2 state is preserved
  * in persistent sessions. Administrators must free exhausted offline queues. */
 int pc_broker_step(pc_broker *,uint64_t now_ms,unsigned packet_budget);
+/* Continue without sleeping until one rotation has made no progress.
+ * Partial input and blocked or unacknowledged deliveries do not keep it set. */
+int pc_broker_has_work(const pc_broker *);
 pc_broker_stats pc_broker_snapshot(const pc_broker *);
 /* Administrative session removal, including its offline messages. */
 int pc_broker_forget(pc_broker *,pc_span client);

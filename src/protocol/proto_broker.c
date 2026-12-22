@@ -34,6 +34,7 @@ struct pc_broker {
     peer **peers;session **sessions,**session_hash;topic_node **nodes;
     message **retained,**wills;topic_node root;
     unsigned buckets,session_buckets,cursor,will_count,will_cursor;uint64_t now;
+    unsigned scan_left;  /* slots left to visit since the last input or progress */
     unsigned *targets;uint8_t *target_qos;size_t target_count;
 };
 static void *allocate(pc_broker *b,size_t n)
@@ -495,7 +496,10 @@ int pc_broker_input(pc_broker *b,uint64_t id,pc_span input)
 {
     peer *c=b?lookup(b,id):NULL;if(!c||c->closing||(!input.data&&input.size)||input.size>INPUT_MAX-c->rx_size) return 0;
     if(!room(b,&c->rx,&c->rx_capacity,c->rx_size+input.size)) return 0;
-    if(input.size) memcpy(c->rx+c->rx_size,input.data,input.size);
+    if(input.size) {
+        memcpy(c->rx+c->rx_size,input.data,input.size);
+        b->scan_left=b->cfg.connections;
+    }
     c->rx_size+=input.size;return 1;
 }
 int pc_broker_pause_read(pc_broker *b,uint64_t id)
@@ -516,12 +520,14 @@ void pc_broker_closed(pc_broker *b,uint64_t id)
     peer *c=b?lookup(b,id):NULL;
     /* Drain already authenticated plaintext before deciding whether a Will
      * applies. In particular DISCONNECT and TCP EOF may arrive in one poll. */
-    if(c) c->transport_closed=1;
+    if(c) { c->transport_closed=1;b->scan_left=b->cfg.connections; }
 }
 int pc_broker_step(pc_broker *b,uint64_t now,unsigned budget)
 {
     if(!b||!budget||budget>1024||now<b->now) return -1;
-    b->now=now;unsigned processed=0,checked=0,visited=0,delivery_budget=64;size_t byte_budget=262144;
+    enum { DELIVERIES=64, BYTES=262144 };
+    b->now=now;unsigned processed=0,checked=0,visited=0,delivery_budget=DELIVERIES;size_t byte_budget=BYTES;
+    uint64_t published=b->stats.published;int replay_advanced=0;
     /* Rotate packet service; high fanout never creates threads per client. */
     while(checked<b->cfg.connections&&visited<budget&&delivery_budget&&byte_budget) {
         unsigned slot=b->cursor++;if(b->cursor==b->cfg.connections) b->cursor=0;checked++;peer *c=b->peers[slot];if(!c) continue;
@@ -535,7 +541,9 @@ int pc_broker_step(pc_broker *b,uint64_t now,unsigned budget)
            (c->session&&c->keepalive&&now-c->last_packet>=(uint64_t)c->keepalive*1500)||
            (c->blocked&&now-c->blocked>=b->cfg.blocked_timeout_ms)) { drop(b,c,0,1);continue; }
         if(flush(b,c,&byte_budget)<0||outgoing(b,c,&delivery_budget)<0) { drop(b,c,0,1);continue; }
-        replay(b,c);int result=packet(b,c);
+        unsigned previous=c->replay;
+        replay(b,c);replay_advanced|=previous!=c->replay;
+        int result=packet(b,c);
         if(result<0) { drop(b,c,0,1);continue; }processed+=(unsigned)(result>0);
         if(flush(b,c,&byte_budget)<0) { drop(b,c,0,1);continue; }
         if(c->closing&&c->tx_size==c->tx_offset) drop(b,c,1,1);
@@ -545,8 +553,14 @@ int pc_broker_step(pc_broker *b,uint64_t now,unsigned budget)
         unsigned i=b->will_cursor++;
         if(publish(b,b->wills[i])==1) { message_free(b,b->wills[i]);b->wills[i]=b->wills[--b->will_count]; }
     }
+    /* A publish can queue work for an earlier slot. Scan one full rotation
+     * after progress, even when a single step cannot visit all peers. */
+    if(processed||replay_advanced||published!=b->stats.published||delivery_budget<DELIVERIES||byte_budget<BYTES)
+        b->scan_left=b->cfg.connections;
+    else b->scan_left=b->scan_left>checked?b->scan_left-checked:0;
     return (int)processed;
 }
+int pc_broker_has_work(const pc_broker *b) { return b&&b->scan_left!=0; }
 pc_broker_stats pc_broker_snapshot(const pc_broker *b) { return b?b->stats:(pc_broker_stats){0}; }
 int pc_broker_forget(pc_broker *b,pc_span name)
 {

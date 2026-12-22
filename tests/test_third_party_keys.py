@@ -70,6 +70,9 @@ def run():
             key = first["token"]
             assert request("/api/history/status",key)[0] == 200
             assert request("/api/status",key)[0] == 403
+            assert request("/api/settings/hardware",key)[0] == 403
+            assert request("/api/settings/hardware/serial",key,{"port":"COM1"})[0] == 403
+            assert request("/api/settings/hardware/do",key,{"port":"DO1","expected":False})[0] == 403
             assert request(ROUTE,key)[0] == 403
             assert request(ROUTE+"/create",key,{"name":"nested"})[0] == 403
             assert request(ROUTE+"/revoke",key,{"id":second["id"]})[0] == 403

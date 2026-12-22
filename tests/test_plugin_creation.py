@@ -6,6 +6,7 @@ Values and write acknowledgements are checked; a running flag is insufficient.
 """
 import argparse,base64,contextlib,json,os,pty,select,signal,socket,struct
 import subprocess,tempfile,threading,time,urllib.error,urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from test_plugin_modbus_server import Client as ModbusClient,mapping,config as server_config
 from test_plugin_rtu_slave import Bus,crc,frame
@@ -129,7 +130,7 @@ class Api:
             if predicate(last):return last
             time.sleep(.025)
         raise AssertionError(('no expected runtime data',i['id'],last))
-    def trial(self,draft,config,expected_value=None,expected_phase='trial_success'):
+    def trial(self,draft,config,expected_value=None,expected_phase='trial_success',expected_error=None):
         started=self.action('native.trial',definition=draft,config=config)
         end=time.monotonic()+20
         while time.monotonic()<end:
@@ -137,6 +138,7 @@ class Api:
             if state['phase']!='running':break
             time.sleep(.025)
         assert state['phase']==expected_phase,state
+        if expected_error is not None:assert state['error']==expected_error,state
         if expected_value is not None:assert state['data']['channels'][0]['value']==expected_value,state
         self.action('native.trial.stop',id=started['id'])
         return state['data']
@@ -187,6 +189,38 @@ def check_local_io(api,home):
                    [{'key':'DO3','value':1}],[{'key':'DO1'}],[{'key':'DO1','value':1},{'key':'DI1','value':0}]]:
         write(values,400)
     assert before==stamps()
+    # A live local-io writer must not take over a temporary Settings pulse.
+    def pulse():
+        req=urllib.request.Request('http://127.0.0.1:%d/api/settings/hardware/do'%api.port,
+            data=b'{"port":"DO1","expected":false}',
+            headers={'Content-Type':'application/json','X-GW-Setup':'1','X-GW-Token':api.env['GW_TOKEN']})
+        with urllib.request.urlopen(req,timeout=5) as r:return json.load(r)
+    with ThreadPoolExecutor(1) as pool:
+        job=pool.submit(pulse)
+        during=api.wait(device,lambda d:d['channels'][2].get('checking'),timeout=1.5)
+        assert during['ok'] and during['channels'][2]['value'] is None and during['channels'][2]['quality']=='uncertain'
+        trial=api.trial(draft,cfg,expected_phase='failed',expected_error='正在点检，请稍后试读')
+        assert not trial['ok'] and trial['channels'][2]['checking']
+        assert all(during['channels'][k]['quality']=='good' for k in (0,1,3))
+        write([{'key':'DO1','value':0}],409)
+        assert outputs[0].read_text().strip()=='1'
+        assert job.result()['status']=='ok' and outputs[0].read_text().strip()=='0'
+        api.wait(device,lambda d:d['channels'][2]['value'] is False and d['channels'][2]['quality']=='good')
+        assert stamps()[1]==before[1]
+        # Simulate a readable pin that is still high after the attempted restore.
+        job=pool.submit(pulse)
+        api.wait(device,lambda d:d['channels'][2].get('checking'),timeout=1.5)
+        replacement=home/'stuck'
+        replacement.write_text('1\n')
+        replacement.replace(outputs[0])
+        assert job.result()['status']=='restore_failed'
+        after=api.wait(device,lambda d:d['channels'][2].get('restoreFailed'))
+        assert not after['ok'] and all(after['channels'][i]['quality']=='good' for i in (0,1,3))
+        trial=api.trial(draft,cfg,expected_phase='failed',expected_error='输出恢复未确认')
+        assert trial['channels'][2]['restoreFailed'] and trial['channels'][2]['value'] is None
+        outputs[0].write_text('0\n')
+        assert api.trial(draft,cfg)['ok']
+    print('PASS local I/O protects the selected DO and distinguishes active checks from unconfirmed restore')
     for index,key,value in [(0,'DO1',1),(1,'DO2',0),(0,'DO1',0)]:
         receipt=write([{'key':key,'value':value}])
         assert receipt['delivery']=='output_verified' and int(receipt['value'])==value

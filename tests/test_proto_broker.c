@@ -20,8 +20,41 @@ static void feed(pc_broker *b,uint64_t id,const uint8_t *p,size_t n,uint64_t now
 {
     if(pc_broker_input(b,id,(pc_span){p,n})) assert(pc_broker_step(b,now,64)>=0);
 }
+static void scheduling(void)
+{
+    owner o={0};pc_broker_config c=config(&o);c.retained=24;
+    pc_broker *b=pc_broker_new(&c);uint64_t id=65537;
+    assert(b&&!pc_broker_has_work(b)&&pc_broker_open(b,id,1000));
+    feed(b,id,connect_clean,sizeof(connect_clean),1000);
+    /* Only the last retained topic matches, beyond two replay batches. */
+    for(unsigned i=0;i<17;i++) {
+        uint8_t pub[]={0x31,6,0,3,i==16?'a':'b','/',(uint8_t)('A'+i),'v'};
+        feed(b,id,pub,sizeof(pub),1001+i);
+    }
+    feed(b,id,subscribe,sizeof(subscribe),1020);
+    for(unsigned i=0;i<8&&pc_broker_has_work(b);i++) assert(pc_broker_step(b,1021+i,64)==0);
+    assert(o.publications[0]==1&&!pc_broker_has_work(b));
+    /* Neither a partial frame nor a full transport can advance on its own. */
+    const uint8_t ping[]={0xc0,0};
+    feed(b,id,ping,1,1030);assert(!pc_broker_has_work(b));
+    o.full=1;feed(b,id,ping+1,1,1031);
+    assert(pc_broker_step(b,1032,64)==0&&!pc_broker_has_work(b));
+    o.full=0;assert(pc_broker_step(b,1033,64)==0);
+    assert(pc_broker_step(b,1034,64)==0&&!pc_broker_has_work(b));
+    pc_broker_free(b);
+
+    /* A one-peer budget must reach the second socket before going idle. */
+    b=pc_broker_new(&c);assert(b&&pc_broker_open(b,id,1000)&&pc_broker_open(b,id+1,1000));
+    assert(pc_broker_input(b,id+1,(pc_span){connect_clean,sizeof(connect_clean)}));
+    assert(pc_broker_step(b,1001,1)==0&&pc_broker_has_work(b));
+    assert(pc_broker_step(b,1002,1)==1);
+    for(unsigned i=0;i<4&&pc_broker_has_work(b);i++) assert(pc_broker_step(b,1003+i,1)==0);
+    assert(!pc_broker_has_work(b));pc_broker_free(b);
+    puts("PASS bounded follow-up for replay and rotating peers, idle on incomplete or blocked I/O");
+}
 int main(void)
 {
+    scheduling();
     owner o={0};pc_broker_config c=config(&o);pc_broker *b=pc_broker_new(&c);assert(b);size_t baseline=pc_broker_snapshot(b).memory_bytes;
     uint64_t id=UINT64_C(65537);assert(!pc_broker_open(b,1,1000));assert(pc_broker_open(b,id,1000));assert(!pc_broker_open(b,id+65536,1000));
     feed(b,id,connect_clean,sizeof(connect_clean),1000);feed(b,id,subscribe,sizeof(subscribe),1001);feed(b,id,publish2,sizeof(publish2),1002);
@@ -79,5 +112,5 @@ int main(void)
     }
     for(unsigned i=0;i<127;i++) assert(o.publications[i]);
     pc_broker_free(b);puts("PASS sustained fanout rotates past exhausted output budgets without starving later peers");
-    puts("{\"ok\":true,\"groups\":5}");return 0;
+    puts("{\"ok\":true,\"groups\":6}");return 0;
 }

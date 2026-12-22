@@ -14,6 +14,7 @@ HISTORY_SRC = src/history.c src/history_store.c
 
 SRC = src/main.c src/gw.c src/codex_conn.c src/settings.c src/permissions.c src/recovery.c src/platform_setup.c src/installer.c src/net_setup.c src/httpd.c src/api_keys.c src/disk.c src/uploads.c src/telemetry.c src/modem.c src/netman.c src/led.c src/device.c src/managers.c src/rndis.c src/wan.c src/web_assets.c vendor/cJSON.c vendor/tomlc17/tomlc17.c
 PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/protocol/proto_dlt645.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
+PLUGIN_SRC += src/board_io.c src/serial_probe.c
 SRC += $(PLUGIN_SRC)
 SRC += $(PROTOCOL_SRC)
 SRC += $(MODBUS_SRC)
@@ -25,6 +26,7 @@ SRC += src/buttons.c
 
 PLUGIN_OBJ = $(PLUGIN_SRC:.c=.o) $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o)
 NATIVE_OBJ = src/plugin_ua.o $(UA_SRC:.c=.o) src/plugin_native.o src/protocol/proto_dlt645.o src/plugin_mc.o src/protocol/proto_mc.o src/plugin_s7.o src/protocol/proto_s7.o src/plugin_mqtt.o src/plugin_spool.o src/dialin.o src/plugin_broker.o src/plugin_modbus_server.o src/modbus_listener.o src/modbus_rtu.o src/tls_listener.o src/protocol/proto_broker.o src/plugin_work.o $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o) $(HISTORY_SRC:.c=.o)
+NATIVE_OBJ += src/board_io.o src/device.o
 WAMR = .build/wamr/libgateway_wamr.a
 LDLIBS := $(WAMR) $(LDLIBS) -ldl
 OBJ = $(SRC:.c=.o)
@@ -137,6 +139,7 @@ test: gw-agent tests/test_codex tests/test_permissions tests/httpd_fixture tests
 	./tests/test_power
 	./tests/test_led
 	python3 tests/test_http.py
+	python3 tests/test_hardware.py
 	python3 tests/test_third_party_keys.py
 	python3 tests/test_plugin_thread.py
 	python3 tests/test_plugin_conversations.py
@@ -177,7 +180,7 @@ tests/plugin_%.wasm: tests/plugin_%.c sdk/gw_plugin.h
 	clang --target=wasm32 -fuse-ld=/usr/bin/wasm-ld-10 -nostdlib -ffreestanding -O2 -Isdk -Wl,--no-entry -Wl,--allow-undefined -Wl,--initial-memory=131072 -Wl,--max-memory=524288 -Wl,-z,stack-size=32768 $< -o $@
 
 tests/test_serial_ports: tests/test_serial_ports.c src/serial_ports.o src/gw.o vendor/cJSON.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ $^
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=opendir -o $@ $^
 
 test-plugins: gw-agent tests/httpd_fixture tests/test_serial_ports tests/test_proto_dlt645 tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/plugin_echo.wasm tests/plugin_trap.wasm tests/plugin_oob.wasm tests/plugin_constructor.wasm
 	./tests/test_serial_ports

@@ -635,6 +635,371 @@ test("resume failure preserves attachments and history across navigation; retry 
     assert.equal(h.t.store.files.has("a"), false);
   } finally { h.close(); }
 });
+test("manual card cleanup loads only on demand, preserves threads and requires confirmation", async () => {
+  const h=await harness({mobile:true});
+  try {
+    const first={id:"one",threadId:"a",revision:2,stateVersion:3,receipts:1,title:"<b>Meter</b>",createdAt:1700000000,busy:false};
+    const busy={...first,id:"two",threadId:"b",title:"Pump",busy:true};
+    let calls=[], allow=false, fail=true;
+    h.routes.set("POST /api/plugins",opts=>{
+      const body=JSON.parse(opts.body); calls.push(body);
+      assert.equal(opts.headers["X-GW-Setup"],"1");
+      if(body.action==="card.manage")return response({cards:[first,busy],limit:64});
+      assert.deepEqual(body,{action:"card.remove",confirm:true,cards:[{id:"one",threadId:"a",revision:2,stateVersion:3,receipts:1}]});
+      return fail ? response({error:"卡片已变化，请刷新列表后重新选择"},409) : response({cards:[busy],limit:64});
+    });
+    h.$("#btn-settings").click();await settle();
+    h.$("#tab-device").click();await settle();
+    assert.equal(calls.length,0);
+    h.$("#conversation-card-settings").open=true;await settle();
+    assert.equal(calls.length,1);
+    assert.match(h.$("#card-usage").textContent,/2 \/ 64/);
+    const panel=h.$("#card-inventory"), remove=h.$("#card-remove");
+    assert.equal(panel.querySelector("b"),null); assert.match(panel.textContent,/<b>Meter<\/b>/);
+    assert.ok(remove.disabled && panel.querySelectorAll("input")[1].disabled);
+    h.w.confirm=msg=>{assert.match(msg,/永久删除.*\(1\)/);return allow;};
+    panel.querySelector("input").click();assert.equal(remove.disabled,false);
+    remove.click();await settle();assert.equal(calls.length,1);
+    allow=true;remove.click();await settle();
+    assert.equal(calls.length,2);assert.equal(panel.children.length,2);
+    assert.match(h.$("#card-cleanup-status").textContent,/卡片已变化/);
+    fail=false;remove.click();await settle();
+    assert.equal(calls.length,3);assert.equal(panel.children.length,1);
+    assert.ok(remove.disabled && panel.textContent.includes("Pump"));
+    assert.match(h.$("#card-usage").textContent,/1 \/ 64/);
+    h.$("#conversation-card-settings").open=false;await settle();
+    assert.equal(panel.children.length,0);
+    assert.equal(h.calls.some(c=>c.key.includes("/delete")),false);
+  } finally {h.close();}
+});
+test("hardware checks read the board on demand, without a catalog or a write", async () => {
+  const h = await harness({mobile:true});
+  try {
+    const route = "GET /api/settings/hardware";
+    const first = {
+      sampledAtMs:1700000000000, serialMappingStatus:"ready",
+      serial:[{name:"COM1",state:"busy"},{name:"COM2",state:"detected"},{name:"COM3",state:"missing"}],
+      digital:[{name:"DI1",direction:"input",level:false},{name:"DI2",direction:"input",level:null},
+        {name:"DO1",direction:"output",level:true},{name:"DO2",direction:"output",level:false}],
+    };
+    h.routes.set(route, () => response(first));
+    h.$("#btn-settings").click(); await settle();
+    assert.equal(h.calls.filter(c => c.key === route).length,0);
+    const start = h.calls.length;
+    h.$("#tab-hardware").click(); await settle();
+    assert.equal(h.$("#panel-hardware").hidden,false);
+    assert.equal(h.$("#hardware-results").hidden,false);
+    assert.match(h.$("#hardware-serial").textContent,/COM1使用中.*COM2已识别.*COM3未检测到/);
+    assert.match(h.$("#hardware-di").textContent,/DI1低电平（0）DI2无法读取/);
+    assert.match(h.$("#hardware-do").textContent,/DO1高电平（1）点检DO2低电平（0）点检/);
+    assert.equal(h.$("#hardware-results").querySelectorAll(".setting-row").length,7);
+    assert.equal(h.$("#hardware-di").querySelector("button"),null);
+    assert.equal(h.$("#hardware-do").querySelectorAll("button").length,2);
+    const ports = [...h.$("#hardware-serial").querySelectorAll("button")];
+    assert.deepEqual(ports.map(p=>p.disabled),[true,false,true]);
+    const pending = deferred(), check = h.$("#btn-hardware-check");
+    h.routes.set(route, () => pending.promise);
+    check.click(); check.click(); await settle();
+    assert(check.disabled);
+    assert.deepEqual(h.calls.slice(start).map(c => c.key),[route,route]);
+    pending.resolve(response({...first, sampledAtMs:first.sampledAtMs+5000,
+      digital:first.digital.map(d => d.name==="DI1" ? {...d,level:true} : d)}));
+    await settle();
+    assert(!check.disabled);
+    assert.match(h.$("#hardware-di").textContent,/DI1高电平/);
+    await h.t.setLanguage("en");
+    assert.match(h.$("#hardware-status").textContent,/Last read/);
+    assert.match(h.$("#hardware-serial").textContent,/In use.*Detected.*Not detected/);
+    assert.match(h.$("#hardware-di").textContent,/High.*Unreadable/);
+    h.routes.set(route, () => response({},503));
+    check.click(); await settle();
+    assert(h.$("#hardware-results").hidden);
+    assert.match(h.$("#hardware-status").textContent,/Could not read/);
+    h.routes.set(route, () => response({...first,serial:[],digital:[],serialMappingStatus:"invalid"}));
+    check.click(); await settle();
+    assert.equal(h.$("#hardware-results").hidden,false);
+    assert.match(h.$("#hardware-serial-note").textContent,/Invalid serial/);
+    assert(h.$("#hardware-digital").hidden);
+    assert.equal(h.$("#hardware-digital-note").hidden,false);
+    assert.equal(h.$("#hardware-do").textContent,"");
+  } finally { h.close(); }
+});
+test("DO check confirms a single two-second pulse and only claims restoration on matching readback", async () => {
+  const h = await harness();
+  try {
+    const route = "POST /api/settings/hardware/do", refresh = h.$("#btn-hardware-check");
+    const sent = () => h.calls.filter(c => c.key === route);
+    const buttons = () => h.$("#hardware-do").querySelectorAll("button");
+    const text = () => h.$("#hardware-do").querySelector("p").textContent;
+    const digital = [{name:"DO1",direction:"output",level:false},{name:"DO2",direction:"output",level:null}];
+    h.routes.set("GET /api/settings/hardware", () => response({sampledAtMs:1700000000000,
+      serial:[{name:"COM2",state:"detected"}],digital}));
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    const [low, unavailable] = buttons(), serial = h.$("#hardware-serial button");
+    let confirmed = false;
+    h.w.confirm = message => {
+      assert.match(message,/DO1.*低电平（0）.*高电平（1）\n.*2 秒.*恢复.*隔离/);
+      return confirmed;
+    };
+    assert(unavailable.disabled && !low.disabled);
+    low.click(); unavailable.click(); await settle();
+    assert.equal(sent().length,0);
+    confirmed = true;
+    const pending = deferred();
+    h.routes.set(route, () => pending.promise);
+    low.click(); low.click(); serial.click(); refresh.click(); await settle();
+    assert(low.disabled && serial.disabled && refresh.disabled);
+    assert.match(text(),/正在点检.*2 秒/);
+    assert.equal(sent().length,1);
+    assert.deepEqual(JSON.parse(sent()[0].opts.body),{port:"DO1",expected:false});
+    assert.equal(sent()[0].opts.headers["X-GW-Setup"],"1");
+    pending.resolve(response({port:"DO1",status:"ok",level:false,sampledAtMs:1700000002000}));
+    await settle();
+    assert.match(text(),/低电平.*回读通过，已恢复/);
+    assert(!low.disabled && !serial.disabled && !refresh.disabled && unavailable.disabled);
+    for (const [status, level, pattern] of [["changed",null,/电平已变化/],["restore_failed",null,/立即检查/],
+        ["ok",true,/结果未知/],["test_failed",false,/点检失败，已恢复/],["network",null,/立即检查/]]) {
+      refresh.click(); await settle();
+      h.routes.set(route, () => {
+        if (status==="network") throw new Error("offline");
+        return response({port:"DO1",status,level},status==="changed" ? 409 : 200);
+      });
+      buttons()[0].click(); await settle();
+      assert.match(text(),pattern);
+      assert.equal(buttons()[0].disabled,status!=="test_failed");
+    }
+    assert.equal(sent().length,6);
+    digital[0]={...digital[0],checking:true,level:null};
+    refresh.click(); await settle();
+    assert(buttons()[0].disabled);
+    assert.match(text(),/正在点检，请稍后刷新/);
+    await h.t.setLanguage("en");
+    assert.match(text(),/Test in progress/);
+    assert.equal(sent().length,6);
+  } finally { h.close(); }
+});
+test("a rejected check leaves both port types retryable, unknown serial ownership blocks transmission", async () => {
+  const h = await harness();
+  try {
+    const serial="POST /api/settings/hardware/serial", output="POST /api/settings/hardware/do";
+    const requests=()=>h.calls.filter(c=>[serial, output].includes(c.key));
+    h.routes.set("GET /api/settings/hardware",()=>response({sampledAtMs:1700000000000,
+      serial:[{name:"COM1",state:"detected"},{name:"COM2",state:"owner_unknown"}],
+      digital:[{name:"DO1",direction:"output",level:false}]}));
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    const [com,blocked,do1]=h.$("#hardware-results").querySelectorAll("button");
+    const text=button=>button.closest(".setting-row").querySelector("p").textContent;
+    h.w.confirm=()=>true;
+    assert(blocked.disabled);
+    assert.match(text(blocked),/无法确认串口占用/);
+    for (const [path,button,port] of [[output,do1,"DO1"],[serial,com,"COM1"]]) {
+      h.routes.set(path,()=>response({status:"checking"},409));
+      button.click(); await settle();
+      assert.match(text(button),/已有接口正在点检/);
+      assert(!button.disabled && blocked.disabled);
+      h.routes.set(path,()=>response({port,status:"ok",value:42,level:false}));
+      button.click(); await settle();
+      assert.match(text(button),/通过/);
+    }
+    assert.equal(requests().length,4);
+    h.routes.set(serial,()=>response({port:"COM1",status:"owner_unknown"}));
+    com.click(); await settle();
+    assert.match(text(com),/无法确认串口占用.*未发送/);
+    assert(com.disabled && blocked.disabled && !do1.disabled);
+    com.click(); blocked.click(); await settle();
+    await h.t.setLanguage("en");
+    assert.match(text(com),/Port usage unknown.*Nothing sent/);
+    assert.equal(requests().length,5);
+  } finally { h.close(); }
+});
+test("DO restoration warnings survive failed refreshes without exposing stale controls", async () => {
+  const h = await harness();
+  try {
+    const get="GET /api/settings/hardware", post="POST /api/settings/hardware/do";
+    const output=(name,level)=>({name,direction:"output",level});
+    const snapshot=digital=>response({sampledAtMs:1700000000000,serial:[],digital});
+    const refresh=async()=>{ h.$("#btn-hardware-check").click(); await settle(); };
+    const message=()=>h.$("#hardware-status").textContent;
+    h.routes.set(get,()=>snapshot([output("DO1",false),output("DO2",true)]));
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    h.w.confirm=()=>true;
+    h.routes.set(post,()=>response({port:"DO1",status:"restore_failed"}));
+    h.$("#hardware-do button").click(); await settle();
+    assert.match(h.$("#hardware-do [role=alert]").textContent,/立即检查/);
+    h.routes.set(get,()=>{throw new Error("offline");});
+    await refresh();
+    assert(h.$("#hardware-results").hidden);
+    assert.match(message(),/读取失败.*DO1.*无法确认已恢复/);
+    assert.doesNotMatch(message(),/DO2/);
+    h.routes.set(get,()=>snapshot([]));
+    await refresh();
+    assert.match(message(),/DO1.*无法确认已恢复/);
+    const first={...output("DO1",null),restoreFailed:true,original:false};
+    const second={...output("DO2",false),restoreFailed:true,original:true};
+    h.routes.set(get,()=>snapshot([first,second]));
+    await refresh();
+    assert.equal(h.$("#hardware-do").querySelectorAll("[role=alert]").length,2);
+    h.routes.set(get,()=>response({},503));
+    await refresh();
+    assert.match(message(),/DO1.*DO2.*无法确认已恢复/);
+    await h.t.setLanguage("en");
+    assert.match(message(),/DO1.*DO2.*Restoration unconfirmed/);
+    h.routes.set(get,()=>snapshot([output("DO1",false),second]));
+    await refresh();
+    h.routes.set(get,()=>response({},503));
+    await refresh();
+    assert.doesNotMatch(message(),/DO1/);
+    assert.match(message(),/DO2.*Restoration unconfirmed/);
+    h.routes.set(get,()=>snapshot([output("DO1",false),output("DO2",true)]));
+    await refresh();
+    assert(!h.$("#hardware-results").hidden && !h.$("#hardware-do button").disabled);
+    h.routes.set(get,()=>response({},503));
+    await refresh();
+    assert.doesNotMatch(message(),/DO[12]|Restoration unconfirmed/);
+    assert.equal(h.calls.filter(c=>c.key===post).length,1);
+  } finally { h.close(); }
+});
+test("DO warning survives a lost reply and a new check never hides other ports", async () => {
+  const h=await harness();
+  try {
+    const get="GET /api/settings/hardware", post="POST /api/settings/hardware/do";
+    const point={name:"DO1",direction:"output",level:false};
+    const peer={name:"DO2",direction:"output",level:true};
+    const snapshot=rows=>response({sampledAtMs:1700000000000,
+      serial:[{name:"COM2",state:"detected"}],digital:[{name:"DI1",direction:"input",level:true},...rows]});
+    const offline=()=>{throw new Error("offline");};
+    const refresh=async reply=>{h.routes.set(get,reply);h.$("#btn-hardware-check").click();await settle();};
+    const message=()=>h.$("#hardware-status").textContent;
+    const buttons=()=>h.$("#hardware-do").querySelectorAll("button");
+    h.routes.set(get,()=>snapshot([point,peer]));
+    h.routes.set(post,offline);
+    h.$("#btn-settings").click();h.$("#tab-hardware").click();await settle();
+    h.w.confirm=()=>true;
+    buttons()[0].click();await settle();
+    assert.match(h.$("#hardware-do").textContent,/点检结果未知/);
+    await refresh(offline);
+    assert.match(message(),/读取失败.*DO1.*点检结果未知/);
+    assert.doesNotMatch(message(),/DO2|无法确认已恢复/);
+    await refresh(()=>snapshot([peer]));
+    assert(!h.$("#hardware-results").hidden && !buttons()[0].disabled);
+    assert.match(message(),/DO1.*点检结果未知/);
+    assert.doesNotMatch(message(),/读取失败/);
+    await refresh(()=>snapshot([{...point,level:true,restoreFailed:true,original:false},peer]));
+    await refresh(()=>snapshot([{...point,level:null,checking:true},peer]));
+    assert(!h.$("#hardware-results").hidden);
+    assert.doesNotMatch(message(),/读取失败|无法确认已恢复/);
+    assert.match(h.$("#hardware-do").textContent,/DO1正在点检.*DO2高电平/);
+    assert(buttons()[0].disabled && !buttons()[1].disabled);
+    assert(!h.$("#hardware-serial button").disabled);
+    assert.match(h.$("#hardware-di").textContent,/DI1高电平/);
+    await refresh(()=>snapshot([point,peer]));
+    await refresh(offline);
+    assert.doesNotMatch(message(),/DO1|结果未知|无法确认已恢复/);
+    assert.equal(h.calls.filter(c=>c.key===post).length,1);
+  } finally { h.close(); }
+});
+test("DO warning clears on matching readback without another write", async () => {
+  const h = await harness();
+  try {
+    const row=()=>h.$("#hardware-do .setting-row"), button=()=>row().querySelector("button");
+    const state={name:"DO1",direction:"output",level:true,restoreFailed:true,original:false};
+    h.routes.set("GET /api/settings/hardware",()=>response({sampledAtMs:1700000000000,serial:[],digital:[state]}));
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    assert.match(row().textContent,/高电平.*恢复未确认.*低电平/);
+    assert.equal(button().textContent,"点检");
+    assert(button().disabled);
+    button().click(); await settle();
+    state.level=null;
+    h.$("#btn-hardware-check").click(); await settle();
+    assert.match(row().textContent,/无法读取.*恢复未确认.*低电平/);
+    assert(button().disabled);
+    await h.t.setLanguage("en");
+    assert.match(row().textContent,/Restoration unconfirmed/);
+    state.level=false;
+    delete state.restoreFailed;
+    delete state.original;
+    h.$("#btn-hardware-check").click(); await settle();
+    assert(!button().disabled);
+    assert.doesNotMatch(row().textContent,/Restoration unconfirmed/);
+    assert(!h.calls.some(c=>c.key.startsWith("POST /api/settings/hardware/")));
+  } finally { h.close(); }
+});
+test("RTU check pauses only the timed-out port and never schedules a retry", async () => {
+  const h = await harness();
+  try {
+    const route="POST /api/settings/hardware/serial";
+    h.routes.set("GET /api/settings/hardware", () => response({sampledAtMs:1700000000000,digital:[],
+      serial:[{name:"COM2",state:"detected"},{name:"COM3",state:"detected"}]}));
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    h.w.confirm=()=>true;
+    const [first,other]=h.$("#hardware-serial").querySelectorAll("button");
+    const sent=()=>h.calls.filter(c=>c.key===route).length;
+    const timers=[], original=h.w.setTimeout.bind(h.w);
+    h.w.setTimeout=(cb,ms,...args)=>[1000,410].includes(ms) ? timers.push([ms,cb]) : original(cb,ms,...args);
+    h.routes.set(route,()=>response({port:"COM2",status:"timeout",retryAfterMs:1000}));
+    first.click(); await settle();
+    assert(first.disabled && !other.disabled && !h.$("#btn-hardware-check").disabled);
+    first.click(); await settle(); assert.equal(sent(),1);
+    assert.equal(timers[0][0],1000);
+    const pending=deferred();
+    h.routes.set(route,()=>pending.promise);
+    other.click(); await settle();
+    timers.shift()[1]();
+    assert(first.disabled && other.disabled);
+    pending.resolve(response({port:"COM3",status:"ok",value:42})); await settle();
+    assert(!first.disabled && !other.disabled);
+    h.routes.set(route,()=>response({port:"COM2",status:"cooldown",retryAfterMs:410},409));
+    first.click(); await settle();
+    assert.match(h.$("#hardware-serial").textContent,/稍后重试.*未发送/);
+    assert(first.disabled && !other.disabled);
+    assert.equal(timers[0][0],410);
+    timers.shift()[1](); await settle();
+    assert(!first.disabled && !other.disabled);
+    assert.equal(sent(),3);
+  } finally { h.close(); }
+});
+test("RTU check requires one confirmed idle port, never retries and distinguishes failed replies", async () => {
+  const h = await harness();
+  try {
+    const route = "POST /api/settings/hardware/serial";
+    h.routes.set("GET /api/settings/hardware", () => response({sampledAtMs:1700000000000,digital:[],
+      serial:[{name:"COM1",state:"busy"},{name:"COM2",state:"detected"},{name:"COM3",state:"detected"}]}));
+    const sent = () => h.calls.filter(c => c.key === route);
+    h.$("#btn-settings").click(); h.$("#tab-hardware").click(); await settle();
+    const [busy, testPort, other] = h.$("#hardware-serial").querySelectorAll("button");
+    const text = () => testPort.closest(".setting-row").querySelector("p").textContent;
+    let confirmed=false;
+    h.w.confirm = message => { assert.match(message,/COM2.*\n.*9600.*8N1.*03.*0/); return confirmed; };
+    busy.click(); testPort.click(); await settle();
+    assert.equal(sent().length,0);
+    confirmed=true;
+    const pending=deferred();
+    h.routes.set(route, () => pending.promise);
+    testPort.click(); testPort.click(); other.click(); h.$("#tab-hardware").click(); await settle();
+    assert.equal(sent().length,1);
+    assert.deepEqual(JSON.parse(sent()[0].opts.body),{port:"COM2"});
+    assert.equal(sent()[0].opts.headers["X-GW-Setup"],"1");
+    assert(testPort.disabled && other.disabled && h.$("#btn-hardware-check").disabled);
+    pending.resolve(response({port:"COM2",status:"ok",value:0,sampledAtMs:1700000002000}));
+    await settle();
+    assert.match(text(),/收发通过.*值 0/);
+    assert(busy.disabled && !testPort.disabled && !other.disabled);
+    for (const [status, pattern] of [["crc",/CRC/],["echo",/回显/],["timeout",/未收到/],
+        ["busy",/串口使用中，未发送点检请求/],["exception",/异常码 2/],["invalid",/不匹配/]]) {
+      h.routes.set(route, () => response({port:"COM2",status,exception:2},status==="busy"?409:200));
+      testPort.click(); await settle();
+      assert.match(text(),pattern);
+      assert.doesNotMatch(text(),/通过/);
+    }
+    h.routes.set(route, () => { throw new Error("offline"); });
+    testPort.click(); await settle();
+    assert.match(text(),/未确认/);
+    assert.equal(sent().length,8);
+    await h.t.setLanguage("en");
+    assert.match(text(),/unknown/);
+    assert.equal(sent().length,8);
+  } finally { h.close(); }
+});
 test("gateway update checks the release and installs only the confirmed tag and digest", async () => {
   const h = await harness();
   try {
@@ -897,7 +1262,7 @@ test("failed completion shows a failure with or without a diagnostic message", a
     } finally { h.close(); }
   }
 });
-test("six settings tabs and search expose keyboard state; no missing ID references", async () => {
+test("settings tabs and search expose keyboard state; no missing ID references", async () => {
   const h = await harness();
   try {
     h.t.setPanel("ai", true);

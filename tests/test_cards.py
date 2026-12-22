@@ -81,6 +81,12 @@ def main():
         http('/api/plugins',dict(action='card.list',threadId=THREAD),expected=403,setup=False)
         passed('same authenticated MCP discovers cards; agent context is bound and execution/cross-thread overrides are rejected')
 
+        rows=[dict(id='row%d'%i,values=dict(name='n'*166)) for i in range(64)]
+        editor=dict(type='editor',id='table',columns=[dict(id='name',label='Summary',type='text')],rows=rows)
+        assert '12 KiB' in publish('large',[editor],error=True)['error']
+        assert not api.action('card.manage')['cards']
+        passed('oversized default values are rejected before a card can prevent the next reload')
+
         cfg=device.config();points=[point('setpoint'),dict(point('readonly',4),writable=False),point('switch',5,type='bool',function=1)]
         draft=api.create('modbus-tcp',dict(name='Card test device',points=points),cfg);source=api.save(draft,cfg)
         api.action('instance.start',id=source['id']);api.wait(source,lambda d:d.get('ok') and d['channels'][0]['value']==11)
@@ -123,6 +129,26 @@ def main():
 
         write=publish('write',[dict(type='write',id='write',instanceId=source['id'],points=[dict(key='setpoint',value=23)])])
         check=review(write);assert not device.writes and check['card']['points'][0]['value']==17
+        inventory=api.action('card.manage')
+        item=next(c for c in inventory['cards'] if c['id']==write['id'])
+        assert item['busy'] and set(item)=={'id','threadId','title','createdAt','revision','stateVersion','receipts','busy'}
+        api.action('card.remove',cards=[item],confirm=True,expected=409)
+        http('/api/plugins',dict(action='card.manage'),expected=401,auth=False)
+        http('/api/plugins',dict(action='card.remove',cards=[item],confirm=True),expected=403,setup=False)
+        mcp('manage',error=True);mcp('remove',cards=[item],confirm=True,error=True)
+        assert not device.writes
+        passed('cleanup is browser-only, returns metadata and protects a live confirmation')
+        def cancel(nonce):
+            api.action('card.cancel_review',threadId=THREAD,id=write['id'],revision=write['revision'],nonce=nonce)
+        previous=check;check=review(write)
+        cancel(previous['nonce'])
+        api.action('card.remove',cards=[item],confirm=True,expected=409)
+        cancel(check['nonce'])
+        assert not next(c for c in api.action('card.manage')['cards'] if c['id']==write['id'])['busy']
+        execute(write,check,'cancelled',expected=409)
+        assert not device.writes
+        check=review(write)
+        passed('cancelling a review releases only its own confirmation and never writes the device')
         assert 'nonce' not in json.dumps(get(write)) and 'runtimeGeneration' not in json.dumps(mcp('get',id=write['id']))
         execute(write,check,'request-1',confirm=False,expected=400)
         execute(write,dict(nonce='bad'),'request-1',expected=409)
@@ -179,11 +205,59 @@ def main():
         for n in range(12):publish('limit-'+str(n),[dict(type='text',id='text',text='bounded')])
         publish('over-limit',[dict(type='text',id='text',text='bounded')],error=True)
         passed('source configuration fingerprints prevent rebinding; per-conversation card quota fails visibly')
+        page=api.action('card.manage')
+        assert page['limit']==64 and len(page['cards'])==16
+        chosen=page['cards'][-3::2]
+        def remove(items,expected,confirm=True):
+            return api.action('card.remove',cards=items,confirm=confirm,expected=expected)
+        remove(chosen,400,False);remove([],400)
+        for stale in [dict(threadId='other'),dict(revision=99),dict(stateVersion=99),dict(receipts=99),dict(id='missing')]:
+            remove([chosen[0],dict(chosen[1],**stale)],409)
+        remove([chosen[0],chosen[0]],409)
+        assert api.action('card.manage')==page
+        # A directory in place of the file makes atomic rename fail even as root.
+        path=home/'gateway/conversation-cards/cards.json'
+        backup=path.with_suffix('.original')
+        path.rename(backup);path.mkdir()
+        try:
+            remove(chosen,503)
+            assert api.action('card.manage')==page
+        finally:
+            path.rmdir();backup.rename(path)
+        keep=[c['id'] for c in page['cards'] if c not in chosen]
+        assert [c['id'] for c in remove(chosen,200)['cards']]==keep
+        assert [c['id'] for c in json.loads(path.read_bytes())['cards']]==keep
+        remove(chosen,409)
+        assert len(api.action('list')['instances'])==2 and api.action('task.get',id=task_id)
+        publish('after-cleanup',[dict(type='text',id='text',text='slot available')])
+        passed('confirmed batch removal rejects stale selections, rolls back on disk failure and frees quota without deleting devices or tasks')
         http('/api/threads/'+THREAD+'/delete',body=dict(confirm=True),expected=200)
         assert api.action('card.list',threadId=THREAD)['cards']==[]
         api.action('task.get',id=task_id,expected=404)
         assert len(api.action('list')['instances'])==2
         passed('deleting the conversation clears its cards and setup state while the saved instances remain available')
+
+        static=publish('unchanged',[dict(type='text',id='text',text='no samples')])
+        original=path.stat()
+        time.sleep(5.1)
+        get(static);api.action('card.list',threadId=THREAD)
+        assert (path.stat().st_ino,path.stat().st_mtime_ns)==(original.st_ino,original.st_mtime_ns)
+        passed('reading a static card after the sample flush interval does not rewrite the file')
+
+        # A previous release allowed a spec whose defaults exceeded the input budget.
+        saved=json.loads(path.read_bytes())['cards'][0]
+        legacy=copy.deepcopy(saved);legacy.update(id='legacy',key='legacy',inputs={'table':rows})
+        legacy['spec']['blocks']=[editor]
+        other=Path(stack.enter_context(tempfile.TemporaryDirectory(prefix='gw-cards-old-',dir=ROOT/'.build')))
+        file=other/'gateway/conversation-cards/cards.json'
+        file.mkdir(parents=True)
+        reopened=Api(ROOT,other,{},fixture=fixture);stack.callback(reopened.close)
+        reopened.action('card.manage',expected=503)
+        file.rmdir()
+        file.write_text(json.dumps(dict(version=1,cards=[saved,legacy])))
+        assert len(reopened.action('card.manage')['cards'])==2
+        assert reopened.action('card.get',threadId=THREAD,id=legacy['id'])['inputs']==legacy['inputs']
+        passed('a transient read failure is retryable and old large defaults remain readable')
     print('PASS %d conversation-card integration groups'%len(checks),flush=True)
 
 

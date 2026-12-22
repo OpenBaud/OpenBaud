@@ -11,6 +11,8 @@
  */
 #include "gw.h"
 #include "buttons.h"
+#include "board_io.h"
+#include "serial_ports.h"
 #include "plugins.h"
 #include "plugin_files.h"
 #include "web_assets.h"
@@ -37,6 +39,7 @@
 #include <sys/timerfd.h>
 #include <sys/signalfd.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <ctype.h>
 #include <limits.h>
 #include <openssl/crypto.h>
@@ -53,8 +56,8 @@
 #define KEEPALIVE_SEC 15
 
 enum { CST_HEAD = 0, CST_BODY, CST_SSE, CST_WAIT, CST_RESP, CST_FILE, CST_DISK };
-enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL, P_PLUGIN_NEW };
-enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE, IO_API_KEYS };
+enum { P_LIST = 1, P_ITEMS, P_NEW, P_TURN, P_DELETE, P_APPROVAL, P_PLUGIN_NEW, P_HARDWARE_CHECK };
+enum { IO_GET, IO_READ, IO_CREATE, IO_CHUNK, IO_FINISH, IO_DELETE, IO_TURN, IO_HISTORY, IO_RESULTS, IO_PREPARE_DELETE, IO_HARDWARE, IO_MODEL, IO_PERMISSIONS, IO_RECOVERY, IO_INSTALL, IO_INSTALL_CHUNK, IO_PLUGIN, IO_PLUGIN_THREAD, IO_PLUGIN_MCP, IO_LANBRIDGE, IO_PUBLISH, IO_LIBRARY, IO_RELEASE_FILES, IO_HIST, IO_APPS, IO_AUTH, IO_GATEWAY_UPDATE, IO_API_KEYS };
 
 typedef struct {
     int fd;
@@ -1319,6 +1322,10 @@ static void io_run(disk_job *job)
         return;
     }
     switch (io->op) {
+    case IO_HARDWARE:
+        io->result = board_io_snapshot();
+        if (!io->result) job->error = 503;
+        break;
     case IO_API_KEYS:
         job->error = api_keys_action(io->id, req, &io->result); break;
     case IO_GATEWAY_UPDATE:
@@ -1404,7 +1411,8 @@ static void io_run(disk_job *job)
         cJSON *task=plugins_conversation_task(io->id);
         if(task)cJSON_AddItemToObject(io->result,"pluginTask",task);
         cJSON *cards=plugins_conversation_cards(io->id);
-        if(cJSON_GetArraySize(cards))cJSON_AddItemToObject(io->result,"cards",cards);else cJSON_Delete(cards);
+        if(!cards)cJSON_AddBoolToObject(io->result,"cardsUnavailable",1);
+        else if(cJSON_GetArraySize(cards))cJSON_AddItemToObject(io->result,"cards",cards);else cJSON_Delete(cards);
         cJSON_AddBoolToObject(io->result, "ok", 1);
         break;
     }
@@ -1622,8 +1630,87 @@ static void replay_approvals(client *c)
     }
 }
 
+/* Never queue a physical action for later. The worker owns the entire test,
+ * including DO restoration even when the requesting browser disconnects. */
+static struct {
+    pthread_t thread;
+    atomic_int done;
+    uint64_t cookie;
+    char port[16];
+    int expected;  /* -1 for a serial check, otherwise the confirmed DO level */
+    int status;
+    cJSON *reply;
+} hardware_check;
+
+static void *run_hardware_check(void *unused)
+{
+    (void)unused;
+    hardware_check.status = hardware_check.expected < 0
+        ? serial_probe_run(hardware_check.port, &hardware_check.reply)
+        : board_io_probe_run(hardware_check.port, hardware_check.expected, &hardware_check.reply);
+    atomic_store(&hardware_check.done, 1);
+    gw_wake(wfd);
+    return NULL;
+}
+
+static void finish_hardware_check(int shutdown)
+{
+    if (!hardware_check.cookie || (!shutdown && !atomic_load(&hardware_check.done))) return;
+    pthread_join(hardware_check.thread, NULL);
+    if (!shutdown) {
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            client *c = &CL[i];
+            if (c->fd >= 0 && !c->kick && c->cookie == hardware_check.cookie &&
+                c->state == CST_WAIT && c->pending == P_HARDWARE_CHECK) {
+                respond_json(c, hardware_check.status, hardware_check.reply);
+                break;
+            }
+        }
+    }
+    cJSON_Delete(hardware_check.reply);
+    hardware_check.reply = NULL;
+    hardware_check.cookie = 0;
+}
+
+static void start_hardware_check(client *c, const char *action, const char *body, size_t length)
+{
+    int output = strcmp(action, "serial") != 0;
+    if (!g_token[0] || c->app_scope) { respond_error(c, 403, "需要网关管理员口令"); return; }
+    if (length > 128) { respond_error(c, 413, "请求参数过大"); return; }
+    cJSON *request = gw_json_parse(body, length);
+    const cJSON *selected = cJSON_GetObjectItemCaseSensitive(request, "port");
+    const char *port = cJSON_IsString(selected) ? selected->valuestring : "";
+    const cJSON *expected = cJSON_GetObjectItemCaseSensitive(request, "expected");
+    int valid = output ? (cJSON_IsBool(expected) && (!strcmp(port,"DO1") || !strcmp(port,"DO2")))
+                       : !strncmp(port, "COM", 3);
+    if (!cJSON_IsObject(request) || cJSON_GetArraySize(request) != (output ? 2 : 1) ||
+        !valid || strlen(port) >= sizeof(hardware_check.port)) {
+        cJSON_Delete(request);
+        respond_error(c, 400, output ? "请选择数字输出并确认原电平" : "请选择一个面板串口");
+        return;
+    }
+    if (hardware_check.cookie) {
+        cJSON_Delete(request);
+        respond_json_str(c, 409, "{\"status\":\"checking\"}");
+        return;
+    }
+    hardware_check.expected = output ? !!cJSON_IsTrue(expected) : -1;
+    snprintf(hardware_check.port, sizeof(hardware_check.port), "%s", port);
+    cJSON_Delete(request);
+    atomic_store(&hardware_check.done, 0);
+    if (pthread_create(&hardware_check.thread, NULL, run_hardware_check, NULL)) {
+        respond_error(c, 503, "无法启动接口点检");
+        return;
+    }
+    hardware_check.cookie = c->cookie;
+    c->state = CST_WAIT;
+    c->pending = P_HARDWARE_CHECK;
+    c->deadline = gw_now_ms() + 4000;
+}
+
 static void bus_drain(void)
 {
+    finish_hardware_check(0);
     pthread_mutex_lock(&bus.lock);
     bus_message *m = bus.head;
     int overflow = bus.overflow;
@@ -1780,6 +1867,9 @@ static void route_get(client *c, int segn, char seg[5][URL_MAX], const char *qs)
         queue_io(c, IO_PLUGIN, NULL, request, sizeof(request) - 1, 0); return;
     }
     if (segn >= 2 && !strcmp(seg[0], "api")) {
+        if (segn == 3 && !strcmp(seg[1], "settings") && !strcmp(seg[2], "hardware")) {
+            queue_io(c, IO_HARDWARE, NULL, NULL, 0, 0); return;
+        }
         if (segn == 3 && !strcmp(seg[1], "settings") && !strcmp(seg[2], "gateway-update")) {
             queue_io(c, IO_GATEWAY_UPDATE, "status", NULL, 0, 0); return;
         }
@@ -1961,6 +2051,11 @@ static void route_post(client *c, int segn, char seg[5][URL_MAX])
         queue_io(c, segn == 3 ? IO_PLUGIN_MCP : IO_PLUGIN, NULL, body, blen, 0); return;
     }
     if (!strcmp(seg[1], "settings")) {
+        if (segn == 4 && !strcmp(seg[2], "hardware") &&
+            (!strcmp(seg[3], "serial") || !strcmp(seg[3], "do"))) {
+            start_hardware_check(c, seg[3], body, blen);
+            return;
+        }
         if (segn == 4 && !strcmp(seg[2], "api-keys") &&
             (!strcmp(seg[3], "create") || !strcmp(seg[3], "revoke"))) {
             if (!g_token[0] || c->app_scope) respond_error(c, 403, "需要网关管理员口令");
@@ -2338,7 +2433,7 @@ int httpd_init(int port, const char *webroot)
 {
     (void)webroot;
     api_keys_init();
-    memset(CL, 0, sizeof(CL));
+    /* CL is zero-initialized. Only touch the input buffers of accepted clients. */
     for (int i = 0; i < MAX_CLIENTS; i++) CL[i].fd = -1;
 
     lfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -2519,6 +2614,7 @@ void httpd_run(void)
 
 void httpd_destroy(void)
 {
+    finish_hardware_check(1);
     net_setup_close();
     platform_setup_close();
     disk_stop();

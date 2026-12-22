@@ -217,7 +217,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.9-20261218";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.10-20261222";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -603,7 +603,7 @@ export function init(ctx) {
     if(sample?.protocol==="mqtt-client"){mqttReportStatus(node,sample);mqttControlStatus(node,sample);}
     if(isUa(sample?.protocol)||sample?.protocol==="local-io"||isDlt645(sample?.protocol)){
       const local=sample.protocol==="local-io",meter=isDlt645(sample.protocol);
-      const rows=(channels||[]).map(p=>[...(local?[p.key]:[p.name+" · "+p.key,meter?p.di:p.nodeId]),local?(p.value==null?"—":tr(p.value?"高电平（1）":"低电平（0）")):p.value===null?"—":String(p.value)+(p.unit?" "+p.unit:""),meter&&p.quality!=="good"?tr(p.status||"无有效数值")+(p.exceptionCode===undefined?"":" 0x"+p.exceptionCode.toString(16).toUpperCase().padStart(2,"0")):tr({good:"有效",uncertain:"数据质量不确定",stale:"等待重新采集",bad:"无有效数值"}[p.quality]||"无有效数值"),tr(p.writable?"可写":"只读")]);
+      const rows=(channels||[]).map(p=>[...(local?[p.key]:[p.name+" · "+p.key,meter?p.di:p.nodeId]),local?(p.value==null?"—":tr(p.value?"高电平（1）":"低电平（0）")):p.value===null?"—":String(p.value)+(p.unit?" "+p.unit:""),local&&(p.checking||p.restoreFailed)?tr(p.checking?"正在点检":"输出恢复未确认"):meter&&p.quality!=="good"?tr(p.status||"无有效数值")+(p.exceptionCode===undefined?"":" 0x"+p.exceptionCode.toString(16).toUpperCase().padStart(2,"0")):tr({good:"有效",uncertain:"数据质量不确定",stale:"等待重新采集",bad:"无有效数值"}[p.quality]||"无有效数值"),tr(p.writable?"可写":"只读")]);
       const signature=JSON.stringify([rows,uiLocale()]);node.table.hidden=node.raw.hidden=false;
       if(signature!==node.sampleSignature){const head=el("thead"),heading=el("tr"),body=el("tbody");for(const title of (local?["点位","电平","质量","访问权限"]:["点位",meter?"数据标识 DI":"NodeId","数值","质量","访问权限"])){const cell=label("th","",title);cell.scope="col";heading.append(cell);}head.append(heading);for(const values of rows){const row=el("tr");for(const v of values)row.append(el("td","",v));body.append(row);}node.table.replaceChildren(head,body);node.sampleSignature=signature;}
       if(node.output.parentNode!==node.raw)node.raw.append(node.output);if(node.raw.open)node.output.textContent=JSON.stringify(sample,null,2);return;
@@ -728,7 +728,7 @@ export function init(ctx) {
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.9-20261218";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.10-20261222";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });
@@ -1040,7 +1040,7 @@ export function init(ctx) {
   }
   function renderTaskCards() {
     for(const [host,record] of taskCards) {
-      if(!host.isConnected){if(![...store.views.values()].some(view=>view.pluginNode===host||view.cardsNode?.contains(host)))taskCards.delete(host);continue;}
+      if(!host.isConnected){if(![...store.views.values()].some(view=>view.pluginNode===host||view.cardsNode?.contains(host)||view.node?.contains(host)))taskCards.delete(host);continue;}
       const task=currentSetup(record.taskId);
       if(!task){host.replaceChildren(label("p","pl-field-help","创建任务已删除，已安装插件、设备和采集仍保留。"));taskCards.delete(host);continue;}
       if(task?.setup)renderTaskCard(record,task);
@@ -1362,8 +1362,12 @@ export function init(ctx) {
           target.replaceChildren(label("p","pl-muted","配置已更改，请重新试读"));return;
         }
         if (result.phase !== "running") {
-          target.replaceChildren(label("p", result.phase === "trial_success" ? "" : "pl-error", result.phase === "trial_success" ? uaServer?plain?"访问范围与节点配置校验通过，尚未启动监听。":"证书、访问权限与节点配置校验通过，尚未启动监听。":server?definition.protocol==="modbus-rtu-slave"?"串口与映射配置有效，尚未占用串口；接线和来源数据请在运行后核对。":"监听与映射配置有效，尚未占用端口；来源数据请在运行后核对。":broker?plain?"账号与通信配置校验通过，尚未启动监听。":"证书与配置校验通过，尚未启动监听。":mqtt?plain?"TCP 与 MQTT 验证成功，已确认订阅；消息接收请查看运行状态。":"TLS 与 MQTT 验证成功，已确认订阅；消息接收请查看运行状态。":"实机试读成功，请核对数值和单位" : plain?"验证失败，请检查地址、账号、访问权限和配置。":uaServer?"配置校验失败，请检查端点、证书、信任权限和节点。":server?definition.protocol==="modbus-rtu-slave"?"配置校验失败，请检查串口参数和寄存器映射。":"配置校验失败，请检查监听参数和寄存器映射。":broker?"配置校验失败，请检查证书、私钥和设备账号。":mqtt?"验证失败，请检查服务器、证书、凭据和主题权限。":"试读失败，请检查连接与点位"));
-          if (result.error) target.append(el("p", "pl-error", result.error));
+          if (definition.protocol === "local-io" && result.error) {
+            target.replaceChildren(label("p", "pl-error", result.error));
+          } else {
+            target.replaceChildren(label("p", result.phase === "trial_success" ? "" : "pl-error", result.phase === "trial_success" ? uaServer?plain?"访问范围与节点配置校验通过，尚未启动监听。":"证书、访问权限与节点配置校验通过，尚未启动监听。":server?definition.protocol==="modbus-rtu-slave"?"串口与映射配置有效，尚未占用串口；接线和来源数据请在运行后核对。":"监听与映射配置有效，尚未占用端口；来源数据请在运行后核对。":broker?plain?"账号与通信配置校验通过，尚未启动监听。":"证书与配置校验通过，尚未启动监听。":mqtt?plain?"TCP 与 MQTT 验证成功，已确认订阅；消息接收请查看运行状态。":"TLS 与 MQTT 验证成功，已确认订阅；消息接收请查看运行状态。":"实机试读成功，请核对数值和单位" : plain?"验证失败，请检查地址、账号、访问权限和配置。":uaServer?"配置校验失败，请检查端点、证书、信任权限和节点。":server?definition.protocol==="modbus-rtu-slave"?"配置校验失败，请检查串口参数和寄存器映射。":"配置校验失败，请检查监听参数和寄存器映射。":broker?"配置校验失败，请检查证书、私钥和设备账号。":mqtt?"验证失败，请检查服务器、证书、凭据和主题权限。":"试读失败，请检查连接与点位"));
+            if (result.error) target.append(el("p", "pl-error", result.error));
+          }
           if (result.data) {
             const table=el("table","pl-channel-table"), raw=el("details","pl-raw"), output=el("pre","pl-output");
             raw.append(label("summary","","原始数据"));target.append(table,raw);
@@ -2795,6 +2799,10 @@ export function init(ctx) {
   }
   store.closePlugins = close;
   store.syncPluginCards=renderTaskCards;
+  store.serviceCardEditing=root=>[...root.querySelectorAll(".gc-service")].some(host=>{
+    const record=taskCards.get(host);
+    return record?.editing||record?.busy;
+  });
   store.showPluginTask = id => openTaskRecord(currentSetup(id), $("#btn-plugins"));
   store.mountPluginTask=async(task,host)=>{
     const epoch=store.authEpoch;

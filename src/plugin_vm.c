@@ -194,8 +194,13 @@ plugin_vm *plugin_vm_load(const void *bytes, size_t size, plugin_host host, void
                           size_t capacity)
 {
     plugin_vm *vm = NULL;
-    if (!active || validate(bytes, size)) {
+    if (!bytes || validate(bytes, size)) {
         snprintf(error, capacity, "Unsupported module: SDK imports, memory limits or automatic entry");
+        return NULL;
+    }
+    /* Only the VM owner loads modules. Native-only gateways leave the pool untouched. */
+    if (plugin_vm_init()) {
+        snprintf(error, capacity, "WebAssembly runtime initialization failed");
         return NULL;
     }
     vm = calloc(1, sizeof(*vm));

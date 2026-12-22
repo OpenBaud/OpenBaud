@@ -141,7 +141,7 @@ static int cards_step_has(const cJSON *card,const char *block,int step)
 }
 static cJSON *cards_inputs(cJSON *card,const cJSON *raw,int complete,int step,const cJSON *snapshot)
 {
-    if(!cJSON_IsObject(raw)||!bounded_json(raw,12288))return NULL;
+    if(!cJSON_IsObject(raw)||!bounded_json(raw,CARD_INPUT_BYTES))return NULL;
     const cJSON *spec=field(card,"spec"),*b,*part;const cJSON *v;
     cJSON_ArrayForEach(v,raw){b=cards_field(field(spec,"blocks"),v->string?v->string:"");if(!b||(strcmp(js(b,"type"),"form")&&strcmp(js(b,"type"),"editor")))return NULL;for(const cJSON *p=v->next;p;p=p->next)if(p->string&&!strcmp(p->string,v->string))return NULL;}
     cJSON *out=cJSON_CreateObject(),*defaults=field(card,"inputs")?cJSON_Duplicate(field(card,"inputs"),1):cards_input_defaults(spec);
@@ -163,6 +163,6 @@ static cJSON *cards_inputs(cJSON *card,const cJSON *raw,int complete,int step,co
             if(check){int selected=0;cJSON_ArrayForEach(row,rows)selected|=cJSON_IsTrue(field(row,"selected"));if(!selected)goto invalid;}
         }
     }
-    cJSON_Delete(defaults);if(!bounded_json(out,12288)){cJSON_Delete(out);return NULL;}return out;
+    cJSON_Delete(defaults);if(!bounded_json(out,CARD_INPUT_BYTES)){cJSON_Delete(out);return NULL;}return out;
 invalid:cJSON_Delete(defaults);cJSON_Delete(out);return NULL;
 }

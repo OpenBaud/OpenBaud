@@ -119,7 +119,7 @@ async function setLanguage(choice, persist = false) {
   select.disabled = true;
   try {
     if (locale === "en" && !language.words) {
-      if (!language.pending) language.pending = import("/language.en.js?v=0.3.9-20261218")
+      if (!language.pending) language.pending = import("/language.en.js?v=0.3.10-20261222")
         .then(module => {
           language.words = module.default;
         }).catch(error => { language.pending = null; throw error; });
@@ -852,6 +852,7 @@ function getView(id) {
       pluginNode: el("section", "thread-view plugin-task-view"),
       cardsNode: el("section", "thread-view conversation-cards"),
       cards: [],
+      cardsEpoch: 0,
       generated: new Map(),
       recordedModel: "",
       loaded: false,
@@ -1043,6 +1044,7 @@ function selectThread(id, {keepAppViewer = false} = {}) {
     loadGeneratedFiles(view);
     if(view.pluginTask)void syncPluginTask(view).catch(()=>{});
     store.activateCards?.(view);
+    if(view.cardsStale)void refreshCards(view);
     if(view.cards.length)void mountCards(view,view.cards);
   } else {
     store.follow = true;
@@ -1084,7 +1086,7 @@ async function loadHistory(view, older = false, chained = 0, keepFollow = false)
     return;
   }
   let more = false;
-  const revision = ++view.revision, generation = historyGeneration;
+  const revision = ++view.revision, generation = historyGeneration, cardsEpoch = view.cardsEpoch;
   const cursor = older ? view.nextCursor : null;
   view.loading = true;
   view.refreshing = !older;
@@ -1103,7 +1105,10 @@ async function loadHistory(view, older = false, chained = 0, keepFollow = false)
     );
     if (revision !== view.revision) return;
     if(data.pluginTask)view.pluginTask=data.pluginTask;
-    if(!older)void mountCards(view,data.cards||[]);
+    if(!older&&cardsEpoch===view.cardsEpoch){
+      if(data.cardsUnavailable)void refreshCards(view);
+      else {view.cardsStale=false;void mountCards(view,data.cards||[]);}
+    }
     if(!older)void refreshAppCards(view);
     let sliceStart = performance.now(), count = 0;
     const items = Array.isArray(data.items) ? data.items : [];
@@ -2023,7 +2028,12 @@ async function connectSse() {
   on("telemetry", applyTelemetry);
   on("plugins_changed", () => {store.refreshPlugins?.();void refreshPluginTaskView();});
   on("plugin_data", data => store.pluginData?.(data));   /* reading changes, {ids:[...]} or {many:true}; handled by plugins.js */
-  on("cards_changed", () => {void refreshCards();});
+  on("cards_changed", () => {
+    // An earlier history or card list response may still be in flight.
+    // Inactive conversations fetch their new list only when revisited.
+    for(const view of store.views.values()){view.cardsEpoch++;view.cardsStale=true;}
+    void refreshCards();
+  });
   on("app_cards", data => {const view = store.views.get(data?.threadId); if (view?.loaded) void refreshAppCards(view);});
   on("plugin_task_deleted",data=>{if(data.id)forgetPluginTask(data.id);});
   on("library_changed", () => store.refreshLibrary?.());
@@ -2493,7 +2503,177 @@ function setPanel(name, focus = false) {
     heading.tabIndex=-1;heading.focus({preventScroll:true});
   }
   elms.settingsDialog.dispatchEvent(new Event("settingspanelchange"));
+  if (name === "hardware") void checkHardware();
 }
+// Only a confirmed row can transmit a request or start a DO pulse.
+let hardwareRequest;
+const outputWarnings = new Map(); // DO name -> unresolved result, for this page only
+function setHardwareBusy(busy) {
+  $("#btn-hardware-check").disabled = busy;
+  for (const button of all("#hardware-results button"))
+    button.disabled = busy || button.dataset.testable !== "true";
+}
+function finishHardwareRequest(request) {
+  if (hardwareRequest !== request) return;
+  hardwareRequest = null;
+  setHardwareBusy(false);
+}
+function serialResult(result) {
+  if (result.status === "ok" && Number.isInteger(result.value))
+    return tr("收发通过 · 寄存器值 ") + result.value;
+  if (result.status === "exception")
+    return tr("收到从站异常响应，异常码 ") + result.exception;
+  const reasons = {busy:"串口使用中，未发送点检请求", owner_unknown:"无法确认串口占用，未发送，请刷新状态", timeout:"未收到从站应答",
+    cooldown:"请稍后重试，本次未发送", echo:"仅收到本机回显", crc:"应答 CRC 校验失败", invalid:"从站应答不匹配",
+    io_error:"串口收发失败", unavailable:"串口不可用，未发送", restore_failed:"无法确认串口已恢复，请检查接口"};
+  return tr(reasons[result.status] || "未确认点检结果，请检查接口。");
+}
+function digitalLevel(level) {
+  return tr(level === true ? "高电平（1）" : level === false ? "低电平（0）" : "无法读取");
+}
+function outputResult(result) {
+  if (result.status === "ok") return digitalLevel(result.level) + tr(" · 回读通过，已恢复");
+  if (result.status === "test_failed") return digitalLevel(result.level) + tr(" · 点检失败，已恢复");
+  const reasons = {busy:"输出使用中，未切换", changed:"电平已变化，请刷新后重试",
+    unavailable:"输出不可用，未切换", restore_failed:"无法确认已恢复，请立即检查输出并刷新状态"};
+  return tr(reasons[result.status] || "点检结果未知，请立即检查输出");
+}
+async function testHardwarePort(name, item, text, button, level) {
+  if (hardwareRequest || button.disabled) return;
+  const output = typeof level === "boolean";
+  const message = output
+    ? name + " · " + digitalLevel(level) + " → " + digitalLevel(!level) + "\n" +
+      tr("将实际切换输出，2 秒后自动恢复原电平。请确认已隔离外接负载，且没有其他程序控制此输出。")
+    : name + " · " + tr("确认只接入了临时测试从站？") + "\n" +
+      tr("按 9600、8N1 向站号 1 发送一次 03 请求，读取地址 0 的一个保持寄存器。点检后请断开测试从站。");
+  if (!window.confirm(message)) return;
+  const request = hardwareRequest = new AbortController();
+  setHardwareBusy(true);
+  item.dataset.state = "checking";
+  // The gateway can finish the pulse even if the browser loses the reply.
+  if (output) outputWarnings.set(name, "unknown");
+  uiText(text, output ? "正在点检，2 秒后自动恢复…" : "正在点检…");
+  try {
+    let result;
+    try {
+      const path = output ? "/api/settings/hardware/do" : "/api/settings/hardware/serial";
+      const body = output ? {port:name,expected:level} : {port:name};
+      result = await api(path, {method:"POST", signal:request.signal, timeoutMs:5000,
+        headers:{"Content-Type":"application/json", "X-GW-Setup":"1"}, body:JSON.stringify(body)});
+    } catch (error) {
+      result = error.status === 409 ? error.detail : null;
+    }
+    if (request.signal.aborted) return;
+    if (!result || (result.port !== name && result.status !== "checking")) result = {};
+    if (output && ["ok","test_failed"].includes(result.status) && result.level !== level) result = {};
+    const busy = result.status === "checking" || result.status === "busy" || result.status === "cooldown";
+    if (!output && Number.isInteger(result.retryAfterMs) && result.retryAfterMs > 0) {
+      button.dataset.testable = "false";
+      setTimeout(() => {
+        button.dataset.testable = "true";
+        button.disabled = !!hardwareRequest;
+      }, result.retryAfterMs);
+    }
+    const restored = result.status === "ok" || result.status === "test_failed";
+    if (!busy && (result.status === "owner_unknown" || (output && !restored))) button.dataset.testable = "false";
+    if (output) {
+      if (restored || busy || result.status === "changed" || result.status === "unavailable")
+        outputWarnings.delete(name);
+      else if (result.status === "restore_failed") outputWarnings.set(name, result.status);
+      if (outputWarnings.has(name)) text.setAttribute("role", "alert");
+    }
+    const time = Number.isFinite(result.sampledAtMs) ? new Date(result.sampledAtMs) : null;
+    const passed = result.status === "ok" && (output || Number.isInteger(result.value));
+    item.dataset.state = busy ? "busy" : passed ? "ok" : "error";
+    uiText(text, () => (result.status === "checking" ? tr("已有接口正在点检") :
+      output ? outputResult(result) : serialResult(result)) +
+      (time ? " · " + time.toLocaleTimeString(uiLocale(), {hour12:false}) : ""));
+  } finally {
+    finishHardwareRequest(request);
+  }
+}
+function serialRow({name, state}) {
+  const item = el("div", "setting-row"), text = el("p");
+  const states = {detected:"已识别", busy:"使用中", missing:"未检测到", denied:"无读写权限",
+    invalid:"节点异常", unreadable:"无法读取", owner_unknown:"无法确认串口占用"};
+  item.dataset.state = state === "busy" || state === "detected" ? state : "error";
+  uiText(text, states[state] || "状态未知");
+  item.append(el("strong", "", name), text);
+  addHardwareButton(name, item, text, state === "detected");
+  return item;
+}
+function addHardwareButton(name, item, text, enabled, level) {
+  text.setAttribute("role", "status");
+  const button = el("button", "settings-action", () => tr("点检"));
+  button.type = "button";
+  button.dataset.testable = String(enabled);
+  uiAttr(button, "aria-label", () => tr("点检") + " " + name);
+  button.onclick = () => testHardwarePort(name, item, text, button, level);
+  item.append(button);
+}
+async function checkHardware() {
+  const status = $("#hardware-status"), results = $("#hardware-results");
+  if (hardwareRequest && !hardwareRequest.signal.aborted) return;
+  const request = hardwareRequest = new AbortController();
+  setHardwareBusy(true);
+  // Only missing channels need a notice above the rows. A failed read has no rows.
+  const warningText = (points = []) => Array.from(outputWarnings, ([name, reason]) =>
+    points.some(point => point.direction === "output" && point.name === name)
+      ? "" : " " + name + " · " + outputResult({status:reason})).join("");
+  status.classList.remove("message-error");
+  uiText(status, () => tr("正在读取…") + (results.hidden ? warningText() : ""));
+  try {
+    const snapshot = await api("/api/settings/hardware", {signal:request.signal, timeoutMs:5000});
+    if (request.signal.aborted) return;
+    const {serial, digital, sampledAtMs} = snapshot;
+    if (!Array.isArray(serial) || !Array.isArray(digital) || !Number.isFinite(sampledAtMs))
+      throw new Error("网关响应格式异常");
+    $("#hardware-serial").replaceChildren(...serial.map(serialRow));
+    uiText($("#hardware-serial-note"), serial.length
+      ? "点检时接入临时 Modbus RTU 从站，完成后断开。9600 · 8N1 · 站号 1 · 功能码 03 · 地址 0"
+      : snapshot.serialMappingStatus === "invalid" ? "串口映射无效。" : "未读取到串口映射。");
+    $("#hardware-digital").hidden = !digital.length;
+    $("#hardware-digital-note").hidden = !!digital.length;
+    for (const [id, direction] of [["di","input"], ["do","output"]]) {
+      const channels = digital.filter(point => point.direction === direction);
+      $("#hardware-" + id).replaceChildren(...channels.map(({name, level, checking, restoreFailed, original}) => {
+        const row = el("div", "setting-row");
+        row.dataset.state = checking ? "checking" : level === true ? "high" : level === false ? "low" : "error";
+        const text = el("p", "", () => checking ? tr("正在点检，请稍后刷新") : digitalLevel(level));
+        row.append(el("strong", "", name), text);
+        if (direction === "output") {
+          if (restoreFailed) outputWarnings.set(name, "restore_failed");
+          else if (!checking && typeof level === "boolean") outputWarnings.delete(name);
+          const warning = outputWarnings.get(name);
+          addHardwareButton(name, row, text, !checking && !warning && typeof level === "boolean", level);
+          if (warning && !checking) {
+            row.dataset.state = "error";
+            text.setAttribute("role", "alert");
+            uiText(text, () => restoreFailed
+              ? digitalLevel(level) + tr(" · 恢复未确认，原电平为") + digitalLevel(original)
+              : outputResult({status:warning}));
+          }
+        }
+        return row;
+      }));
+    }
+    results.hidden = false;
+    uiText(status, () => tr("最近读取 ") + new Date(sampledAtMs).toLocaleTimeString(uiLocale(), {hour12:false}) +
+      warningText(digital));
+  } catch (_) {
+    if (request.signal.aborted) return;
+    results.hidden = true;
+    status.classList.add("message-error");
+    uiText(status, () => tr("接口状态读取失败，请重试。") + warningText());
+  } finally {
+    finishHardwareRequest(request);
+  }
+}
+$("#btn-hardware-check").onclick = checkHardware;
+elms.settingsDialog.addEventListener("close", () => {
+  hardwareRequest?.abort();
+  $("#hardware-results").hidden = true;
+});
 function syncModelEntry() {
   const threadId = store.curThreadId;
   const current = store.threads.find(thread => thread.id === threadId);
@@ -2649,7 +2829,7 @@ function syncSettings() {
       + new Date(sampled * 1000).toLocaleTimeString(uiLocale(), { hour12: false })
     : tr("等待首次采样"));
   set("settings-version", (status.version ? "v" + status.version + " · " : "")
-    + "build " + (status.build || "0.3.9-20261218"));
+    + "build " + (status.build || "0.3.10-20261222"));
   $(".settings-tabs").setAttribute(
     "aria-orientation",
     "vertical",
@@ -2771,7 +2951,7 @@ async function continueCardConversation(view,{id,requestId,message}) {
   }
 }
 async function loadCards() {
-  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.9-20261218").then(module=>{
+  if(!cardsModule)cardsModule=import("/cards.js?v=0.3.10-20261222").then(module=>{
     const cards=module.init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,continueConversation:continueCardConversation,openHistory:route=>void historyTask(pages=>pages.navigate(route,true)),mountService:async(id,host,view)=>{
       const epoch=store.authEpoch;
       const task=await api("/api/plugins",{method:"POST",headers:{"Content-Type":"application/json","X-GW-Setup":"1"},body:JSON.stringify({action:"task.get",id})});
@@ -2801,7 +2981,7 @@ async function refreshCards(view=store.views.get(store.curThreadId)) {
   catch(error){if(epoch===store.authEpoch&&store.views.get(view.id)===view){view.cardsNode.hidden=false;view.cardsNode.replaceChildren(el("p","history-status",()=>tr("卡片加载失败：")+tr(error.message)));}}
 }
 async function loadPlugins() {
-  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.9-20261218")
+  if (!pluginsModule) pluginsModule = import("/plugins.js?v=0.3.10-20261222")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, filePicker, pickLibrary, uploadRequestId,
       openConversation:openPluginConversation, onTaskDeleted:forgetPluginTask, closeSidebarMobile, openHistory:openInstanceHistory,
       addReference:(ref, draft) => addHistoryReference(ref, true, draft), canReference:() => currentResources().length < 4, openAppCreation}));
@@ -2836,7 +3016,7 @@ async function refreshPluginTaskView() {
   }
 }
 async function loadLibrary() {
-  if (!libraryModule) libraryModule = import("/library.js?v=0.3.9-20261218")
+  if (!libraryModule) libraryModule = import("/library.js?v=0.3.10-20261222")
     .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile,
       validFileId, uploadRequestId, openThread:selectThread, openAppCreation,
       openTask:async id => {await (await loadPlugins())(); await store.showPluginTask?.(id);}}));
@@ -2847,8 +3027,8 @@ async function pickLibrary(options) {return (await loadLibrary()).pick(options);
  * Entering pushes a browser entry; leaving through other pages drops the hash. */
 let historyModule;
 async function loadHistoryPages() {
-  if (!historyModule) historyModule = import("/history.js?v=0.3.9-20261218")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.9-20261218",
+  if (!historyModule) historyModule = import("/history.js?v=0.3.10-20261222")
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, version:"0.3.10-20261222",
       addReference:(ref, draft) => addHistoryReference(ref, true, draft), canReference:() => currentResources().length < 4, openAppCreation}));
   return historyModule;
 }
@@ -2897,7 +3077,7 @@ async function resolveAppThread(app) {
 }
 async function loadApps() {
   if (!appsModule) appsModule = import("/apps.js?v=20261126-appflow1")
-    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.9-20261218",
+    .then(module => module.init({$, el, icon, api, store, elms, tr, uiText, uiAttr, uiLocale, closeSidebarMobile, openThread:selectThread, resolveAppThread, version:"0.3.10-20261222",
       create: {start:startAppCreation, canStart:canStartAppCreation, files:appCreationFiles, addLibrary:addAppCreationLibraryFiles,
         addFiles:files => {
           if (!store.uploadLimits?.chunkBytes) return [tr("附件上传暂不可用")];
@@ -2967,7 +3147,7 @@ async function openAppCreation(source) {
  * only for conversations that have some; 403/404 (apps off, limited roles) leave the conversation as it is. */
 let appCardsModule;
 function loadAppCards() {
-  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.9-20261218")
+  if (!appCardsModule) appCardsModule = import("/app_cards.js?v=0.3.10-20261222")
     .then(module => {const cards = module.init({el, icon, api, store, tr, uiAttr, version:"20261126-appflow1", refresh:readAppCards, openApp:(id, trigger) => openAppReference({id}, trigger)}); store.placeAppCards = view => cards.place(view); return cards;})
     .catch(error => {appCardsModule = null; throw error;});
   return appCardsModule;
@@ -3111,7 +3291,7 @@ $("#btn-plugins").onclick = async () => {
 };
 async function loadSetup() {
   try {
-    if (!setupModule) setupModule = import("/setup.js?v=0.3.9-20261218")
+    if (!setupModule) setupModule = import("/setup.js?v=0.3.10-20261222")
       .then(module => module.init({$, all, el, api, store, elms, setPanel, syncSettings, modelHealth, refreshTelemetry, tr, uiText, uiAttr, captureStaticLabels, uiLocale, filePicker}));
     const load = await setupModule;
     await load();

@@ -1,6 +1,20 @@
 #include "serial_ports.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <dirent.h>
+#include <sys/stat.h>
+
+/* Simulate an unrelated process with a private fd directory. */
+static int deny_other;
+DIR *__real_opendir(const char *path);
+DIR *__wrap_opendir(const char *path)
+{
+    if (deny_other && !strncmp(path, "/proc/", 6) && atoi(path + 6) != getpid()) {
+        errno = EACCES;
+        return NULL;
+    }
+    return __real_opendir(path);
+}
 
 static char config[256], model[256];
 static void write_text(const char *path, const char *text)
@@ -14,6 +28,31 @@ static cJSON *load(const char *text)
     write_text(config, text);
     serial_ports_init();
     return serial_ports_options();
+}
+static void check_owner_visibility(void)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY | O_CLOEXEC);
+    assert(master >= 0 && !grantpt(master) && !unlockpt(master));
+    const char *path = ptsname(master);
+    assert(path);
+    setenv("GW_PLUGIN_SERIAL_PORTS", path, 1);
+    char json[256];
+    snprintf(json, sizeof(json), "{\"M150UB\":{\"file-map\":{\"COM1\":\"%s\"}}}", path);
+    cJSON_Delete(load(json));
+    int slave = open(path, O_RDWR | O_NOCTTY);
+    struct stat node;
+    assert(slave >= 0 && !fstat(slave, &node));
+    deny_other = 1;
+    assert(!strcmp(serial_port_conflict(&node, -1), "busy"));
+    assert(!strcmp(serial_port_conflict(&node, slave), "owner_unknown"));
+    close(slave);
+    cJSON *rows = serial_ports_inspect();
+    assert(!strcmp(cJSON_GetObjectItem(cJSON_GetArrayItem(rows, 0), "state")->valuestring, "owner_unknown"));
+    cJSON_Delete(rows);
+    deny_other = 0;
+    close(master);
+    unlink(config);
+    puts("PASS an incomplete scan distinguishes visible owners from unknown occupancy");
 }
 int main(void)
 {
@@ -90,6 +129,7 @@ int main(void)
     assert(serial_ports_resolve("/dev/ttyS8") && !serial_ports_resolve("/dev/ttyS0"));
     options = serial_ports_options(); assert(cJSON_GetArraySize(options) == 0); cJSON_Delete(options);
     puts("PASS malformed/ambiguous/oversize mapping denied; no invented COM fallback");
+    check_owner_visibility();
     unlink(model); assert(!rmdir(base));
     return 0;
 }

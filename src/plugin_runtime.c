@@ -1065,21 +1065,19 @@ static int drain_command(command *cmd)
 static void *worker(void *unused)
 {
     (void)unused;
-    int initialized = plugin_vm_init() == 0;
     long long published = 0;
     size_t slots = (size_t)INSTANCES * (CHANNELS+1);   /* sized once from the configured ceiling */
     struct pollfd *fds = malloc((2 + slots) * sizeof(*fds));
     instance **owners = malloc(slots * sizeof(*owners));
     unsigned *indices = malloc(slots * sizeof(*indices));
     uint64_t *generations = malloc(slots * sizeof(*generations));
-    int ready = initialized && fds && owners && indices && generations;
+    int ready = fds && owners && indices && generations;
     pthread_mutex_lock(&rt.lock);
     rt.ready = ready ? 1 : -1;
     pthread_cond_signal(&rt.startup);
     pthread_mutex_unlock(&rt.lock);
     if (!ready) {
         free(fds); free(owners); free(indices); free(generations);
-        if (initialized) plugin_vm_shutdown();
         return NULL;
     }
     command *held=NULL;
@@ -1361,7 +1359,7 @@ int plugin_runtime_start(void)
     rlim_t minimum=(rlim_t)rt.capacity*(CHANNELS+4u)+256u;   /* also covers one dial-in connection per device */
     if(minimum>limit.rlim_max)minimum=limit.rlim_max;
     if(limit.rlim_cur<minimum) { limit.rlim_cur=minimum;if(setrlimit(RLIMIT_NOFILE,&limit))return -1; }
-    serial_ports_init();
+    serial_ports_init_once();
     rt.dirty_count = 0;
     if (!(rt.instances = calloc(rt.capacity, sizeof(*rt.instances))) || !(rt.dirty_list = calloc(rt.capacity, sizeof(*rt.dirty_list))) ||
         !(rt.quiet = calloc(rt.capacity, 1))) goto failed;

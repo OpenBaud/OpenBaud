@@ -151,14 +151,21 @@ static void *domain(void *owner)
         if(!b->broker) snprintf(error,sizeof(error),"Broker 内存或资源初始化失败");
     }
     pthread_mutex_lock(&b->lock);b->snapshot.state=b->listener?1:3;snprintf(b->snapshot.error,sizeof(b->snapshot.error),"%s",error);pthread_mutex_unlock(&b->lock);
+    enum { BUDGET=128 };
+    unsigned wait_ms=25;
     while(b->listener&&!atomic_load(&b->stop)) {
-        if(tls_listener_poll(b->listener,5,128)<0||pc_broker_step(b->broker,(uint64_t)gw_now_ms(),128)<0) {
+        int events=tls_listener_poll(b->listener,wait_ms,BUDGET);
+        if(events<0||pc_broker_step(b->broker,(uint64_t)gw_now_ms(),BUDGET)<0) {
             snprintf(error,sizeof(error),"Broker 事件循环失败");break;
         }
         for(unsigned i=0;i<b->tls_config.max_connections;i++) if(b->paused[i]&&!pc_broker_pause_read(b->broker,b->paused[i])) {
             (void)tls_listener_pause_read(b->listener,b->paused[i],0);b->paused[i]=0;
         }
-        pthread_mutex_lock(&b->lock);b->snapshot.broker=pc_broker_snapshot(b->broker);b->snapshot.tls=tls_listener_snapshot(b->listener);pthread_mutex_unlock(&b->lock);
+        pc_broker_stats stats=pc_broker_snapshot(b->broker);
+        /* epoll wakes on traffic. Keep the original timeout cadence when
+         * checking all peers for expiry takes more than one step. */
+        wait_ms=events||pc_broker_has_work(b->broker)?0:(stats.connections>BUDGET?5:25);
+        pthread_mutex_lock(&b->lock);b->snapshot.broker=stats;b->snapshot.tls=tls_listener_snapshot(b->listener);pthread_mutex_unlock(&b->lock);
     }
     tls_listener_free(b->listener);b->listener=NULL;pc_broker_free(b->broker);b->broker=NULL;
     if(leased) atomic_flag_clear(&active_domain);

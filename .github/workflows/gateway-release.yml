@@ -21,6 +21,12 @@ jobs:
             apt-get install -y --no-install-recommends build-essential cmake python3 dbus python3-dbus python3-gi gir1.2-glib-2.0 libssl-dev zlib1g-dev libsystemd0 libcurl4 ca-certificates
             make -j3 gw-agent tests/test_codex tests/event_fixture tests/httpd_fixture tests/plugin_runtime_fixture tests/test_modbus_acquisition tests/test_lanbridge_config tools/mqtt_broker_probe tests/bench_mqtt_spool_seed tests/test_proto_modbus tests/test_history_store PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
             make test-dlt645 PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
+            make -j3 tests/test_serial_ports tests/test_proto_broker PROTOCOL_ARCH_FLAGS=-march=armv8-a+crypto
+            ./tests/test_serial_ports
+            ./tests/test_proto_broker
+            python3 tests/test_hardware.py
+            python3 tests/test_cards.py
+            python3 tests/test_card_controls.py
             python3 tests/test_gateway_update.py
             python3 tests/test_setup.py
             python3 tests/test_http.py

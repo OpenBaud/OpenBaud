@@ -1159,6 +1159,12 @@ dialog h2 {
 .setup-section-label strong { font-size: 14px; font-weight: 500; }
 .setup-section-label small { font-size: 12px; line-height: 18px; color: var(--dim); overflow-wrap: anywhere; }
 .setup-section[open] { padding-bottom: 18px; }
+#card-usage { margin-right: auto; font-size: 13px; color: var(--dim); }
+#card-inventory { max-height: min(40vh, 340px); overflow: auto; overscroll-behavior: contain; }
+#card-inventory label { padding: 10px 4px; gap: 12px; justify-content: flex-start; flex-wrap: nowrap; cursor: pointer; }
+#card-inventory label:has(input:disabled) { color: var(--dim); cursor: default; }
+#card-inventory span { display: grid; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+#card-inventory small { font-size: 12px; line-height: 1.5; color: var(--dim); }
 .setup-section .setup-form { margin-top: 8px; }
 .setup-section summary:focus-visible, .setup-details summary:focus-visible, .setup-advanced summary:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; border-radius: 6px; }
 .setup-advanced { min-width: 0; }
@@ -1695,6 +1701,14 @@ dialog h2 {
 .network-overview .settings-note { margin:8px 0 14px; }
 .setting-inline { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; font-size:13px; }
 .setting-inline a { color:var(--text); text-underline-offset:3px; overflow-wrap:anywhere; }
+#panel-hardware .setting-row { padding:8px 0; flex-wrap:nowrap; }
+#panel-hardware .setting-row strong { flex:0 0 48px; }
+#panel-hardware .setting-row p { margin:0; flex:1; min-width:0; }
+#panel-hardware .settings-group-label { margin:14px 0 4px; }
+#panel-hardware .settings-action { flex-shrink:0; }
+#hardware-serial-note { margin:6px 0; }
+#hardware-results [data-state="ok"] p { color:var(--success); }
+#panel-hardware .setting-row[data-state="error"] p, #panel-hardware #hardware-status.message-error { color:var(--danger); }
 .network-device { padding:0 0 12px; }
 .network-device dl { display:grid; grid-template-columns:90px minmax(0,1fr); gap:8px 12px; margin:12px 0; line-height:1.5; }
 .network-device dt { color:var(--dim); }.network-device dd { margin:0; overflow-wrap:anywhere; }

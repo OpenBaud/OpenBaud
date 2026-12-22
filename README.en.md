@@ -6,7 +6,7 @@ OpenBaud is an IoT system for edge gateways. Give the AI agent an instrument’s
 
 The gateway communicates with devices, stores readings, and runs applications locally. The agent uses a DeepSeek model and Codex to configure devices and build apps.
 
-**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.9 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.9).
+**Current release.** Download the Linux ARM64 program, SHA-256 checksums, or matching source from the [v0.3.10 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.10).
 
 When you select `deepseek-flash`, the gateway supplies compact instructions at Codex startup if the catalog lacks an entry with that exact name. This reduces input for new conversations and keeps plugin development and interactive cards available. Existing model definitions and explicit skill settings take priority. The gateway leaves `config.toml` and `models.json` unchanged and skips these defaults for other models and named Codex profiles.
 
@@ -24,12 +24,12 @@ When you select `deepseek-flash`, the gateway supplies compact instructions at C
 
 Use an AArch64 Linux gateway with systemd and ARMv8 Crypto Extensions. The package requires glibc 2.29 or later, `libcrypto.so.1.1`, `libcurl.so.4`, `libsystemd.so.0`, `libz.so.1`, Bash, Python 3 and `flock`. TCP port 8080 must be available. Build from source if your system uses a different library ABI.
 
-1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.9 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.9) to the same directory on the gateway. Run:
+1. Download the ARM64 archive and `SHA256SUMS` from the [v0.3.10 release](https://github.com/OpenBaud/OpenBaud/releases/tag/v0.3.10) to the same directory on the gateway. Run:
 
    ```sh
    sha256sum -c SHA256SUMS &&
-   tar -xzf openbaud-0.3.9-linux-arm64.tar.gz &&
-   cd openbaud-0.3.9-linux-arm64 &&
+   tar -xzf openbaud-0.3.10-linux-arm64.tar.gz &&
+   cd openbaud-0.3.10-linux-arm64 &&
    sudo ./install.sh
    ```
 
@@ -49,15 +49,15 @@ For existing installations use the upgrade procedure below. If first installatio
 
 ### One-click gateway updates
 
-If updates are already enabled on v0.3.1 through v0.3.8, check for updates in **Device maintenance** and install v0.3.9 directly.
+If updates are already enabled on v0.3.1 through v0.3.9, check for updates in **Device maintenance** and install v0.3.10 directly.
 
-If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.9 archive and run the following once from the extracted directory.
+If v0.3.0 is already running as `gw-agent.service`, verify and unpack the v0.3.10 archive and run the following once from the extracted directory.
 
 ```sh
 sudo ./enable-updates.sh
 ```
 
-The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.9. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
+The bootstrap uses the service credential to check the local gateway, downloads the verified executable from this release, and installs v0.3.10. The default HTTP port is 8080. Pass a different port as an argument, for example `sudo ./enable-updates.sh 8090`. It requires Python 3, systemd, `/etc/gw-agent/auth.env`, and a service running `/usr/local/gw-agent/gw-agent`. Foreground installations must first be configured as this service.
 
 For subsequent releases, open **Settings → Device maintenance → OpenBaud updates** and choose **Check for gateway updates**. Review the release notes and select **Install gateway update**. Collection continues during download and pauses briefly for the service restart. The updater verifies the package digest, architecture and executable version, then checks the console and previously running collection instances. Failed health checks restore the previous executable. After a power interruption, the boot guard restores an unconfirmed switch before starting the service. Online updates replace the gateway program and embedded UI. On startup, the gateway refreshes the instructions for its installed Gateway Plugin Builder. The SDK, installed plugins and device configuration stay in their existing locations.
 
@@ -90,6 +90,24 @@ Starting with release `v0.3.3`, OpenBaud supports read-only keys for external sy
 1. In **Settings → Device maintenance → Third-party API credentials**, an administrator enters the system name and selects **Create read-only key**. The key appears once and can be revoked independently.
 2. Configure the gateway address (default `http://<gateway-IP>:8080`) in the external service and send its key in the `X-GW-Token` header on each request.
 3. Open `/api-docs.html` on the gateway for parameters, JSON responses, and client code examples. To read a point’s history, call `POST /api/history/query` with its history series ID and a time range in Unix milliseconds.
+
+## Check hardware ports
+
+Open **Settings → Hardware ports** or select **Refresh status** to read local status without sending serial traffic. The M150UB also shows digital inputs and output readback. Outputs stay unchanged. No plugins or devices are required.
+
+Before testing a digital output, isolate its external load and make sure no other program controls it. Select **Check** on the **DO1** or **DO2** row and confirm the original and target levels. The gateway switches that output for two seconds, restores the original level and checks the GPIO readback. Closing the page does not stop restoration. Verify the physical output separately at the terminal. If the gateway cannot confirm restoration, check the output immediately.
+
+The gateway runs each factory check in its hardware worker thread. If restoration is unconfirmed, the warning clears when a later read returns the original level. Until then, the local I/O plugin skips that output in live readings and history. Other points continue sampling. Normal shutdown waits for the check to finish. If the service is forcibly terminated, verify the output at the terminal. On startup, the service reads the current levels without replaying a previous check.
+
+Both status refresh and serial testing check for open serial handles. If ownership cannot be verified, the gateway sends nothing. Check process visibility and refresh the status. The RTU test rejects responses with excessive gaps between received fragments.
+
+Connect an idle port only to a temporary Modbus RTU slave set to **9600 baud, 8N1, unit 1**, with a readable holding register at address **0**. Select **Check** on that COM row and confirm. After obtaining exclusive access and rechecking ownership, the gateway discards old input. If new data arrives during the next 20 milliseconds, the gateway sends nothing. Otherwise it sends one FC03 read and must receive the full response within one second. The driver may deliver a frame in batches up to 10 milliseconds apart. The gateway shows the register value after validating the unit, function, length and CRC of a normal reply. After a timeout or an echo without a slave response, wait one second before manually testing that port again. This reduces the risk of accepting a late reply. There are no automatic retries, and other idle ports remain available. After the gateway restores the serial settings and closes the port, disconnect the test slave. Leave active ports connected to their existing equipment.
+
+## Manage conversation cards
+
+Open **Settings → Device maintenance → Conversation cards** to see how many cards are in use. Select the cards you no longer need, choose **Delete selected cards** and confirm. Deleting a card removes its trends, form entries and operation records. The conversation, devices and device history remain available. Cards being edited or running an operation are temporarily unavailable for selection.
+
+After five minutes without card access, the gateway saves any changes and releases the cache if no operations are pending. Reopening a conversation loads its cards again. Releasing the cache leaves the saved cards and the number of available card slots unchanged.
 
 ## Supported protocols
 

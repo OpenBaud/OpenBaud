@@ -2,16 +2,21 @@
  * Tool publication cannot execute an action. Device commands need a reviewed,
  * expiring nonce, a browser confirmation and a durable idempotency receipt. */
 #define CARD_BYTES (4u*1024u*1024u)
+#define CARD_SPEC_BYTES (16u*1024u)
+#define CARD_INPUT_BYTES (12u*1024u)
 #define CARD_COUNT 64
 #define CARD_PER_THREAD 16
 #define CARD_POINTS 8
 #define CARD_SAMPLES 120
+#define CARD_IDLE_MS (5 * 60 * 1000)
 static cJSON *cards_state;
-static int cards_loaded;
+static int cards_loaded, cards_recovered, cards_dirty;
 static char cards_path[768];
 static long long cards_saved_at,cards_next_tick;
+static atomic_llong cards_idle_at;
 static atomic_int cards_pending,cards_scanning;
 static int cards_saved_valid(const cJSON *value);
+static cJSON *cards_input_defaults(const cJSON *spec);
 static int cards_event_pending(const cJSON *event);
 static int cards_refresh_events(cJSON *card,const cJSON *snapshot);
 static int cards_action_block(const cJSON *block,const cJSON *spec);
@@ -36,8 +41,16 @@ static int cards_number(const cJSON *o,const char *key,double lo,double hi)
 static int cards_save(int notify)
 {
     char *encoded=cJSON_PrintUnformatted(cards_state);size_t n=encoded?strlen(encoded):0;
-    int failed=!encoded||n>CARD_BYTES||pf_write(cards_path,encoded,n);free(encoded);
-    if(!failed){cards_saved_at=gw_now_ms();if(notify)httpd_broadcast("cards_changed","{}");}return failed;
+    int status=encoded&&n<=CARD_BYTES?pf_replace(cards_path,encoded,n):-1;
+    free(encoded);
+    cards_dirty=status!=0;
+    if(!status||status==PF_REPLACED_UNSYNCED)cards_recovered=1;
+    if(!status){cards_saved_at=gw_now_ms();if(notify)httpd_broadcast("cards_changed","{}");}
+    return status;
+}
+static void cards_flush_samples(int changed)
+{
+    if(changed||(cards_dirty&&gw_now_ms()-cards_saved_at>=5000))(void)cards_save(changed);
 }
 static void cards_pending_refresh(void)
 {
@@ -49,26 +62,39 @@ static void cards_pending_refresh(void)
 }
 static int cards_init(void)
 {
-    if(cards_loaded)return cards_loaded==1;
+    if(cards_loaded){atomic_store(&cards_idle_at,gw_now_ms()+CARD_IDLE_MS);return 1;}
     snprintf(cards_path,sizeof(cards_path),"%s/conversation-cards/cards.json",root);
-    cards_state=pf_json(cards_path,CARD_BYTES);
-    if(!cards_state){if(!access(cards_path,F_OK)){cards_loaded=-1;return 0;}cards_state=cJSON_CreateObject();put(cards_state,"version",cJSON_CreateNumber(1));put(cards_state,"cards",cJSON_CreateArray());}
-    if(!cards_saved_valid(cards_state)){cards_loaded=-1;return 0;}
-    cards_loaded=1;int changed=0;cJSON *card,*op;
-    cJSON_ArrayForEach(card,field(cards_state,"cards")){
+    /* Only a never-created store may start empty. An unreadable or missing
+     * existing file is retried on the next request, never overwritten. */
+    struct stat st;
+    int fresh=!cards_recovered&&lstat(cards_path,&st)<0&&errno==ENOENT;
+    if(fresh){
+        cards_state=cJSON_CreateObject();put(cards_state,"version",cJSON_CreateNumber(1));put(cards_state,"cards",cJSON_CreateArray());
+    }else cards_state=pf_json(cards_path,CARD_BYTES);
+    if(!cards_state||!cards_saved_valid(cards_state))goto unavailable;
+    int changed=0;cJSON *card,*op;
+    /* Reloading an idle cache is not a gateway restart. */
+    if(!cards_recovered)cJSON_ArrayForEach(card,field(cards_state,"cards")){
         if(field(card,"review")){cJSON_DeleteItemFromObjectCaseSensitive(card,"review");changed=1;}
         if(field(card,"actionReview")){cJSON_DeleteItemFromObjectCaseSensitive(card,"actionReview");changed=1;}
         cJSON_ArrayForEach(op,field(card,"operations"))if(cards_pending_state(op)){text(op,"delivery","uncertain");text(op,"error","网关已重启，请核对设备实际状态；不会自动重发");changed=1;}
         cJSON_ArrayForEach(op,field(card,"events"))if(cards_event_pending(op)){text(op,"status","uncertain");text(op,"error","网关已重启，请核对实际状态；不会自动重发");changed=1;}
     }
-    cards_pending_refresh();if(changed&&cards_save(0)){cards_loaded=-1;return 0;}return 1;
+    if(changed&&cards_save(0))goto unavailable;
+    cards_pending_refresh();
+    if(!fresh)cards_recovered=1;
+    cards_loaded=1;
+    atomic_store(&cards_idle_at,gw_now_ms()+CARD_IDLE_MS);return 1;
+unavailable:
+    cJSON_Delete(cards_state);cards_state=NULL;cards_dirty=0;
+    return 0;
 }
 static int cards_saved_valid(const cJSON *value)
 {
     if(!cards_number(value,"version",1,1)||!cJSON_IsArray(field(value,"cards"))||cJSON_GetArraySize(field(value,"cards"))>CARD_COUNT)return 0;
     const cJSON *card,*op,*entry,*row;
     cJSON_ArrayForEach(card,field(value,"cards")){
-        if(!cards_id(js(card,"id"),32)||!cards_id(js(card,"threadId"),79)||!cards_id(js(card,"turnKey"),79)||!cards_id(js(card,"key"),64)||!cards_number(card,"revision",1,1000000000)||!cards_number(card,"createdAt",0,1e12)||!cJSON_IsObject(field(card,"spec"))||!bounded_json(field(card,"spec"),16384)||!cJSON_IsObject(field(card,"bindings"))||cJSON_GetArraySize(field(card,"bindings"))>CARD_POINTS||!cJSON_IsObject(field(card,"history"))||!cJSON_IsArray(field(card,"operations"))||cJSON_GetArraySize(field(card,"operations"))>32)return 0;
+        if(!cards_id(js(card,"id"),32)||!cards_id(js(card,"threadId"),79)||!cards_id(js(card,"turnKey"),79)||!cards_id(js(card,"key"),64)||!cards_number(card,"revision",1,1000000000)||!cards_number(card,"createdAt",0,1e12)||!cJSON_IsObject(field(card,"spec"))||!bounded_json(field(card,"spec"),CARD_SPEC_BYTES)||!cJSON_IsObject(field(card,"bindings"))||cJSON_GetArraySize(field(card,"bindings"))>CARD_POINTS||!cJSON_IsObject(field(card,"history"))||!cJSON_IsArray(field(card,"operations"))||cJSON_GetArraySize(field(card,"operations"))>32)return 0;
         cJSON_ArrayForEach(entry,field(card,"bindings"))if(!entry->string||strlen(entry->string)>114||!strchr(entry->string,':')||!cJSON_IsString(entry)||strlen(entry->valuestring)!=64)return 0;
         const cJSON *metadata=field(card,"pointMeta");
         if(metadata&&(!cJSON_IsObject(metadata)||cJSON_GetArraySize(metadata)>CARD_POINTS))return 0;
@@ -78,7 +104,16 @@ static int cards_saved_valid(const cJSON *value)
             cJSON_ArrayForEach(row,entry){const cJSON *stamp=cJSON_GetArrayItem(row,0),*v=cJSON_GetArrayItem(row,1),*q=cJSON_GetArrayItem(row,2);if(!cJSON_IsArray(row)||cJSON_GetArraySize(row)!=3||!cJSON_IsNumber(stamp)||!isfinite(stamp->valuedouble)||(!cJSON_IsNull(v)&&!cJSON_IsBool(v)&&!(cJSON_IsNumber(v)&&isfinite(v->valuedouble)))||!cJSON_IsString(q)||strlen(q->valuestring)>32)return 0;}
         }
         cJSON_ArrayForEach(op,field(card,"operations"))if(!cards_id(js(op,"requestId"),64)||!cards_id(js(op,"nonce"),32)||!cards_id(js(op,"instanceId"),64)||!cards_number(op,"createdAt",0,1e12)||!cards_number(op,"deviceRequestId",0,9007199254740991.0)||!cards_string(op,"delivery",32,1)||!cJSON_IsArray(field(op,"values")))return 0;
-        if(field(card,"inputs")&&(!cJSON_IsObject(field(card,"inputs"))||!bounded_json(field(card,"inputs"),12288)))return 0;
+        const cJSON *inputs=field(card,"inputs");
+        if(inputs&&!cJSON_IsObject(inputs))return 0;
+        if(inputs&&!bounded_json(inputs,CARD_INPUT_BYTES)){
+            /* Older publishers copied defaults from a valid 16 KiB spec
+             * without checking the smaller submission budget. */
+            cJSON *defaults=cards_input_defaults(field(card,"spec"));
+            int legacy=cJSON_Compare(inputs,defaults,1);
+            cJSON_Delete(defaults);
+            if(!legacy)return 0;
+        }
         if(field(card,"stateVersion")&&!cards_number(card,"stateVersion",0,1000000000))return 0;
         if(field(card,"stepIndex")&&!cards_number(card,"stepIndex",0,5))return 0;
         if(field(card,"events")&&(!cJSON_IsArray(field(card,"events"))||cJSON_GetArraySize(field(card,"events"))>32))return 0;
@@ -114,7 +149,7 @@ static int cards_bind(cJSON *bindings,const char *instance,const char *key,int w
 #include "plugin_card_inputs.inc"
 static int cards_validate(cJSON *spec,const char *thread,cJSON *bindings,const cJSON *snapshot)
 {
-    if(!cards_keys(spec," schemaVersion  title  description  blocks  steps ")||!cards_number(spec,"schemaVersion",1,1)||!cards_string(spec,"title",160,1)||!cards_string(spec,"description",1024,0)||!bounded_json(spec,16384)||!cards_steps_valid(spec))return 0;
+    if(!cards_keys(spec," schemaVersion  title  description  blocks  steps ")||!cards_number(spec,"schemaVersion",1,1)||!cards_string(spec,"title",160,1)||!cards_string(spec,"description",1024,0)||!bounded_json(spec,CARD_SPEC_BYTES)||!cards_steps_valid(spec))return 0;
     cJSON *blocks=field(spec,"blocks"),*block;int n=cJSON_GetArraySize(blocks);if(!cJSON_IsArray(blocks)||n<1||n>16)return 0;
     cJSON_ArrayForEach(block,blocks){
         const char *type=js(block,"type"),*id=js(block,"id");if(!cards_input_id(id)||!cards_string(block,"title",160,0))return 0;
@@ -198,8 +233,8 @@ static cJSON *cards_point(cJSON *card,const char *ref,const cJSON *snapshot)
     text(result,"instanceId",instance);text(result,"key",key);text(result,"sourceName",js(in,"name"));
     int available=found&&cards_digest(instance,digest)&&!strcmp(digest,js(field(card,"bindings"),ref));flag(result,"available",available);
     const char *meta_keys[]={"sourceName","name","type","unit"};cJSON *metadata=field(card,"pointMeta"),*saved=field(metadata,ref);
-    if(!metadata){metadata=cJSON_CreateObject();put(card,"pointMeta",metadata);}
-    if(available&&!saved){saved=cJSON_CreateObject();for(size_t i=0;i<sizeof(meta_keys)/sizeof(*meta_keys);i++)text(saved,meta_keys[i],js(result,meta_keys[i]));put(metadata,ref,saved);}
+    if(!metadata){metadata=cJSON_CreateObject();put(card,"pointMeta",metadata);cards_dirty=1;}
+    if(available&&!saved){saved=cJSON_CreateObject();for(size_t i=0;i<sizeof(meta_keys)/sizeof(*meta_keys);i++)text(saved,meta_keys[i],js(result,meta_keys[i]));put(metadata,ref,saved);cards_dirty=1;}
     if(!available){
         /* Historical numbers keep their original units and point labels after
          * a source is removed or reconfigured under the same instance ID. */
@@ -235,7 +270,7 @@ static cJSON *cards_public(cJSON *card,const cJSON *snapshot,int sample)
     cJSON_ArrayForEach(binding,bindings){
         cJSON *point=cards_point(card,binding->string,snapshot);if(!point)continue;
         cJSON *history=field(field(card,"history"),binding->string);
-        if(!history){history=cJSON_CreateArray();put(field(card,"history"),binding->string,history);}
+        if(!history){history=cJSON_CreateArray();put(field(card,"history"),binding->string,history);cards_dirty=1;}
         if(sample){
             double stamp=cJSON_IsTrue(field(point,"hasValue"))?field(point,"timestampMs")->valuedouble:(double)time(NULL)*1000;
             cJSON *last=cJSON_GetArrayItem(history,cJSON_GetArraySize(history)-1);
@@ -246,6 +281,7 @@ static cJSON *cards_public(cJSON *card,const cJSON *snapshot,int sample)
                  * observation for that timestamp instead of a stale value. */
                 if(same_stamp)cJSON_DeleteItemFromArray(history,cJSON_GetArraySize(history)-2);
                 if(cJSON_GetArraySize(history)>CARD_SAMPLES)cJSON_DeleteItemFromArray(history,0);
+                cards_dirty=1;
             }
         }
         put(point,"history",cJSON_Duplicate(history,1));cJSON_AddItemToArray(points,point);
@@ -254,10 +290,12 @@ static cJSON *cards_public(cJSON *card,const cJSON *snapshot,int sample)
 }
 cJSON *plugins_conversation_cards(const char *thread)
 {
-    cJSON *out=cJSON_CreateArray();if(initialized!=1||!cards_id(thread,79)||!cards_init())return out;
+    if(initialized!=1||!cards_id(thread,79))return cJSON_CreateArray();
+    if(!cards_init())return NULL;
+    cJSON *out=cJSON_CreateArray();
     cJSON *snapshot=plugin_runtime_snapshot(),*card;int changed=0;
     cJSON_ArrayForEach(card,field(cards_state,"cards"))if(!strcmp(js(card,"threadId"),thread)){changed|=cards_refresh_operations(card,snapshot);cJSON_AddItemToArray(out,cards_public(card,snapshot,1));}
-    if(changed||(cJSON_GetArraySize(out)&&gw_now_ms()-cards_saved_at>=5000))(void)cards_save(changed);
+    cards_flush_samples(changed);
     cards_pending_refresh();cJSON_Delete(snapshot);return out;
 }
 int plugins_cards_release_thread(const char *thread)
@@ -286,10 +324,16 @@ static int cards_publish(const cJSON *req,const char *thread,const char *turn,cJ
     cJSON_ArrayForEach(op,field(card,"events"))if(cards_event_pending(op))return error(out,409,"请等待当前操作完成后更新卡片");
     cJSON *spec=cJSON_Duplicate(field(req,"card"),1),*bindings=cJSON_CreateObject(),*snapshot=plugin_runtime_snapshot();
     if(!cards_validate(spec,thread,bindings,snapshot)){cJSON_Delete(spec);cJSON_Delete(bindings);cJSON_Delete(snapshot);return error(out,400,"卡片组件、来源、权限或内容大小无效");}
+    cJSON *defaults=cards_input_defaults(spec);
+    if(!defaults||!bounded_json(defaults,CARD_INPUT_BYTES)){
+        cJSON_Delete(defaults);cJSON_Delete(spec);cJSON_Delete(bindings);cJSON_Delete(snapshot);
+        return error(out,400,"卡片默认填写内容超过 12 KiB，请减少默认值或拆分卡片");
+    }
     cJSON *before=cJSON_Duplicate(cards_state,1);
-    if(!card){char id[33];if(pf_id(id)){cJSON_Delete(spec);cJSON_Delete(bindings);cJSON_Delete(snapshot);cJSON_Delete(before);return error(out,503,"无法生成卡片标识");}card=cJSON_CreateObject();text(card,"id",id);text(card,"threadId",thread);text(card,"turnKey",turn);text(card,"key",js(req,"key"));put(card,"revision",cJSON_CreateNumber(0));put(card,"createdAt",cJSON_CreateNumber((double)time(NULL)));put(card,"operations",cJSON_CreateArray());cJSON_AddItemToArray(list,card);}
+    if(!card){char id[33];if(pf_id(id)){cJSON_Delete(defaults);cJSON_Delete(spec);cJSON_Delete(bindings);cJSON_Delete(snapshot);cJSON_Delete(before);return error(out,503,"无法生成卡片标识");}card=cJSON_CreateObject();text(card,"id",id);text(card,"threadId",thread);text(card,"turnKey",turn);text(card,"key",js(req,"key"));put(card,"revision",cJSON_CreateNumber(0));put(card,"createdAt",cJSON_CreateNumber((double)time(NULL)));put(card,"operations",cJSON_CreateArray());cJSON_AddItemToArray(list,card);}
     cJSON *targets=cards_targets(spec);int same=cJSON_Compare(field(card,"spec"),spec,1)&&cJSON_Compare(field(card,"bindings"),bindings,1)&&cJSON_Compare(field(card,"targets"),targets,1);
-    if(!same){put(card,"revision",cJSON_CreateNumber(field(card,"revision")->valuedouble+1));put(card,"history",cJSON_CreateObject());cJSON_DeleteItemFromObjectCaseSensitive(card,"pointMeta");put(card,"inputs",cards_input_defaults(spec));put(card,"stateVersion",cJSON_CreateNumber(0));put(card,"stepIndex",cJSON_CreateNumber(0));flag(card,"complete",0);cJSON_DeleteItemFromObjectCaseSensitive(card,"review");cJSON_DeleteItemFromObjectCaseSensitive(card,"actionReview");}
+    if(!same){put(card,"revision",cJSON_CreateNumber(field(card,"revision")->valuedouble+1));put(card,"history",cJSON_CreateObject());cJSON_DeleteItemFromObjectCaseSensitive(card,"pointMeta");put(card,"inputs",defaults);put(card,"stateVersion",cJSON_CreateNumber(0));put(card,"stepIndex",cJSON_CreateNumber(0));flag(card,"complete",0);cJSON_DeleteItemFromObjectCaseSensitive(card,"review");cJSON_DeleteItemFromObjectCaseSensitive(card,"actionReview");}
+    else cJSON_Delete(defaults);
     put(card,"targets",targets);
     if(*cards_turn_id&&strlen(cards_turn_id)<80)text(card,"turnId",cards_turn_id);   /* the latest publish places it */
     put(card,"spec",spec);put(card,"bindings",bindings);put(card,"updatedAt",cJSON_CreateNumber((double)time(NULL)));*out=cards_public(card,snapshot,1);cJSON_Delete(snapshot);
@@ -389,9 +433,80 @@ static int cards_prepare_service(const cJSON *req,const char *thread,const char 
     code=cards_publish(publish,thread,turn,out);cJSON_Delete(publish);return code;
 }
 #include "plugin_card_actions.inc"
+static int cards_busy(const cJSON *card)
+{
+    const cJSON *op;
+    cJSON_ArrayForEach(op,field(card,"operations"))if(cards_pending_state(op))return 1;
+    cJSON_ArrayForEach(op,field(card,"events"))if(cards_event_pending(op))return 1;
+    double now=(double)time(NULL);
+    return cJSON_GetNumberValue(field(field(card,"review"),"expiresAt"))>=now ||
+           cJSON_GetNumberValue(field(field(card,"actionReview"),"expiresAt"))>=now;
+}
+/* Settings needs only an inventory. Listing it must not sample devices or
+ * expose form values, review tokens or operation details. */
+static int cards_inventory(cJSON **out)
+{
+    *out=cJSON_CreateObject();
+    cJSON_AddNumberToObject(*out,"limit",CARD_COUNT);
+    cJSON *items=cJSON_AddArrayToObject(*out,"cards"),*card;
+    cJSON_ArrayForEach(card,field(cards_state,"cards")){
+        cJSON *item=cJSON_CreateObject();
+        text(item,"id",js(card,"id"));text(item,"threadId",js(card,"threadId"));
+        text(item,"title",js(field(card,"spec"),"title"));
+        put(item,"createdAt",cJSON_Duplicate(field(card,"createdAt"),1));
+        put(item,"revision",cJSON_Duplicate(field(card,"revision"),1));
+        cJSON_AddNumberToObject(item,"stateVersion",field(card,"stateVersion")?field(card,"stateVersion")->valuedouble:0);
+        cJSON_AddNumberToObject(item,"receipts",cJSON_GetArraySize(field(card,"operations"))+cJSON_GetArraySize(field(card,"events")));
+        flag(item,"busy",cards_busy(card));
+        cJSON_AddItemToArray(items,item);
+    }
+    return 0;
+}
+static int cards_remove(const cJSON *req,cJSON **out)
+{
+    const cJSON *items=field(req,"cards"),*item;
+    cJSON *list=field(cards_state,"cards"),*selected[CARD_COUNT]={0};
+    int n=cJSON_GetArraySize(list);
+    if(!cJSON_IsTrue(field(req,"confirm"))||!cJSON_IsArray(items)||
+       !cJSON_GetArraySize(items)||cJSON_GetArraySize(items)>CARD_COUNT)
+        return error(out,400,"请选择卡片并确认删除");
+    cJSON_ArrayForEach(item,items){
+        int i=0;cJSON *card;
+        cJSON_ArrayForEach(card,list){
+            if(!strcmp(js(card,"id"),js(item,"id")))break;
+            i++;
+        }
+        if(!card||i>=CARD_COUNT||selected[i]||strcmp(js(card,"threadId"),js(item,"threadId"))||
+           cJSON_GetNumberValue(field(item,"revision"))!=cJSON_GetNumberValue(field(card,"revision"))||
+           !cards_state_revision(card,item)||
+           cJSON_GetNumberValue(field(item,"receipts"))!=cJSON_GetArraySize(field(card,"operations"))+cJSON_GetArraySize(field(card,"events")))
+            return error(out,409,"卡片已变化，请刷新列表后重新选择");
+        if(cards_busy(card))return error(out,409,"卡片正在等待确认或执行结果，请稍后再试");
+        selected[i]=card;
+    }
+    /* Keep the detached nodes for rollback instead of copying all trends. */
+    int was_dirty=cards_dirty;
+    for(int i=n-1;i>=0;i--)if(selected[i])cJSON_DetachItemViaPointer(list,selected[i]);
+    int status=cards_save(0);
+    if(status&&status!=PF_REPLACED_UNSYNCED){
+        for(int i=0;i<n;i++)if(selected[i])cJSON_InsertItemInArray(list,i,selected[i]);
+        cards_dirty=was_dirty;
+        return error(out,503,"卡片删除未保存，请稍后重试");
+    }
+    for(int i=0;i<n;i++)cJSON_Delete(selected[i]);
+    httpd_broadcast("cards_changed","{}");
+    malloc_trim(0);
+    cards_inventory(out);
+    /* After rename readers already see the deletion. Keep the same tree
+     * dirty so the next flush retries durability, never the deletion. */
+    if(status==PF_REPLACED_UNSYNCED)flag(*out,"syncPending",1);
+    return 0;
+}
 static int cards_action(const cJSON *req,cJSON **out,int agent)
 {
     if(!cards_init())return error(out,503,"卡片存储不可用");
+    if(!agent&&!strcmp(js(req,"action"),"card.manage"))return cards_inventory(out);
+    if(!agent&&!strcmp(js(req,"action"),"card.remove"))return cards_remove(req,out);
     char current[80],turn[80];int active=cx_cards_context(current,sizeof(current),turn,sizeof(turn),cards_turn_id,sizeof(cards_turn_id));
     const char *action=js(req,"action"),*thread=agent?current:js(req,"threadId");
     if(agent&&!active)return error(out,409,"没有正在运行的网关对话");
@@ -401,9 +516,21 @@ static int cards_action(const cJSON *req,cJSON **out,int agent)
     if(agent&&!strcmp(action,"card.publish"))return cards_publish(req,thread,turn,out);
     if(agent&&!strcmp(action,"card.prepare_service"))return cards_prepare_service(req,thread,turn,out);
     cJSON *card=cards_find(js(req,"id"));if(!card||strcmp(js(card,"threadId"),thread))return error(out,404,"卡片不存在");
-    if(!strcmp(action,"card.get")){cJSON *snapshot=plugin_runtime_snapshot();int changed=cards_refresh_operations(card,snapshot);*out=cards_public(card,snapshot,1);cJSON_Delete(snapshot);cards_pending_refresh();if(changed||gw_now_ms()-cards_saved_at>=5000)(void)cards_save(changed);return 0;}
+    if(!strcmp(action,"card.get")){cJSON *snapshot=plugin_runtime_snapshot();int changed=cards_refresh_operations(card,snapshot);*out=cards_public(card,snapshot,1);cJSON_Delete(snapshot);cards_pending_refresh();cards_flush_samples(changed);return 0;}
     if(agent)return error(out,403,"操作必须由用户在卡片中确认");
     if(!cards_number(req,"revision",1,1000000000)||field(req,"revision")->valuedouble!=field(card,"revision")->valuedouble)return error(out,409,"卡片已更新，请重新载入并核对");
+    if(!strcmp(action,"card.cancel_review")){
+        /* Cancel only the review opened by this browser. A newer review
+         * from another tab and any already submitted writes stay intact. */
+        const char *nonce=js(req,"nonce");
+        if(!*nonce)return error(out,400,"卡片操作不可用");
+        const char *key=!strcmp(js(field(card,"review"),"nonce"),nonce)?"review":"actionReview";
+        if(!strcmp(js(field(card,key),"nonce"),nonce)){
+            cJSON_DeleteItemFromObjectCaseSensitive(card,key);
+            if(cards_save(0))return error(out,503,"卡片保存失败");
+        }
+        *out=cJSON_CreateObject();return 0;
+    }
     if(!strcmp(action,"card.options")){
         const cJSON *b=cards_block(card,js(req,"blockId")),*f=cards_field(field(b,!strcmp(js(b,"type"),"form")?"fields":"columns"),js(req,"fieldId"));
         if(!f||!*js(f,"optionsFrom")||!cards_string(req,"query",160,0)||(field(req,"selected")&&(!cJSON_IsArray(field(req,"selected"))||cJSON_GetArraySize(field(req,"selected"))>64))||(field(req,"offset")&&(!cards_number(req,"offset",0,1000000)||floor(field(req,"offset")->valuedouble)!=field(req,"offset")->valuedouble)))return error(out,400,"卡片选项字段无效");
@@ -432,16 +559,35 @@ static int cards_action(const cJSON *req,cJSON **out,int agent)
 typedef struct {disk_job job;} cards_scan_job;
 static void cards_scan_run(disk_job *job)
 {
-    (void)job;if(!cards_init())return;cJSON *snapshot=plugin_runtime_snapshot(),*card;int changed=0;
-    cJSON_ArrayForEach(card,field(cards_state,"cards"))changed|=cards_refresh_operations(card,snapshot);
-    if(changed)(void)cards_save(1);
-    cards_pending_refresh();cJSON_Delete(snapshot);
+    (void)job;
+    if(cards_loaded!=1)return;
+    cJSON *card;
+    if(atomic_load(&cards_pending)){
+        cJSON *snapshot=plugin_runtime_snapshot();int changed=0;
+        cJSON_ArrayForEach(card,field(cards_state,"cards"))changed|=cards_refresh_operations(card,snapshot);
+        if(changed)(void)cards_save(1);
+        cards_pending_refresh();cJSON_Delete(snapshot);
+    }
+    /* Only the storage worker owns the tree. Recheck the deadline here:
+     * another request may have used it since the scan was queued. */
+    if(atomic_load(&cards_pending)||gw_now_ms()<atomic_load(&cards_idle_at))return;
+    cJSON_ArrayForEach(card,field(cards_state,"cards"))if(cards_busy(card))return;
+    if(cards_dirty&&cards_save(0)){
+        atomic_store(&cards_idle_at,gw_now_ms()+CARD_IDLE_MS);
+        return;
+    }
+    atomic_store(&cards_idle_at,0);
+    cJSON_Delete(cards_state);cards_state=NULL;cards_loaded=0;
+    malloc_trim(0);
 }
 static void cards_scan_destroy(disk_job *job){atomic_store(&cards_scanning,0);free(job);}
 static void cards_scan_complete(disk_job *job){(void)job;}
 static void plugins_cards_tick(void)
 {
-    if(!atomic_load(&cards_pending)||atomic_load(&cards_scanning)||gw_now_ms()<cards_next_tick)return;
-    cards_next_tick=gw_now_ms()+1000;
+    long long idle=atomic_load(&cards_idle_at);
+    if(!idle||atomic_load(&cards_scanning))return;
+    long long now=gw_now_ms();
+    if(now<cards_next_tick||(!atomic_load(&cards_pending)&&now<idle))return;
+    cards_next_tick=now+1000;
     cards_scan_job *job=calloc(1,sizeof(*job));if(!job)return;job->job=(disk_job){.deadline=gw_now_ms()+10000,.detached=1,.charge=sizeof(*job),.run=cards_scan_run,.complete=cards_scan_complete,.destroy=cards_scan_destroy};atomic_store(&cards_scanning,1);if(disk_submit(&job->job))cards_scan_destroy(&job->job);
 }

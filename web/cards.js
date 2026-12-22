@@ -148,6 +148,13 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
     if(op.exceptionCode)text+=" · "+tr("异常码")+" "+op.exceptionCode;
     if(op.error)text+=" · "+tr(op.error);return text;
   }
+  async function cancelReview(record,review,error){
+    if(!review||record.busy)return;
+    record.busy=true;record.update();error.textContent="";
+    try{await request({...base(record),action:"card.cancel_review",nonce:review.nonce});}
+    catch(e){if(alive(record))error.textContent=tr(e.message);}
+    finally{record.busy=false;if(alive(record))record.update();}
+  }
   function renderWrite(record,block,host){
     const form=el("form","gc-write"),inputs=new Map(),currents=new Map(),error=el("p","gc-error"),reviewHost=el("div","gc-review"),result=el("div","gc-result"),history=el("details","gc-receipts"),historyBody=el("div");
     error.setAttribute("role","status");reviewHost.hidden=true;history.append(label("summary","","查看执行记录"),historyBody);
@@ -158,14 +165,19 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
       if(bool){for(const [value,title] of [["0","关闭"],["1","开启"]]){const option=label("option","",title);option.value=value;input.append(option);}input.value=p.value?"1":"0";}
       else{input.type="number";input.step="any";input.required=true;input.value=Number.isFinite(p.value)?String(p.value):"";}
       uiAttr(input,"aria-label",()=>(point?.name||p.key)+" · "+tr("拟写入值"));
-      input.oninput=()=>{record.editing=true;review=null;reviewHost.replaceChildren();reviewHost.hidden=true;};
-      field.append(name,currentValue,label("span","gc-muted","拟写入值"),input);fields.append(field);inputs.set(p.key,{input,bool});currents.set(p.key,currentValue);
+      inputs.set(p.key,{input,bool,original:input.value});
+      input.oninput=()=>{
+        if([...inputs.values()].some(x=>x.input.value!==x.original))record.writeDrafts.add(block.id);
+        else record.writeDrafts.delete(block.id);
+        review=null;reviewHost.replaceChildren();reviewHost.hidden=true;
+      };
+      field.append(name,currentValue,label("span","gc-muted","拟写入值"),input);fields.append(field);currents.set(p.key,currentValue);
     }
     const read=()=>[...inputs].map(([key,{input,bool}])=>{if(!input.checkValidity())throw new Error(tr("请输入有效的拟写入值"));const value=bool?input.value==="1":Number(input.value);if(!bool&&!Number.isFinite(value))throw new Error(tr("请输入有效的拟写入值"));return {key,value};});
     let review=null,attempt=null;
     const check=button("核对写入",async()=>{
       if(record.busy||record.stale)return;let values;try{values=read();}catch(e){error.textContent=e.message;return;}
-      record.busy=true;record.editing=true;record.update();error.textContent="";
+      record.busy=true;record.update();error.textContent="";
       try{
         const response=await request({action:"card.review",threadId:record.view.id,id:record.card.id,revision:record.revision,blockId:block.id,values});
         if(!record.root.isConnected)return;
@@ -181,11 +193,16 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
       record.busy=true;record.update();error.textContent="";
       try{
         const card=await request({action:"card.execute",threadId:record.view.id,id:record.card.id,revision:record.revision,nonce:review.nonce,requestId:attempt,confirm:true});
-        if(!record.root.isConnected)return;record.card=card;record.editing=false;review=null;reviewHost.replaceChildren();reviewHost.hidden=true;
+        if(!record.root.isConnected)return;record.card=card;record.writeDrafts.delete(block.id);
+        for(const item of inputs.values())item.original=item.input.value;
+        review=null;reviewHost.replaceChildren();reviewHost.hidden=true;
       }catch(e){if(record.root.isConnected){error.textContent=tr("请求结果未确认，请刷新卡片核对；不会自动重发。");review=null;reviewHost.replaceChildren();reviewHost.hidden=true;}}
       finally{record.busy=false;record.update();void refresh(record.view);}
     });
-    const cancel=button("取消核对",()=>{review=null;reviewHost.replaceChildren();reviewHost.hidden=true;record.update();});
+    const cancel=button("取消核对",()=>{
+      const previous=review;review=null;reviewHost.replaceChildren();reviewHost.hidden=true;
+      void cancelReview(record,previous,error);
+    });
     const controls=el("div","gc-actions");controls.append(check,cancel);form.append(el("p","gc-source",(pointFor(record.card,block.instanceId,block.points?.[0]?.key)?.sourceName||block.instanceId)),fields,label("p","gc-muted","排队不代表写入成功，结果以设备回执和实际采集为准。"),controls,error,reviewHost,result,history);form.onsubmit=e=>e.preventDefault();host.append(form);
     return card=>{
       const historyOps=(card.operations||[]).filter(o=>o.blockId===block.id),operations=historyOps.filter(o=>(o.cardRevision??1)===record.revision&&(!o.instanceId||o.instanceId===block.instanceId)),busy=(card.operations||[]).some(pending);
@@ -339,7 +356,10 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
       try{const response=await request({...base(record),action:"card.action_execute",nonce:review.nonce,requestId:requestId(),confirm:true});record.controlReview=null;if(accept(record,response.card)){const event=response.card.events?.find(e=>e.requestId===response.requestId);if(event?.continue&&event.status!=="running"&&response.message)await feedback(record,event,response.message);}}
       catch(e){record.controlReview=null;if(alive(record))record.error.textContent=tr("操作结果未确认，请刷新卡片核对；不会自动重发。");}
       finally{record.busy=false;if(alive(record))record.update();void refresh(record.view);}
-    }),cancel=button("取消操作",()=>{record.controlReview=null;record.update();});
+    }),cancel=button("取消操作",()=>{
+      const previous=record.controlReview;record.controlReview=null;
+      void cancelReview(record,previous,record.error);
+    });
     return card=>{
       const running=(card.events||[]).some(e=>e.status==="running"),review=record.controlReview?.blockId===block.id?record.controlReview:null;
       for(const {action,node} of buttons){const unavailable=action.instanceId&&(card.targets||[]).some(t=>t.instanceId===action.instanceId&&!t.available);node.disabled=record.busy||record.stale||running||!!review||unavailable;}
@@ -368,6 +388,8 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
   function renderRecord(view,card){
     const root=el("article","gc-card"),header=el("header","gc-header"),title=el("h2","",card.spec.title),changed=label("p","gc-warning","卡片已有更新，请载入后重新核对。"),reload=button("载入更新",()=>{record.editing=false;record.stale=false;view.cardRecords.delete(card.id);render(view,view.cards);});
     const record={root,view,card,authEpoch:store.authEpoch,revision:card.revision,stateVersion:card.stateVersion||0,editing:false,busy:false,stale:false,draftSerial:0,updates:[],inputs:new Map(),error:el("p","gc-error")};root.setAttribute("aria-label",card.spec.title);header.append(title);root.append(header);if(card.spec.description)root.append(el("p","gc-description",card.spec.description));
+    record.writeDrafts=new Set();
+    record.hasDraft=()=>record.editing||record.busy||record.writeDrafts.size>0||!!store.serviceCardEditing?.(root);
     changed.hidden=reload.hidden=true;root.append(changed,reload);
     const steps=card.spec.steps,index=card.stepIndex||0;
     if(steps){
@@ -409,7 +431,7 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
       if(!valid(card)){nodes.push(label("p","gc-error","卡片数据无效"));continue;}
       let record=view.cardRecords.get(card.id);
       if(record&&card.revision<record.revision){nodes.push(record.root);continue;}
-      if(record&&(record.revision!==card.revision||record.stateVersion!==(card.stateVersion||0))){if(record.editing||record.busy)record.stale=true;else{view.cardRecords.delete(card.id);record=null;}}
+      if(record&&(record.revision!==card.revision||record.stateVersion!==(card.stateVersion||0))){if(record.hasDraft())record.stale=true;else{view.cardRecords.delete(card.id);record=null;}}
       if(!record){record=renderRecord(view,card);view.cardRecords.set(card.id,record);}else record.card=card;
       record.update();record.root.dataset.turnId=typeof card.turnId==="string"?card.turnId:"";nodes.push(record.root);
     }
@@ -446,16 +468,29 @@ export function init({el,api,store,elms,tr,uiText,uiAttr,uiLocale,mountService,c
     view.cardsNode.hidden=!tail.length;
   }
   async function mount(view,cards){
-    const requestEpoch=epoch,authEpoch=store.authEpoch;if(cards?.length)await ensureStyles();
-    if(requestEpoch!==epoch||authEpoch!==store.authEpoch||store.views.get(view.id)!==view)return;
+    const requestEpoch=epoch,authEpoch=store.authEpoch,version=view.cardsEpoch;if(cards?.length)await ensureStyles();
+    if(requestEpoch!==epoch||authEpoch!==store.authEpoch||store.views.get(view.id)!==view||version!==view.cardsEpoch)return;
     view.cards=Array.isArray(cards)?cards:[];if(store.curThreadId===view.id)current=view;render(view,view.cards);schedule();
   }
   async function refresh(view=current){
     if(!view||view.cardsRequest||store.views.get(view.id)!==view)return;
-    const requestEpoch=epoch,authEpoch=store.authEpoch;view.cardsRequest=true;
-    try{const data=await request({action:"card.list",threadId:view.id});if(requestEpoch===epoch&&authEpoch===store.authEpoch&&store.views.get(view.id)===view)await mount(view,data.cards);}
-    catch(e){if(requestEpoch===epoch&&authEpoch===store.authEpoch&&view.cardsNode?.isConnected){let error=view.cardsNode.querySelector(":scope > .gc-load-error");if(!error){error=el("p","gc-load-error gc-error");view.cardsNode.append(error);}error.textContent=tr("卡片刷新失败，保留当前内容和未提交修改。")+" "+tr(e.message);view.cardsNode.hidden=false;}}
-    finally{view.cardsRequest=false;if(requestEpoch===epoch)schedule();}
+    const requestEpoch=epoch,authEpoch=store.authEpoch,version=view.cardsEpoch;
+    const active=()=>requestEpoch===epoch&&authEpoch===store.authEpoch&&store.views.get(view.id)===view;
+    view.cardsRequest=true;
+    try{
+      const data=await request({action:"card.list",threadId:view.id});
+      if(active()&&version===view.cardsEpoch){view.cardsStale=false;await mount(view,data.cards);}
+    }catch(e){
+      if(active()&&version===view.cardsEpoch&&view.cardsNode?.isConnected){
+        let error=view.cardsNode.querySelector(":scope > .gc-load-error");
+        if(!error){error=el("p","gc-load-error gc-error");view.cardsNode.append(error);}
+        error.textContent=tr("卡片刷新失败，保留当前内容和未提交修改。")+" "+tr(e.message);view.cardsNode.hidden=false;
+      }
+    }finally{
+      view.cardsRequest=false;
+      if(active()&&version!==view.cardsEpoch&&view.id===store.curThreadId)void refresh(view);
+      else if(requestEpoch===epoch)schedule();
+    }
   }
   function activate(view){current=view;clearTimeout(timer);if(view?.cards?.length)schedule(0);if(view?.cards?.some(card=>card.spec?.blocks?.some(b=>b.type==="service")))store.refreshPlugins?.();}
   function reset(){epoch++;clearTimeout(timer);timer=null;current=null;for(const view of store.views.values()){view.cardRecords?.clear();view.cards=[];view.cardsNode?.replaceChildren();if(view.cardsNode)view.cardsNode.hidden=true;for(const host of view.node?.querySelectorAll(":scope > .turn-cards")||[])host.remove();}}

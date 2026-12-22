@@ -106,7 +106,7 @@ cJSON *pf_json(const char *path, size_t max)
     free(data);
     return result;
 }
-int pf_write(const char *path, const void *bytes, size_t size)
+int pf_replace(const char *path, const void *bytes, size_t size)
 {
     char temp[PATH_MAX], parent[PATH_MAX];
     if (snprintf(temp, sizeof(temp), "%s.tmp", path) >= (int)sizeof(temp) || strlen(path) >= sizeof(parent))
@@ -142,10 +142,14 @@ int pf_write(const char *path, const void *bytes, size_t size)
     }
     fd = open(parent, O_DIRECTORY | O_CLOEXEC);
     if (fd < 0)
-        return -1;
+        return PF_REPLACED_UNSYNCED;
     error = fsync(fd);
     close(fd);
-    return error;
+    return error ? PF_REPLACED_UNSYNCED : 0;
+}
+int pf_write(const char *path, const void *bytes, size_t size)
+{
+    return pf_replace(path, bytes, size) ? -1 : 0;
 }
 int pf_save(const char *path, const cJSON *value)
 {

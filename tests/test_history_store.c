@@ -701,6 +701,15 @@ int main(void)
     c = query(s, temp, HS_OK); assert(c.n == 1202);
     assert(!hs_latest(s, temp, &l) && l.observed.epoch == 2 && l.good.epoch == 2 && l.duplicates == 2);
 
+    /* A damaged sealed index falls back to blocks, then seals and reloads cleanly. */
+    assert(!hs_close(s));
+    flip_byte(idx0, 48);
+    s = open_store(&conf);
+    assert(query(s, temp, HS_OK).n == 1202 && query(s, press, HS_OK).n == 1200);
+    assert(!hs_checkpoint(s, now + 3000) && !access(idx0, F_OK));
+    assert(!hs_close(s)); s = open_store(&conf);
+    assert(query(s, temp, HS_OK).n == 1202 && query(s, press, HS_OK).n == 1200);
+
     /* Crash after commits but before a checkpoint: committed samples replay once, pending ones are lost. */
     int64_t t = now + 5000; uint64_t seq = 1;
     for (int i = 0; i < 300; i++, t += 1000) { hs_sample x = mk(temp, PC_VALUE_F32, 2, ++seq, t, i, PC_VALUE_GOOD, 1); assert(!hs_append(s, &x, 1, t)); if (i % 10 == 9) assert(!hs_tick(s, t)); }

@@ -21,6 +21,34 @@ void plugin_spool_close_async(plugin_spool *); /* transfers pending writes to th
 void plugin_spool_flush_all(void); /* service shutdown, after stopping the producers */
 /* 1 kept; 0 refused (too large or below the free-space floor); -1 the disk failed. */
 int plugin_spool_append(plugin_spool *, const plugin_spool_message *, uint64_t now_ms);
+/* Independent FIFOs sharing one byte limit. Include the destination in queues. */
+int plugin_spool_append_shared(plugin_spool *, const plugin_spool_message *, uint64_t now_ms,
+                               plugin_spool *const *queues, size_t count);
+/* While HTTP is draining a FIFO, retry sampling after its next confirmation
+ * if admitting a new record would otherwise evict history. */
+#define PLUGIN_SPOOL_DEFER (-2)
+int plugin_spool_append_draining(plugin_spool *, const plugin_spool_message *, uint64_t now_ms,
+                                 plugin_spool *const *queues, size_t count);
+/* An operator retry must not evict history merely to reserve a live head. */
+int plugin_spool_append_if_room(plugin_spool *, const plugin_spool_message *, uint64_t now_ms,
+                                plugin_spool *const *queues, size_t count);
+int plugin_spool_partition_name(const char *name);
+int plugin_spool_at(const plugin_spool *, const char *directory);
+/* HTTP hands out one record at a time. Returns true if this sequence was
+ * already attempted. The watermark follows the normal checkpoint policy. */
+int plugin_spool_attempt(plugin_spool *, uint64_t sequence);
+/* Single-reader HTTP queues only. Move the selected head to another
+ * partition, or discard it (NULL topic). Consumes the read reservation
+ * even on failure. Required moves stay held until the destination recovers.
+ * Topics are unique, printable, space-free tokens shorter than 160 bytes. */
+int plugin_spool_move(plugin_spool *from, uint64_t sequence, plugin_spool *to,
+                      const char *topic, unsigned qos, int required, uint64_t now,
+                      plugin_spool *const *queues, size_t count);
+int plugin_spool_held(const plugin_spool *);
+int plugin_spool_resume(plugin_spool *from, plugin_spool *to, uint64_t now,
+                        plugin_spool *const *queues, size_t count);
+int plugin_spool_last_topic(const plugin_spool *s, char *topic, size_t size);
+int plugin_spool_writable(plugin_spool *s);
 /* The next message not yet handed out (at most PLUGIN_SPOOL_WINDOW outstanding); the topic and payload point into buffer. */
 int plugin_spool_next(plugin_spool *, plugin_spool_message *, uint64_t *sequence, uint8_t *buffer, size_t size);
 void plugin_spool_done(plugin_spool *, uint64_t sequence);   /* acknowledged, or written at QoS 0 */

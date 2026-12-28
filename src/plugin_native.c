@@ -2,6 +2,7 @@
  * Connection state stays on the event owner; MQTT uses the shared work queue. */
 #include "plugin_native.h"
 #include "plugin_mqtt.h"
+#include "plugin_http_client.h"
 #include "plugin_broker.h"
 #include "plugin_modbus_server.h"
 #include "plugin_mc.h"
@@ -20,6 +21,7 @@ struct plugin_native {
     plugin_s7 *s7;
     plugin_ua *ua;
     plugin_mqtt *mqtt;
+    plugin_http_client *http;
     plugin_broker *broker;
     plugin_modbus_server *server;
     cJSON *definition, *values;
@@ -65,6 +67,7 @@ static int native_validate(const cJSON *d,char *error,size_t size,int draft)
     if(cJSON_IsObject(d)&&!strcmp(str(d,"protocol"),"melsec-mc")) return plugin_mc_validate(d,error,size);
     if(cJSON_IsObject(d)&&(!strcmp(str(d,"protocol"),"modbus-tcp-server")||!strcmp(str(d,"protocol"),"modbus-rtu-slave"))) return plugin_modbus_server_validate(d,error,size);
     if(cJSON_IsObject(d)&&!strcmp(str(d,"protocol"),"mqtt-broker")) return plugin_broker_validate(d,error,size);
+    if(!strcmp(str(d,"protocol"),"http-client")) return plugin_http_validate(d,error,size);
     if (cJSON_IsObject(d)&&!strcmp(str(d,"protocol"),"mqtt-client")) return plugin_mqtt_validate(d,error,size,draft);
     if (!cJSON_IsObject(d)|| (strcmp(str(d,"protocol"),"modbus-rtu")&&strcmp(str(d,"protocol"),"modbus-tcp")&&strcmp(str(d,"protocol"),"modbus-dialin")))
         return fail(error,size,"请选择支持的内置协议");
@@ -117,6 +120,7 @@ int plugin_native_config(const cJSON *d,const cJSON *c,char *error,size_t size)
     if(!strcmp(str(d,"protocol"),"melsec-mc")) return plugin_mc_config(d,c,error,size);
     if((!strcmp(str(d,"protocol"),"modbus-tcp-server")||!strcmp(str(d,"protocol"),"modbus-rtu-slave"))) return plugin_modbus_server_config(str(d,"protocol"),c,error,size);
     if(!strcmp(str(d,"protocol"),"mqtt-broker")) return plugin_broker_config(c,error,size);
+    if(!strcmp(str(d,"protocol"),"http-client")) return plugin_http_config(c,error,size);
     if(!strcmp(str(d,"protocol"),"mqtt-client")) return plugin_mqtt_config(c,error,size);
     if(!strcmp(str(d,"protocol"),"modbus-dialin")) return dialin_config(c,error,size);
     int tcp=!strcmp(str(d,"protocol"),"modbus-tcp");
@@ -158,6 +162,7 @@ cJSON *plugin_native_schema(const char *protocol)
     if(!strcmp(protocol,"melsec-mc")) return plugin_mc_schema();
     if((!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"))) return plugin_modbus_server_schema(protocol);
     if(!strcmp(protocol,"mqtt-broker")) return plugin_broker_schema();
+    if(!strcmp(protocol,"http-client")) return plugin_http_schema();
     if(!strcmp(protocol,"mqtt-client")) return plugin_mqtt_schema();
     if(!strcmp(protocol,"modbus-dialin")) return dialin_schema();
     const char *rtu="{\"type\":\"object\",\"title\":\"串口\",\"required\":[\"transport\",\"path\",\"baud\",\"dataBits\",\"parity\",\"stopBits\"],\"properties\":{\"transport\":{\"type\":\"string\",\"title\":\"传输方式\",\"enum\":[\"serial\"],\"default\":\"serial\"},\"path\":{\"type\":\"string\",\"title\":\"串口\",\"format\":\"serial-port\"},\"baud\":{\"type\":\"integer\",\"title\":\"波特率\",\"enum\":[1200,2400,4800,9600,19200,38400,57600,115200],\"default\":9600},\"dataBits\":{\"type\":\"integer\",\"title\":\"数据位\",\"enum\":[8],\"default\":8},\"parity\":{\"type\":\"string\",\"title\":\"校验\",\"enum\":[\"none\",\"even\",\"odd\"],\"default\":\"none\"},\"stopBits\":{\"type\":\"integer\",\"title\":\"停止位\",\"enum\":[1,2],\"default\":1}}}";
@@ -173,13 +178,13 @@ cJSON *plugin_native_schema(const char *protocol)
 }
 int plugin_native_supported(const char *protocol)
 {
-    return !strcmp(protocol,"local-io")||!strcmp(protocol,"dlt645-2007")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
+    return !strcmp(protocol,"local-io")||!strcmp(protocol,"dlt645-2007")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")||!strcmp(protocol,"siemens-s7")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-dialin")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"http-client")||!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"));
 }
 cJSON *plugin_native_protocols(void)
 {
     cJSON *list=cJSON_CreateArray();
-    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server","local-io","dlt645-2007"};
-    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server","本机数字量 I/O","DL/T 645-2007"};
+    const char *ids[]={"modbus-rtu","modbus-tcp","modbus-dialin","mqtt-client","mqtt-broker","http-client","modbus-tcp-server","modbus-rtu-slave","melsec-mc","siemens-s7","opcua-client","opcua-server","local-io","dlt645-2007"};
+    const char *names[]={"Modbus RTU（串口）","Modbus TCP（网络）","Modbus RTU over TCP","MQTT Client","MQTT Broker","HTTP/HTTPS Client","Modbus TCP Server","Modbus RTU Slave","MELSEC MC（3E TCP）","Siemens S7（经典 TCP）","OPC UA Client","OPC UA Server","本机数字量 I/O","DL/T 645-2007"};
     for(unsigned i=0;i<sizeof(ids)/sizeof(*ids);i++) {
         cJSON *p=cJSON_CreateObject(); cJSON_AddStringToObject(p,"id",ids[i]); cJSON_AddStringToObject(p,"name",names[i]);
         cJSON_AddStringToObject(p,"connection",!strcmp(ids[i],"local-io")?"local":!strcmp(ids[i],"modbus-rtu")||!strcmp(ids[i],"dlt645-2007")||!strcmp(ids[i],"modbus-rtu-slave")?"serial":"network");
@@ -345,6 +350,11 @@ plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io 
     if(!strcmp(str(d,"protocol"),"mqtt-broker")) {
         n->broker=plugin_broker_new(c,io,owner,trial);if(!n->broker) { free(n);return NULL; }return n;
     }
+    if(!strcmp(str(d,"protocol"),"http-client")) {
+        n->http=plugin_http_new(c,io,owner,id,trial);
+        if(!n->http){free(n);return NULL;}
+        return n;
+    }
     if(!strcmp(str(d,"protocol"),"mqtt-client")) {
         n->mqtt=plugin_mqtt_new(d,c,io,owner,id,trial);
         if(!n->mqtt) { free(n); return NULL; } return n;
@@ -360,12 +370,16 @@ plugin_native *plugin_native_new(const cJSON *d,const cJSON *c,plugin_native_io 
     n->gap_ms=n->tcp?1:(unsigned)ceil(38500/baud)+1;
     return n;
 }
-void plugin_native_free(plugin_native *n) { if(n){if(n->dialin&&n->started&&!n->trial)dialin_detach(n->token);cJSON_Delete(n->config);free(n->meter);plugin_ua_free(n->ua);plugin_s7_free(n->s7);plugin_mc_free(n->mc);plugin_mqtt_free(n->mqtt);plugin_broker_free(n->broker);plugin_modbus_server_free(n->server);cJSON_Delete(n->definition);cJSON_Delete(n->values);cJSON_Delete(n->last);free(n);} }
+void plugin_native_free(plugin_native *n) { if(n){if(n->dialin&&n->started&&!n->trial)dialin_detach(n->token);cJSON_Delete(n->config);free(n->meter);plugin_ua_free(n->ua);plugin_s7_free(n->s7);plugin_mc_free(n->mc);plugin_http_free(n->http);plugin_mqtt_free(n->mqtt);plugin_broker_free(n->broker);plugin_modbus_server_free(n->server);cJSON_Delete(n->definition);cJSON_Delete(n->values);cJSON_Delete(n->last);free(n);} }
 void plugin_native_complete(plugin_native *n,plugin_work_item *item) { if(n&&n->ua) plugin_ua_complete(n->ua,item);else if(n&&n->mqtt) plugin_mqtt_complete(n->mqtt,item); }
 int plugin_native_stop(plugin_native *n) { if(n&&(n->local_io||n->meter)){n->stopped=1;return 0;} if(n&&n->ua) return plugin_ua_stop(n->ua); if(n&&n->s7) return plugin_s7_stop(n->s7); if(n&&n->mc) return plugin_mc_stop(n->mc); if(n&&n->broker) return plugin_broker_stop(n->broker);if(n&&n->definition){master_write_failed(n);n->stopped=1;if(n->dialin&&n->started&&!n->trial){dialin_detach(n->token);n->started=0;}}return n&&n->mqtt?plugin_mqtt_stop(n->mqtt):0; }
 void plugin_native_flush(plugin_native *n) { if(n&&n->mqtt) plugin_mqtt_flush(n->mqtt); }
 size_t plugin_native_goodbye(plugin_native *n,uint8_t *out,size_t cap,int *handle) { *handle=0; return n&&n->mqtt?plugin_mqtt_goodbye(n->mqtt,out,cap,handle):0; }
 int plugin_native_fd(const plugin_native *n) { return n&&n->ua?plugin_ua_fd(n->ua):n&&n->server?plugin_modbus_server_fd(n->server):-1; }
+int plugin_native_http_resolve(plugin_native *n,const cJSON *req)
+{
+    return n&&n->http?plugin_http_resolve(n->http,req):404;
+}
 int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,cJSON **out) {
     if(n&&n->meter) {
         if(strcmp(tool,"read_status"))return 404;
@@ -378,12 +392,13 @@ int plugin_native_call(plugin_native *n,const char *tool,const cJSON *arguments,
     if(n&&n->mc) return plugin_mc_call(n->mc,tool,arguments,out);
     if(n&&n->server) return plugin_modbus_server_call(n->server,tool,arguments,out);
     if(n&&n->broker) return plugin_broker_call(n->broker,tool,out);
+    if(n&&n->http)return 404; /* read_status is served from the runtime snapshot. */
     if(n&&n->mqtt)return plugin_mqtt_call(n->mqtt,tool,arguments,out);
     return n?master_call(n,tool,arguments,out):404;
 }
 int plugin_native_write(plugin_native *n,const pc_device_value *values,size_t count,uint64_t *id)
 {
-    if(!n||n->meter||n->server||n->broker||!count||count>PC_DEVICE_WRITE_MAX)return 2;
+    if(!n||n->meter||n->server||n->broker||n->http||!count||count>PC_DEVICE_WRITE_MAX)return 2;
     cJSON *args=cJSON_CreateObject(),*rows=cJSON_AddArrayToObject(args,"values"),*out=NULL;
     for(size_t i=0;i<count;i++) { cJSON *row=cJSON_CreateObject();cJSON_AddStringToObject(row,"key",values[i].key);cJSON_AddNumberToObject(row,"value",values[i].value);if(values[i].float32)cJSON_AddBoolToObject(row,"_float32",1);cJSON_AddItemToArray(rows,row); }
     int code=plugin_native_call(n,n->local_io?"local_io_write":n->mqtt?"mqtt_write":n->mc?"mc_write":n->s7?"s7_write":n->ua?"opcua_write":"modbus_write",args,&out);
@@ -433,6 +448,7 @@ void plugin_native_event(plugin_native *n,int event,const void *data,size_t leng
     if(n->mc) { plugin_mc_event(n->mc,event,data,length);return; }
     if(n->server) { plugin_modbus_server_event(n->server,event);return; }
     if(n->broker) { plugin_broker_event(n->broker,event);return; }
+    if(n->http) { if(event==4)plugin_http_tick(n->http);return; }
     if(n->mqtt) { plugin_mqtt_event(n->mqtt,event,data,length); return; }
     if(n->dialin) { if(event==4&&!n->started)dialin_begin(n);return; }
     if(event==4) {

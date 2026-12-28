@@ -15,7 +15,7 @@ static int source_available(const cJSON *in)
 static cJSON *source_points(const cJSON *in,const cJSON *snapshot)
 {
     const cJSON *pkg=find("plugins",js(in,"plugin")),*manifest=field(pkg,"manifest"),*rows=field(manifest,"points"),*row;
-    if(!cJSON_IsArray(rows))rows=field(field(in,"config"),"mappings");
+    if(!cJSON_IsArray(rows)||!strcmp(js(manifest,"protocol"),"http-client"))rows=field(field(in,"config"),"mappings");
     cJSON *points=cJSON_CreateArray();unsigned count=0;
     if(!source_available(in))return points;
     cJSON_ArrayForEach(row,rows) {
@@ -112,6 +112,7 @@ static cJSON *device_context(const cJSON *refs,const cJSON *snapshot,int cap,int
         if(cJSON_IsNumber(at)&&at->valuedouble>0)cJSON_AddNumberToObject(d,"lastPacketMs",at->valuedouble);
         const char *protocol=js(manifest,"protocol");
         if(!strcmp(protocol,"dlt645-2007")||!strcmp(protocol,"local-io")||!strcmp(protocol,"modbus-tcp")||!strcmp(protocol,"modbus-rtu")||!strcmp(protocol,"melsec-mc")||!strcmp(protocol,"siemens-s7")||
+           (!strcmp(protocol,"http-client")&&cJSON_GetArraySize(field(field(in,"config"),"mappings")))||
            (!strcmp(protocol,"mqtt-client")&&cJSON_GetArraySize(field(manifest,"points"))))
             flag(d,"recordsHistory",!cJSON_IsFalse(field(in,"history")));
         cJSON *tools=cJSON_AddArrayToObject(d,"tools");
@@ -165,10 +166,11 @@ static const cJSON *model_point(const char *model,const char *key)
     cJSON_ArrayForEach(p,field(field(pkg,"manifest"),"points")) if(!strcmp(js(p,"key"),key)) return p;
     return NULL;
 }
-static int report_sources_valid(const char *self,const cJSON *config,char *why,size_t size)
+static int report_sources_valid(const char *self,const cJSON *config,int http,char *why,size_t size)
 {
     const cJSON *row,*key;cJSON *snapshot=NULL;int valid=1;
     cJSON_ArrayForEach(row,field(config,"reports")) {
+        if(http&&!cJSON_GetArraySize(field(row,"points")))continue;
         const char *model=js(row,"model");
         if(*model) {
             const cJSON *pkg=find("plugins",model);
@@ -180,7 +182,7 @@ static int report_sources_valid(const char *self,const cJSON *config,char *why,s
             continue;
         }
         const char *id=js(row,"instanceId");const cJSON *in=find("instances",id);
-        if(!in||!strcmp(id,self)){snprintf(why,size,"上报的设备不存在，或者是这台 MQTT 设备本身");valid=0;break;}
+        if(!in||!strcmp(id,self)){snprintf(why,size,"上报的设备不存在，或者是当前设备本身");valid=0;break;}
         if(!source_available(in)){snprintf(why,size,"上报设备的插件未安装或已卸载");valid=0;break;}
         if(!snapshot)snapshot=plugin_runtime_snapshot();
         cJSON *points=source_points(in,snapshot);

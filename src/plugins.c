@@ -6,6 +6,7 @@
 #include "plugin_files.h"
 #include "plugin_runtime.h"
 #include "plugin_native.h"
+#include "plugin_http_client.h"
 #include "plugin_vm.h"
 #include "plugin_spool.h"
 #include "dialin.h"
@@ -74,7 +75,7 @@ static void redact_passwords(cJSON *value)
     if(cJSON_IsObject(value)||cJSON_IsArray(value)) for(cJSON *child=value->child;child;child=child->next) redact_passwords(child);
 }
 static cJSON *public_copy(const cJSON *value) { cJSON *copy=cJSON_Duplicate(value,1); redact_passwords(copy); return copy; }
-static size_t config_limit(const char *protocol) { return !strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")?49152u:!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"))?49152u:!strcmp(protocol,"mqtt-client")?65536u:8192u; }
+static size_t config_limit(const char *protocol) { return !strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")?49152u:!strcmp(protocol,"mqtt-broker")||(!strcmp(protocol,"modbus-tcp-server")||!strcmp(protocol,"modbus-rtu-slave"))?49152u:(!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"http-client"))?65536u:8192u; }
 static int has_secrets(const cJSON *value)
 {
     if(cJSON_IsObject(value)&&(*js(value,"password")||*js(value,"privateKey"))) return 1;
@@ -99,6 +100,8 @@ static void restore_config_secrets(cJSON *config,const cJSON *previous,const cha
     if(!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")) {
         if(!*js(config,"privateKey")&&field(previous,"privateKey")) put(config,"privateKey",cJSON_Duplicate(field(previous,"privateKey"),1));
         cJSON_DeleteItemFromObjectCaseSensitive(config,"privateKeySet");
+    } else if(!strcmp(protocol,"http-client")) {
+        plugin_http_restore(config,previous);
     } else if(!strcmp(protocol,"mqtt-client")) {
         if(cJSON_IsTrue(field(config,"clearPassword"))) text(config,"password","");
         else if(!*js(config,"password")&&field(previous,"password")) put(config,"password",cJSON_Duplicate(field(previous,"password"),1));
@@ -516,13 +519,13 @@ static int schema_valid_limit(const cJSON *s, const cJSON *v, unsigned depth,siz
 static int protocol_schema_valid(const cJSON *manifest,const cJSON *s,const cJSON *v)
 {
     const char *protocol=js(manifest,"protocol");
-    size_t limit=!strcmp(protocol,"mqtt-broker")?32768:!strcmp(protocol,"mqtt-client")?16384:
+    size_t limit=!strcmp(protocol,"mqtt-broker")?32768:(!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"http-client"))?16384:
         !strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server")?6144:4096;
     /* Native configuration capabilities belong to the installed runtime.
      * Refresh only configuration schemas; keep package bytes/hashes and tool
      * argument schemas intact so an existing plugin can select a new mode. */
     if(!strcmp(js(manifest,"runtime"),"native")&&s==field(manifest,"configSchema")&&
-       (!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server"))) {
+       (!strcmp(protocol,"http-client")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||!strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server"))) {
         cJSON *current=plugin_native_schema(protocol);int valid=schema_valid_limit(current,v,0,limit,0);cJSON_Delete(current);return valid;
     }
     return schema_valid_limit(s,v,0,limit,0);
@@ -1347,7 +1350,7 @@ static cJSON *public_packages(void)
         if (!entry)
             continue;
         const char *protocol=js(entry,"protocol");
-        if(!strcmp(js(entry,"runtime"),"native")&&(!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||
+        if(!strcmp(js(entry,"runtime"),"native")&&(!strcmp(protocol,"http-client")||!strcmp(protocol,"mqtt-client")||!strcmp(protocol,"mqtt-broker")||
            !strcmp(protocol,"opcua-client")||!strcmp(protocol,"opcua-server"))) put(entry,"configSchema",plugin_native_schema(protocol));
         flag(entry, "installed", cJSON_IsTrue(field(pkg, "installed")));
         flag(entry, "enabled", cJSON_IsTrue(field(pkg, "enabled")));
@@ -1906,7 +1909,7 @@ static void clean_empty_workspaces(void)
         if(!workspace_id(id)||find("tasks",id)||find("retiredTasks",id)||lookup(opening_conversations,"id",id))continue;
         if(!unlinkat(fd,id,AT_REMOVEDIR) || (errno!=ENOTEMPTY && errno!=EEXIST))continue;
         char workspace[768],manifest[896];
-        snprintf(workspace,sizeof(workspace),"%s/%s",path,id);
+        snprintf(workspace,sizeof(workspace),"%s/%.32s",path,id); /* workspace_id checks 32 hex digits. */
         snprintf(manifest,sizeof(manifest),"%s/package/gateway-plugin.json",workspace);
         cJSON *m=pf_json(manifest,16384);
         const cJSON *pkg=find("plugins",js(m,"id"));
@@ -2401,7 +2404,10 @@ static cJSON *native_manifest(const cJSON *definition)
     const char *keys[]={"id","name","version","description","protocol"};
     for(unsigned i=0;i<5;i++) text(m,keys[i],js(definition,keys[i]));
     text(m,"runtime","native");cJSON_AddNumberToObject(m,"sdkVersion",1);
-    if(!strcmp(js(m,"protocol"),"mqtt-client")) {
+    if(!strcmp(js(m,"protocol"),"http-client")) {
+        if(field(definition,"operations"))put(m,"operations",cJSON_Duplicate(field(definition,"operations"),1));
+        if(field(definition,"points"))put(m,"points",cJSON_Duplicate(field(definition,"points"),1));
+    } else if(!strcmp(js(m,"protocol"),"mqtt-client")) {
         put(m,"subscriptions",field(definition,"subscriptions")?cJSON_Duplicate(field(definition,"subscriptions"),1):cJSON_CreateArray());
         put(m,"publications",field(definition,"publications")?cJSON_Duplicate(field(definition,"publications"),1):cJSON_CreateArray());
         if(cJSON_GetArraySize(field(definition,"points")))put(m,"points",cJSON_Duplicate(field(definition,"points"),1));   /* southbound: points parsed from messages */
@@ -2416,7 +2422,7 @@ static cJSON *native_manifest(const cJSON *definition)
 static cJSON *merge_native_definition(const cJSON *original,const cJSON *definition)
 {
     cJSON *result=original?cJSON_Duplicate(original,1):cJSON_CreateObject();
-    const char *optional[]={"points","subscriptions","publications"};
+    const char *optional[]={"points","subscriptions","publications","operations"};
     for(size_t i=0;i<sizeof(optional)/sizeof(*optional);i++)
         if(!field(definition,optional[i]))cJSON_DeleteItemFromObjectCaseSensitive(result,optional[i]);
     const cJSON *entry;
@@ -2495,7 +2501,7 @@ static int native_action(const cJSON *req,cJSON **out)
         if(code==404) { cJSON_Delete(*out);*out=NULL;return error(out,404,"试读已过期"); }
         return code;
     }
-    cJSON *m=native_manifest(field(req,"definition"));char why[192];
+    cJSON *m=native_manifest(field(req,"definition"));char why[192]={0};
     if(!strcmp(action,"native.prepare")) {
         cJSON *task=find("tasks",js(req,"taskId"));
         if(!task) { cJSON_Delete(m);return error(out,404,"创建任务不存在"); }
@@ -2507,13 +2513,15 @@ static int native_action(const cJSON *req,cJSON **out)
         if(!prior)prior=field(find("plugins",js(task,"plugin")),"manifest");
         if(!*js(m,"id")) {
             const char *existing=js(prior,"id");
-            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"dlt645-2007")?"dlt645":!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
+            char generated[64];snprintf(generated,sizeof(generated),"%s-%s",!strcmp(js(m,"protocol"),"dlt645-2007")?"dlt645":!strcmp(js(m,"protocol"),"local-io")?"local-io":!strcmp(js(m,"protocol"),"opcua-client")?"ua-client":!strcmp(js(m,"protocol"),"opcua-server")?"ua-server":!strcmp(js(m,"protocol"),"mqtt-broker")?"broker":!strcmp(js(m,"protocol"),"http-client")?"http":!strcmp(js(m,"protocol"),"mqtt-client")?"mqtt":!strcmp(js(m,"protocol"),"siemens-s7")?"s7":!strcmp(js(m,"protocol"),"melsec-mc")?"melsec":"modbus",js(task,"id"));
             text(m,"id",*existing?existing:generated);
         }
         if(!*js(m,"version"))text(m,"version",*js(prior,"version")?js(prior,"version"):"1.0.0");
-        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"dlt645-2007")?"DL/T 645-2007":!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
+        if(!*js(m,"name"))text(m,"name",!strcmp(js(m,"protocol"),"dlt645-2007")?"DL/T 645-2007":!strcmp(js(m,"protocol"),"local-io")?"本机数字量 I/O":!strcmp(js(m,"protocol"),"opcua-client")?"OPC UA Client 插件":!strcmp(js(m,"protocol"),"opcua-server")?"OPC UA Server 插件":(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))?(!strcmp(js(m,"protocol"),"modbus-rtu-slave")?"Modbus RTU Slave 插件":"Modbus TCP Server 插件"):!strcmp(js(m,"protocol"),"mqtt-broker")?"MQTT Broker 插件":!strcmp(js(m,"protocol"),"http-client")?"HTTP/HTTPS Client 插件":!strcmp(js(m,"protocol"),"mqtt-client")?"MQTT Client 插件":!strcmp(js(m,"protocol"),"siemens-s7")?"Siemens S7 插件":!strcmp(js(m,"protocol"),"melsec-mc")?"MELSEC MC 插件":!strcmp(js(m,"protocol"),"modbus-rtu")?"Modbus RTU 插件":"Modbus TCP 插件");
         if(!strcmp(js(m,"protocol"),"opcua-server")||!strcmp(js(m,"protocol"),"mqtt-broker")||(!strcmp(js(m,"protocol"),"modbus-tcp-server")||!strcmp(js(m,"protocol"),"modbus-rtu-slave"))) cJSON_DeleteItemFromObjectCaseSensitive(m,"points");
         /* Protocol may have been supplied by the task rather than by the model. */
+        if(!strcmp(js(m,"protocol"),"http-client")&&field(field(req,"definition"),"operations"))
+            put(m,"operations",cJSON_Duplicate(field(field(req,"definition"),"operations"),1));
         if(!strcmp(js(m,"protocol"),"mqtt-client")) {
             const cJSON *definition=field(req,"definition");
             put(m,"subscriptions",field(definition,"subscriptions")?cJSON_Duplicate(field(definition,"subscriptions"),1):cJSON_CreateArray());
@@ -2525,6 +2533,7 @@ static int native_action(const cJSON *req,cJSON **out)
         put(m,"tools",plugin_native_tools(js(m,"protocol")));
     }
     if(!strcmp(js(m,"protocol"),"dlt645-2007"))plugin_dlt645_defaults(field(m,"points"));
+    if(!strcmp(js(m,"protocol"),"http-client")&&has_secrets(m)){cJSON_Delete(m);return error(out,400,"请在设备配置卡单独填写凭据");}
     if(!plugin_native_validate_draft(m,why,sizeof(why))) { cJSON_Delete(m);return error(out,400,why); }
     if(!descriptor(m)||!bounded_json(m,16384)){cJSON_Delete(m);return error(out,400,"请填写有效插件 ID、名称和版本，配置不能超过 16KB");}
     if(!strcmp(action,"native.prepare")||!strcmp(action,"native.save")){
@@ -2547,12 +2556,39 @@ static int native_action(const cJSON *req,cJSON **out)
         const cJSON *previous_config=previous&&!strcmp(js(previous,"plugin"),js(m,"id"))?field(previous,"config"):NULL;
         select_config_security(trial_config,previous_config,js(m,"protocol"));
         restore_config_secrets(trial_config,previous_config,js(m,"protocol"));
-        if(!plugin_native_config(m,trial_config,why,sizeof(why)))code=error(out,400,why);
+        int http=!strcmp(js(m,"protocol"),"http-client");
+        if(http&&cJSON_IsObject(trial_config)){
+            const char *test=js(req,"httpTest"),*key=js(req,"httpRule");
+            plugin_http_defaults(trial_config,m);
+            if(!strcmp(test,"connect")){
+                put(trial_config,"reports",cJSON_Parse("[{\"key\":\"connect\",\"method\":\"POST\",\"path\":\"/\",\"template\":\"{}\"}]"));
+                cJSON_DeleteItemFromObjectCaseSensitive(trial_config,"mappings");
+                cJSON_DeleteItemFromObjectCaseSensitive(trial_config,"headers");
+                cJSON_DeleteItemFromObjectCaseSensitive(trial_config,"secrets");
+                cJSON_DeleteItemFromObjectCaseSensitive(trial_config,"password");
+                text(trial_config,"auth","none");
+            }else{
+                const cJSON *row;int found=0;
+                cJSON_ArrayForEach(row,field(trial_config,"reports"))if(!strcmp(js(row,"key"),key))found=1;
+                if(!found||(strcmp(test,"preview")&&strcmp(test,"send"))||(!strcmp(test,"send")&&!cJSON_IsTrue(field(req,"confirmed"))))
+                    code=error(out,400,"请选中规则并确认试发");
+            }
+            text(trial_config,"httpTest",test);text(trial_config,"httpRule",key);
+        }
+        if(code||!plugin_native_config(m,trial_config,why,sizeof(why))||
+           (http&&(!bounded_json(trial_config,65536)||!report_sources_valid(js(req,"instanceId"),trial_config,1,why,sizeof(why))))) {
+            if(!code)code=error(out,400,*why?why:"HTTP 配置过大");
+        }
         else {
             cJSON *snapshot=plugin_runtime_snapshot(),*entry;int active=0;
             cJSON_ArrayForEach(entry,snapshot) if(!strncmp(js(entry,"id"),"trial-",6)) {
-                if(!strcmp(js(entry,"phase"),"running"))active=1;
-                else {cJSON *r=NULL;(void)plugin_runtime_request("remove",entry,NULL,0,&r);cJSON_Delete(r);}
+                /* A completed trial may still look active in the throttled snapshot. */
+                cJSON *live=NULL;
+                int status=plugin_runtime_request("inspect",entry,NULL,0,&live);
+                if(!status&&!strcmp(js(live,"phase"),"running"))active=1;
+                else if(!status){cJSON *r=NULL;(void)plugin_runtime_request("remove",entry,NULL,0,&r);cJSON_Delete(r);}
+                else if(status!=404)active=1;
+                cJSON_Delete(live);
             }
             cJSON_Delete(snapshot);
             if(active)code=error(out,409,"已有试读正在进行，请等待完成或取消");
@@ -2572,6 +2608,7 @@ static int native_action(const cJSON *req,cJSON **out)
     } else if(!strcmp(action,"native.prepare")) {
         cJSON *task=find("tasks",js(req,"taskId"));
         cJSON *config=cJSON_Duplicate(field(req,"config"),1);
+        if(!strcmp(js(m,"protocol"),"http-client"))plugin_http_defaults(config,m);
         select_config_security(config,field(task,"nativeConfig"),js(m,"protocol"));
         if(!task||strcmp(js(task,"protocol"),js(m,"protocol")))code=error(out,400,"任务不存在或协议不一致");
         else if(field(req,"config")&&(!cJSON_IsObject(config)||!bounded_json(config,config_limit(js(m,"protocol")))||
@@ -2809,7 +2846,7 @@ static int dispatch_action(const cJSON *req, cJSON **out)
                 cJSON_DeleteItemFromObjectCaseSensitive(next, "threadDeletedAt");
             }
             put(next, "updatedAt", cJSON_CreateNumber((double)time(NULL)));
-            if (!bounded_json(next, !strcmp(js(next,"protocol"),"mqtt-client")?49152:16384)) {
+            if (!bounded_json(next, !strcmp(js(next,"protocol"),"http-client")?98304:!strcmp(js(next,"protocol"),"mqtt-client")?49152:16384)) {
                 cJSON_Delete(next);
                 return error(out, 413, "任务信息过长");
             }
@@ -2986,6 +3023,14 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         httpd_broadcast("plugins_changed", "{}");
         return 0;
     }
+    if (!strcmp(action, "http.resolve")) {
+        const cJSON *in = find("instances", id);
+        const cJSON *pkg = in ? find("plugins", js(in, "plugin")) : NULL;
+        if (!in || strcmp(js(field(pkg, "manifest"), "protocol"), "http-client"))
+            return error(out, 404, "设备实例不存在");
+        if (!cJSON_IsTrue(field(req, "confirmed"))) return error(out, 400, "请先确认异常消息处理方式");
+        return plugin_runtime_request("http.resolve", req, NULL, 0, out);
+    }
     if (!strcmp(action, "uninstall") || !strcmp(action, "rollback")) {
         cJSON *pkg = find("plugins", id);
         if (!pkg)
@@ -3027,7 +3072,9 @@ static int dispatch_action(const cJSON *req, cJSON **out)
         restore_config_secrets(config,previous_config,js(manifest,"protocol"));
         char why[192];
         if(!strcmp(js(manifest,"runtime"),"native")&&!plugin_native_config(manifest,config,why,sizeof(why))) { cJSON_Delete(config); return error(out,400,why); }
-        if(!strcmp(js(manifest,"protocol"),"mqtt-client")&&!report_sources_valid(id,config,why,sizeof(why))) { cJSON_Delete(config); return error(out,400,why); }
+        int http=!strcmp(js(manifest,"protocol"),"http-client");
+        if(http&&!bounded_json(config,65536)){cJSON_Delete(config);return error(out,400,"HTTP 设备配置过大");}
+        if((http||!strcmp(js(manifest,"protocol"),"mqtt-client"))&&!report_sources_valid(id,config,http,why,sizeof(why))) { cJSON_Delete(config); return error(out,400,why); }
         if (cJSON_IsTrue(field(req, "enabled")) &&
             !dialin_save_valid(*id ? id : create_id, js(manifest, "protocol"), config, why, sizeof(why))) {
             cJSON_Delete(config);
@@ -3243,7 +3290,16 @@ static int dispatch_mcp(const cJSON *request, cJSON **out, int catalog)
         else {
             cJSON *args = cJSON_IsObject(field(params, "arguments")) ? cJSON_Duplicate(field(params, "arguments"), 1) : cJSON_CreateObject();
             if (!strcmp(js(args, "action"), "list") && !field(args, "view")) text(args, "view", "summary");   /* model-facing default */
-            status = catalog ? dispatch_action(args, &data) : plugins_action(args, &data);
+            const char *action=js(args,"action");
+            const cJSON *task=find("tasks",js(args,"id"));
+            const cJSON *inst=find("instances",js(args,"id"));
+            const cJSON *pkg=find("plugins",!strcmp(action,"instance.start")?js(inst,"plugin"):js(args,"plugin"));
+            if(!strcmp(action,"http.resolve")||
+               (!strcmp(action,"native.trial")&&!strcmp(js(field(args,"definition"),"protocol"),"http-client"))||
+               ((!strcmp(action,"instance.save")||!strcmp(action,"instance.start"))&&!strcmp(js(field(pkg,"manifest"),"protocol"),"http-client"))||
+               (!strcmp(action,"task.activate")&&!strcmp(js(task,"protocol"),"http-client")))
+                status=error(&data,403,"请在 HTTP 设备配置卡确认目标和请求");
+            else status = catalog ? dispatch_action(args, &data) : plugins_action(args, &data);
             cJSON_Delete(args);
         }
         result = cJSON_CreateObject();

@@ -30,13 +30,13 @@ typedef struct { uint64_t first, records, bytes; } segment;
 #define SYNC_DIRECTORIES_MAX 8192u
 typedef struct {
     int data, checkpoint;
-    uint64_t first, last, head, dropped;
+    uint64_t first, last, head, dropped, attempted;
 } sync_batch;
 typedef struct sync_state {
     struct sync_state *next, *queued_next;
     sync_batch pending;
     int owner, queued, busy, error, have_head;
-    uint64_t head, dropped;
+    uint64_t head, dropped, attempted;
     char dir[];
 } sync_state;
 static struct {
@@ -49,11 +49,16 @@ static struct {
 typedef struct { uint64_t sequence, first, start, next; int done; } handed;   /* offsets of the record in segment `first` */
 struct plugin_spool {
     char dir[PATH_MAX - 64];
-    uint64_t capacity, next_sequence, dropped, oldest_ms;
+    uint64_t capacity, next_sequence, dropped, oldest_ms, attempted;
     uint64_t head, head_offset;                      /* oldest unconfirmed, always in segments[0] */
     uint64_t cursor, cursor_first, cursor_offset;    /* next to hand out */
     uint64_t data_synced, head_synced, space_checked, sync_retry;
     segment *segments; size_t count, allocated;
+    uint64_t last_offset;
+    /* A single-owner FIFO transfer has a separate checkpoint. A delayed
+     * asynchronous head write must never undo a committed transfer. */
+    char transfer[160];
+    unsigned transfer_qos;
     handed out[WINDOW]; unsigned outstanding;
     int tail, reader; uint64_t reader_first;
     sync_state *sync;
@@ -97,8 +102,9 @@ static int sync_checkpoint(const char *dir, const sync_batch *batch)
     char path[PATH_MAX], temporary[PATH_MAX], line[64];
     snprintf(path, sizeof(path), "%s/head", dir);
     snprintf(temporary, sizeof(temporary), "%s/head.tmp", dir);
-    int n = snprintf(line, sizeof(line), "%016llx %llu\n",
-                     (unsigned long long)batch->head, (unsigned long long)batch->dropped);
+    int n = snprintf(line, sizeof(line), "%016llx %llu %016llx\n",
+                     (unsigned long long)batch->head, (unsigned long long)batch->dropped,
+                     (unsigned long long)batch->attempted);
     int fd = open(temporary, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
     if (fd < 0) return -1;
     int failed = write_all(fd, line, (size_t)n) || fdatasync(fd);
@@ -153,6 +159,7 @@ static void *sync_worker(void *unused)
                 pending->checkpoint = 1;
                 pending->head = batch.head;
                 pending->dropped = batch.dropped;
+                pending->attempted = batch.attempted;
             }
         }
         state->busy = syncer.busy = 0;
@@ -215,6 +222,7 @@ static void sync_submit(plugin_spool *s, int data, int checkpoint)
         state->have_head = batch->checkpoint = 1;
         state->head = batch->head = s->head;
         state->dropped = batch->dropped = s->dropped;
+        state->attempted = batch->attempted = s->attempted;
     }
     if ((batch->data || batch->checkpoint) && !state->queued) {
         if (syncer.tail) syncer.tail->queued_next = state; else syncer.head = state;
@@ -280,13 +288,16 @@ int plugin_spool_make_dirs(const char *dir)
         if (*p == '/') { *p = 0; if (mkdir(path, 0700) && errno != EEXIST) return -1; *p = '/'; }
     return mkdir(path, 0700) && errno != EEXIST ? -1 : 0;
 }
-/* A record at offset: its total size, or 0 when it is damaged or missing. */
-static size_t record_at(int fd, uint64_t offset, uint64_t end, uint8_t *body, size_t size)
+/* Negative means an I/O failure. Only a confirmed, malformed tail may
+ * be truncated. Short reads of bytes present at fstat are also failures. */
+static ssize_t record_at(int fd, uint64_t offset, uint64_t end, uint8_t *body, size_t size)
 {
     uint8_t h[HEADER];
-    if (offset + HEADER > end || read_at(fd, h, HEADER, offset)) return 0;
+    if (offset + HEADER > end) return 0;
+    if (read_at(fd, h, HEADER, offset)) return -1;
     uint32_t n = le32(h), sum = le32(h + 4);
-    if (n < FIXED || n > PLUGIN_SPOOL_MESSAGE_MAX || n > size || offset + HEADER + n > end || read_at(fd, body, n, offset + HEADER)) return 0;
+    if (n < FIXED || n > PLUGIN_SPOOL_MESSAGE_MAX || offset + HEADER + n > end) return 0;
+    if (n > size || read_at(fd, body, n, offset + HEADER)) return -1;
     if ((uint32_t)crc32(0L, body, (uInt)n) != sum || FIXED + ((size_t)body[10] | (size_t)body[11] << 8) > n) return 0;
     return HEADER + n;
 }
@@ -295,20 +306,27 @@ static int scan(plugin_spool *s, segment *g)   /* count the records, cut a damag
     char path[PATH_MAX]; path_of(s, g->first, path, sizeof(path));
     int fd = open(path, O_RDWR | O_CLOEXEC); struct stat st;
     if (fd < 0 || fstat(fd, &st)) { if (fd >= 0) close(fd); return -1; }
-    uint8_t *body = malloc(PLUGIN_SPOOL_MESSAGE_MAX); uint64_t offset = 0; size_t n;
+    uint8_t *body = malloc(PLUGIN_SPOOL_MESSAGE_MAX); uint64_t offset = 0; ssize_t n = 0;
     if (!body) { close(fd); return -1; }
     g->records = 0;
-    while ((n = record_at(fd, offset, (uint64_t)st.st_size, body, PLUGIN_SPOOL_MESSAGE_MAX))) { offset += n; g->records++; }
+    while ((n = record_at(fd, offset, (uint64_t)st.st_size, body, PLUGIN_SPOOL_MESSAGE_MAX)) > 0) {
+        s->last_offset = offset;
+        offset += (uint64_t)n; g->records++;
+    }
     free(body);
-    int failed = offset < (uint64_t)st.st_size && ftruncate(fd, (off_t)offset);
+    int failed = n < 0 || (offset < (uint64_t)st.st_size && ftruncate(fd, (off_t)offset));
     close(fd); g->bytes = offset; return failed ? -1 : 0;
 }
 static uint64_t offset_after(plugin_spool *s, const segment *g, uint64_t records)   /* bytes taken by the first n records */
 {
     char path[PATH_MAX]; path_of(s, g->first, path, sizeof(path));
     int fd = open(path, O_RDONLY | O_CLOEXEC); uint64_t offset = 0; uint8_t h[HEADER];
-    for (uint64_t i = 0; fd >= 0 && i < records && !read_at(fd, h, HEADER, offset); i++) offset += HEADER + le32(h);
-    if (fd >= 0) close(fd);
+    if (fd < 0) return UINT64_MAX;
+    for (uint64_t i = 0; i < records; i++) {
+        if (read_at(fd, h, HEADER, offset)) { close(fd); return UINT64_MAX; }
+        offset += HEADER + le32(h);
+    }
+    close(fd);
     return offset;
 }
 static void remove_first(plugin_spool *s)
@@ -329,7 +347,13 @@ plugin_spool *plugin_spool_open(const char *directory, uint64_t capacity)
     if (!(s->sync = sync_acquire(directory))) { free(s); return NULL; }
     DIR *d = plugin_spool_make_dirs(s->dir) ? NULL : opendir(s->dir);
     if (!d) { sync_release(s->sync); free(s); return NULL; }
-    for (struct dirent *e; (e = readdir(d));) {
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno) { closedir(d); goto unavailable; }
+            break;
+        }
         char *end; unsigned long long first = strtoull(e->d_name, &end, 16);
         if (strlen(e->d_name) != 20 || end != e->d_name + 16 || strcmp(end, ".seg")) continue;
         if (s->count == s->allocated) {
@@ -341,23 +365,54 @@ plugin_spool *plugin_spool_open(const char *directory, uint64_t capacity)
     }
     closedir(d);
     if (s->count) qsort(s->segments, s->count, sizeof(*s->segments), compare);
-    for (size_t i = 0; i < s->count; i++) if (scan(s, &s->segments[i])) s->error = 1;
+    for (size_t i = 0; i < s->count; i++) if (scan(s, &s->segments[i])) goto unavailable;
     char path[PATH_MAX]; snprintf(path, sizeof(path), "%s/head", s->dir);
     FILE *f = fopen(path, "re"); unsigned long long head = 0, dropped = 0; int known = 0;
-    if (f) { known = fscanf(f, "%llx %llu", &head, &dropped) == 2; fclose(f); }
+    unsigned long long attempted = 0;
+    if (f) {
+        known = fscanf(f, "%llx %llu %llx", &head, &dropped, &attempted) >= 2;
+        int error = ferror(f);
+        fclose(f);
+        if (error || !known) goto unavailable;
+    } else if (errno != ENOENT) goto unavailable;
     /* An immediate replacement can open while the preceding close is flushing. */
     pthread_mutex_lock(&syncer.lock);
-    if (s->sync->have_head) { head = s->sync->head; dropped = s->sync->dropped; known = 1; }
+    if (s->sync->have_head) { head = s->sync->head; dropped = s->sync->dropped; attempted = s->sync->attempted; known = 1; }
     pthread_mutex_unlock(&syncer.lock);
     s->dropped = known ? dropped : 0;
+    s->attempted = known ? attempted : 0;
     if (!known) head = s->count ? s->segments[0].first : 0;
+    unsigned long long floor = 0;
+    snprintf(path, sizeof(path), "%s/transfer", s->dir);
+    f = fopen(path, "re");
+    if (f) {
+        int fields = fscanf(f, "%llx %u %159s", &floor, &s->transfer_qos, s->transfer);
+        int error = ferror(f);
+        fclose(f);
+        if (error || fields != 3 || s->transfer_qos > 1) goto unavailable;
+        if (!strcmp(s->transfer, "-")) s->transfer[0] = 0;
+        if (head > floor && *s->transfer) goto unavailable;
+        if (head < floor) head = floor;
+    } else if (errno != ENOENT) goto unavailable;
     /* Confirmed or empty segments go; the queue starts at the head. */
     while (s->count && (s->segments[0].first + s->segments[0].records <= head || !s->segments[0].records)) remove_first(s);
     s->next_sequence = s->count ? s->segments[s->count - 1].first + s->segments[s->count - 1].records : head;
     if (s->count && head < s->segments[0].first) head = s->segments[0].first;
     s->head = s->cursor = head; s->cursor_first = s->count ? s->segments[0].first : 0;
     s->head_offset = s->cursor_offset = s->count ? offset_after(s, &s->segments[0], head - s->segments[0].first) : 0;
+    if (s->head_offset == UINT64_MAX || (*s->transfer && (!s->count || head != floor))) goto unavailable;
     return s;
+unavailable:
+    plugin_spool_close_async(s);
+    return NULL;
+}
+int plugin_spool_at(const plugin_spool *s, const char *dir) { return s && !strcmp(s->dir, dir); }
+int plugin_spool_attempt(plugin_spool *s, uint64_t sequence)
+{
+    if (sequence < s->attempted) return 1;
+    s->attempted = sequence + 1;
+    s->dirty_head = 1;
+    return 0;
 }
 static void schedule_sync(plugin_spool *s, uint64_t now, int force);
 void plugin_spool_close_async(plugin_spool *s)
@@ -399,32 +454,51 @@ static int space_left(plugin_spool *s, uint64_t now)   /* the root partition kee
 }
 int plugin_spool_append(plugin_spool *s, const plugin_spool_message *m, uint64_t now)
 {
+    return plugin_spool_append_shared(s, m, now, &s, 1);
+}
+enum append_policy { NORMAL, DRAINING, RECLASSIFY };
+static int append_record(plugin_spool *s, const plugin_spool_message *m, uint64_t now,
+                         plugin_spool *const *queues, size_t count, const plugin_spool *source,
+                         enum append_policy policy)
+{
     size_t body = FIXED + m->topic_size + m->payload_size, total = HEADER + body;
     if (!s || m->topic_size > 65535 || body > PLUGIN_SPOOL_MESSAGE_MAX) return 0;
     if (!space_left(s, now)) { s->full = 1; return 0; }
     s->full = 0;
-    while (s->count && disk_bytes(s) + total > s->capacity) drop_oldest(s);
-    segment *t = s->count ? &s->segments[s->count - 1] : NULL; char path[PATH_MAX];
-    if (!t || t->bytes + total > SEGMENT_MAX) {
-        if (s->count == s->allocated) {
-            size_t more = s->allocated ? s->allocated * 2 : 16; segment *grown = realloc(s->segments, more * sizeof(*grown));
-            if (!grown) return -1;
-            s->segments = grown; s->allocated = more;
-        }
-        if (s->tail >= 0) {
-            if (s->dirty_data) sync_submit(s, 1, 0);
-            close(s->tail);
-            s->tail = -1; s->dirty_data = 0;
-        }
-        path_of(s, s->next_sequence, path, sizeof(path));
-        s->tail = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
-        if (s->tail < 0) { s->error = 1; return -1; }
-        s->segments[s->count++] = (segment){s->next_sequence, 0, 0}; t = &s->segments[s->count - 1];
-        if (s->count == 1) { s->head = s->cursor = s->next_sequence; s->head_offset = s->cursor_offset = 0; s->cursor_first = t->first; }
-    } else if (s->tail < 0) {
-        path_of(s, t->first, path, sizeof(path));
-        s->tail = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
-        if (s->tail < 0) { s->error = 1; return -1; }
+    uint64_t used = 0;
+    uint64_t protected_bytes = 0;
+    for (size_t i = 0; i < count; i++) {
+        plugin_spool *q = queues[i];
+        used += disk_bytes(q);
+        if (*q->transfer) protected_bytes += disk_bytes(q);
+    }
+    if (source) {
+        /* A required move reclassifies one already admitted value. Only
+         * the rejection metadata grows. Waiting for its own source segment
+         * to drain would prevent the head from ever advancing. A voluntary
+         * retry must fit after releasing the completed source segment and
+         * crediting the destination's already confirmed prefix. */
+        const segment *first = &source->segments[0];
+        if (source->head + 1 == first->first + first->records) used -= first->bytes;
+        if (policy != RECLASSIFY && used + total > s->capacity + s->head_offset) return 0;
+    } else if (policy == DRAINING) {
+        /* Only the target FIFO can spend its own confirmed prefix. It is
+         * bounded by one segment and never includes an outstanding send. */
+        if (used + total > s->capacity + s->head_offset) return PLUGIN_SPOOL_DEFER;
+    } else if (protected_bytes + total > s->capacity) return 0;
+    /* A failed allocation, open or short write must never consume a different
+     * rule's quota. Stage the new record first. At the limit use a fresh
+     * segment so evicting the last old segment cannot erase the new data. */
+    if (total > s->capacity) return 0;
+    segment *tail = s->count ? &s->segments[s->count - 1] : NULL;
+    /* Only ordinary new samples can invoke the configured eviction policy. */
+    int evict = !source && policy == NORMAL && used + total > s->capacity;
+    int rotate = !tail || tail->bytes + total > SEGMENT_MAX || evict;
+    if (rotate && s->count == s->allocated) {
+        size_t more = s->allocated ? s->allocated * 2 : 16;
+        segment *grown = realloc(s->segments, more * sizeof(*grown));
+        if (!grown) return -1;
+        s->segments = grown; s->allocated = more;
     }
     uint8_t *record = malloc(total);
     if (!record) return -1;
@@ -432,10 +506,73 @@ int plugin_spool_append(plugin_spool *s, const plugin_spool_message *m, uint64_t
     record[HEADER + 10] = (uint8_t)m->topic_size; record[HEADER + 11] = (uint8_t)(m->topic_size >> 8);
     memcpy(record + HEADER + FIXED, m->topic, m->topic_size); memcpy(record + HEADER + FIXED + m->topic_size, m->payload, m->payload_size);
     put32(record, (uint32_t)body); put32(record + 4, (uint32_t)crc32(0L, record + HEADER, (uInt)body));
-    int failed = write_all(s->tail, record, total); free(record);
-    if (failed) { s->error = 1; if (ftruncate(s->tail, (off_t)t->bytes)) {} return -1; }
-    t->bytes += total; t->records++; s->next_sequence++; s->dirty_data = 1; s->error = 0;
+    char path[PATH_MAX];
+    int fd = s->tail;
+    if (rotate || fd < 0) {
+        path_of(s, rotate ? s->next_sequence : tail->first, path, sizeof(path));
+        fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC | (rotate ? O_CREAT | O_EXCL : 0), 0600);
+    }
+    int failed = fd < 0 || write_all(fd, record, total);
+    free(record);
+    if (failed) {
+        if (fd >= 0) {
+            if (rotate) unlink(path);
+            else if (ftruncate(fd, (off_t)tail->bytes)) s->error = 1;
+            if (fd != s->tail) close(fd);
+        }
+        s->error = 1;
+        return -1;
+    }
+    if (rotate) {
+        if (s->tail >= 0) {
+            if (s->dirty_data) sync_submit(s, 1, 0);
+            close(s->tail);
+        }
+        tail = &s->segments[s->count++];
+        *tail = (segment){s->next_sequence, 0, 0};
+        if (s->count == 1) {
+            s->head = s->cursor = s->next_sequence;
+            s->head_offset = s->cursor_offset = 0;
+            s->cursor_first = tail->first;
+        }
+    }
+    s->tail = fd;
+    s->last_offset = tail->bytes;
+    tail->bytes += total; tail->records++; s->next_sequence++; s->dirty_data = 1; s->error = 0;
+    while (evict && used + total > s->capacity) {
+        plugin_spool *oldest = NULL;
+        for (size_t i = 0; i < count; i++) {
+            plugin_spool *q = queues[i];
+            if (!q->count || *q->transfer || (q == s && q->count == 1)) continue;
+            if (count > 1 && !q->oldest_known) {
+                plugin_spool_stats stats;
+                plugin_spool_stats_get(q, &stats);
+            }
+            if (!oldest || q->oldest_ms < oldest->oldest_ms) oldest = q;
+        }
+        if (!oldest) break;
+        used -= oldest->segments[0].bytes;
+        drop_oldest(oldest);
+    }
     return 1;
+}
+int plugin_spool_append_shared(plugin_spool *s, const plugin_spool_message *m, uint64_t now,
+                               plugin_spool *const *queues, size_t count)
+{
+    return append_record(s, m, now, queues, count, NULL, NORMAL);
+}
+int plugin_spool_append_draining(plugin_spool *s, const plugin_spool_message *m, uint64_t now,
+                                 plugin_spool *const *queues, size_t count)
+{
+    return append_record(s, m, now, queues, count, NULL, DRAINING);
+}
+int plugin_spool_append_if_room(plugin_spool *s, const plugin_spool_message *m, uint64_t now,
+                                plugin_spool *const *queues, size_t count)
+{
+    uint64_t bytes = HEADER + FIXED + m->topic_size + m->payload_size;
+    for (size_t i = 0; i < count; i++) bytes += disk_bytes(queues[i]);
+    if (!s || bytes > s->capacity) return 0;
+    return append_record(s, m, now, queues, count, NULL, NORMAL);
 }
 int plugin_spool_next(plugin_spool *s, plugin_spool_message *m, uint64_t *sequence, uint8_t *buffer, size_t size)
 {
@@ -454,8 +591,8 @@ int plugin_spool_next(plugin_spool *s, plugin_spool_message *m, uint64_t *sequen
         s->reader = open(path, O_RDONLY | O_CLOEXEC); s->reader_first = s->cursor_first;
         if (s->reader < 0) { s->error = 1; return 0; }
     }
-    size_t n = record_at(s->reader, s->cursor_offset, s->segments[i].bytes, buffer, size);
-    if (!n) { s->error = 1; return 0; }
+    ssize_t n = record_at(s->reader, s->cursor_offset, s->segments[i].bytes, buffer, size);
+    if (n <= 0) { s->error = 1; return 0; }
     size_t topic = (size_t)buffer[10] | (size_t)buffer[11] << 8;
     *m = (plugin_spool_message){le64(buffer), buffer[8], buffer[9], (const char *)buffer + FIXED, topic, buffer + FIXED + topic, n - HEADER - FIXED - topic};
     s->out[s->outstanding++] = (handed){s->cursor, s->cursor_first, s->cursor_offset, s->cursor_offset + n, 0};
@@ -494,6 +631,120 @@ void plugin_spool_rewind(plugin_spool *s)
     if (!s) return;
     s->outstanding = 0; s->cursor = s->head; s->cursor_offset = s->head_offset; s->cursor_first = s->count ? s->segments[0].first : 0;
 }
+/* This sidecar is separate from the asynchronous head. A move first
+ * records the source sequence and the new topic. Only after the destination
+ * contains that exact topic do we publish a new lower bound for the source.
+ * A process restart can therefore replay either half without a second send.
+ * Like the queue itself, this uses the OS write cache, not a power-loss barrier. */
+static int transfer_mark(const plugin_spool *s, uint64_t seq, const char *topic, unsigned qos)
+{
+    char path[PATH_MAX], tmp[PATH_MAX], line[192];
+    snprintf(path, sizeof(path), "%s/transfer", s->dir);
+    snprintf(tmp, sizeof(tmp), "%s/transfer.tmp", s->dir);
+    int n = snprintf(line, sizeof(line), "%016llx %u %s\n", (unsigned long long)seq, qos, topic ? topic : "-");
+    if (n <= 0 || (size_t)n >= sizeof(line)) return 0;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+    int failed = write_all(fd, line, (size_t)n);
+    if (close(fd)) failed = 1;
+    if (!failed && !rename(tmp, path)) return 1;
+    unlink(tmp);
+    return 0;
+}
+
+int plugin_spool_last_topic(const plugin_spool *s, char *topic, size_t size)
+{
+    if (!s || !s->count) return 0;
+    size_t end = s->count;
+    /* A process can stop between creating a segment and its first write. */
+    while (end && !s->segments[end - 1].records) end--;
+    if (!end) return 0;
+    const segment *last = &s->segments[end - 1];
+    char path[PATH_MAX]; uint8_t buf[PLUGIN_SPOOL_MESSAGE_MAX];
+    path_of(s, last->first, path, sizeof(path));
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = record_at(fd, s->last_offset, last->bytes, buf, sizeof(buf));
+    close(fd);
+    if (n <= 0) return -1;
+    size_t len = buf[10] | (size_t)buf[11] << 8;
+    if (len >= size) return -1;
+    memcpy(topic, buf + FIXED, len); topic[len] = 0;
+    return 1;
+}
+
+int plugin_spool_held(const plugin_spool *s) { return s && *s->transfer; }
+
+static int transfer_finish(plugin_spool *from, plugin_spool *to, uint64_t now,
+                           plugin_spool *const *queues, size_t count, int required)
+{
+    if (!from || !*from->transfer || from->outstanding) return 0;
+    if (!transfer_mark(from, from->head, from->transfer, from->transfer_qos)) {
+        if (!required) *from->transfer = 0;
+        return 0;
+    }
+    char last[sizeof(from->transfer)];
+    int found = plugin_spool_last_topic(to, last, sizeof(last));
+    int copied = found > 0 && !strcmp(last, from->transfer);
+    uint64_t seq;
+    uint8_t buf[PLUGIN_SPOOL_MESSAGE_MAX]; plugin_spool_message msg;
+    if (found < 0 || !to || plugin_spool_next(from, &msg, &seq, buf, sizeof(buf)) != 1) {
+        if (!required && transfer_mark(from, from->head, NULL, 0)) *from->transfer = 0;
+        return 0;
+    }
+    if (!copied) {
+        msg.topic = from->transfer; msg.topic_size = strlen(msg.topic);
+        msg.qos = from->transfer_qos;
+        if (append_record(to, &msg, now, queues, count, from, required ? RECLASSIFY : NORMAL) != 1) {
+            plugin_spool_unget(from);
+            if (!required && transfer_mark(from, seq, NULL, 0)) *from->transfer = 0;
+            return 0;
+        }
+    }
+    if (!transfer_mark(from, seq + 1, NULL, 0)) {
+        plugin_spool_unget(from);
+        return 0;
+    }
+    *from->transfer = 0;
+    plugin_spool_done(from, seq);
+    return 1;
+}
+
+int plugin_spool_resume(plugin_spool *from, plugin_spool *to, uint64_t now,
+                        plugin_spool *const *queues, size_t count)
+{
+    return transfer_finish(from, to, now, queues, count, 1);
+}
+
+int plugin_spool_move(plugin_spool *from, uint64_t seq, plugin_spool *to,
+                      const char *topic, unsigned qos, int required, uint64_t now,
+                      plugin_spool *const *queues, size_t count)
+{
+    if (!from || from->outstanding != 1 || from->out[0].sequence != seq || from->head != seq) return 0;
+    if (!topic && transfer_mark(from, seq + 1, NULL, 0)) {
+        plugin_spool_done(from, seq);
+        return 1;
+    }
+    plugin_spool_unget(from);
+    if (!topic || !*topic || strlen(topic) >= sizeof(from->transfer) || *from->transfer || (!required && !to)) return 0;
+    strcpy(from->transfer, topic);
+    from->transfer_qos = !!qos;
+    return transfer_finish(from, to, now, queues, count, required);
+}
+
+int plugin_spool_writable(plugin_spool *s)
+{
+    if (!s) return 0;
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/write-test.tmp", s->dir);
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return 0;
+    int failed = write_all(fd, "1", 1);
+    if (close(fd)) failed = 1;
+    if (unlink(path)) failed = 1;
+    if (!failed) s->error = s->full = 0;
+    return !failed;
+}
 static void schedule_sync(plugin_spool *s, uint64_t now, int force)
 {
     int data = s->dirty_data && s->tail >= 0 && (force || now - s->data_synced >= 5000);
@@ -530,18 +781,28 @@ void plugin_spool_stats_get(plugin_spool *s, plugin_spool_stats *out)
     if (sync_failed(s)) s->error = 1;
     out->dropped = s->dropped; out->capacity = s->capacity; out->full = s->full; out->error = s->error;
 }
-static int remove_files(const char *directory)
+int plugin_spool_partition_name(const char *name)
+{
+    return (!strncmp(name, "h2-", 3) || !strncmp(name, "e2-", 3)) &&
+           strlen(name) == 67 && strspn(name + 3, "0123456789abcdef") == 64;
+}
+static int remove_spool(const char *directory, int partitions);
+static int remove_files(const char *directory, int partitions)
 {
     DIR *d = opendir(directory);
     if (!d) return errno == ENOENT ? 0 : -1;
     char path[PATH_MAX];
     for (struct dirent *e; (e = readdir(d));) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-        snprintf(path, sizeof(path), "%s/%s", directory, e->d_name); unlink(path);
+        if (snprintf(path, sizeof(path), "%s/%s", directory, e->d_name) >= (int)sizeof(path)) continue;
+        struct stat st;
+        if (partitions && plugin_spool_partition_name(e->d_name) && !lstat(path, &st) && S_ISDIR(st.st_mode))
+            remove_spool(path, 0);
+        else unlink(path);
     }
     closedir(d); return rmdir(directory);
 }
-int plugin_spool_remove(const char *directory)
+static int remove_spool(const char *directory, int partitions)
 {
     /* Called by the storage owner. Pin the directory until any old checkpoint
      * has completed and deletion is finished, including against immediate reuse. */
@@ -550,7 +811,11 @@ int plugin_spool_remove(const char *directory)
     sync_state *state = sync_acquire(directory);
     if (!state) return -1;
     sync_wait(state);
-    int result = remove_files(directory);
+    int result = remove_files(directory, partitions);
     sync_release(state);
     return result;
+}
+int plugin_spool_remove(const char *directory)
+{
+    return remove_spool(directory, 1);
 }

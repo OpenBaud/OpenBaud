@@ -57,6 +57,7 @@ void plugin_native_flush(plugin_native *);   /* report what is pending before re
 /* Last bytes for the channel *handle before the runtime closes it (MQTT: DISCONNECT, so no will). */
 size_t plugin_native_goodbye(plugin_native *, uint8_t *out, size_t cap, int *handle);
 int plugin_native_call(plugin_native *, const char *, const cJSON *, cJSON **);
+int plugin_native_http_resolve(plugin_native *,const cJSON *);
 void plugin_native_free(plugin_native *);
 int plugin_native_write(plugin_native *,const pc_device_value *,size_t,uint64_t *);
 int plugin_native_write_status(plugin_native *,uint64_t,pc_device_write *);

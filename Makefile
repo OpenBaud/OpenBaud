@@ -13,7 +13,7 @@ MODBUS_SRC = src/protocol/proto_value.c src/protocol/proto_modbus.c src/protocol
 HISTORY_SRC = src/history.c src/history_store.c
 
 SRC = src/main.c src/gw.c src/codex_conn.c src/settings.c src/permissions.c src/recovery.c src/platform_setup.c src/installer.c src/net_setup.c src/httpd.c src/api_keys.c src/disk.c src/uploads.c src/telemetry.c src/modem.c src/netman.c src/led.c src/device.c src/managers.c src/rndis.c src/wan.c src/web_assets.c vendor/cJSON.c vendor/tomlc17/tomlc17.c
-PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/protocol/proto_dlt645.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
+PLUGIN_SRC = src/plugins.c src/plugin_cli.c src/plugin_files.c src/plugin_runtime.c src/plugin_native.c src/protocol/proto_dlt645.c src/plugin_ua.c $(UA_SRC) src/plugin_mc.c src/protocol/proto_mc.c src/plugin_s7.c src/protocol/proto_s7.c src/plugin_mqtt.c src/plugin_http_client.c src/plugin_spool.c src/dialin.c src/plugin_broker.c src/plugin_modbus_server.c src/modbus_listener.c src/modbus_rtu.c src/tls_listener.c src/protocol/proto_broker.c src/plugin_work.c src/plugin_vm.c src/plugin_test.c src/serial_ports.c $(HISTORY_SRC)
 PLUGIN_SRC += src/board_io.c src/serial_probe.c
 SRC += $(PLUGIN_SRC)
 SRC += $(PROTOCOL_SRC)
@@ -25,7 +25,7 @@ SRC += src/model_probe.c
 SRC += src/buttons.c
 
 PLUGIN_OBJ = $(PLUGIN_SRC:.c=.o) $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o)
-NATIVE_OBJ = src/plugin_ua.o $(UA_SRC:.c=.o) src/plugin_native.o src/protocol/proto_dlt645.o src/plugin_mc.o src/protocol/proto_mc.o src/plugin_s7.o src/protocol/proto_s7.o src/plugin_mqtt.o src/plugin_spool.o src/dialin.o src/plugin_broker.o src/plugin_modbus_server.o src/modbus_listener.o src/modbus_rtu.o src/tls_listener.o src/protocol/proto_broker.o src/plugin_work.o $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o) $(HISTORY_SRC:.c=.o)
+NATIVE_OBJ = src/plugin_ua.o $(UA_SRC:.c=.o) src/plugin_native.o src/protocol/proto_dlt645.o src/plugin_mc.o src/protocol/proto_mc.o src/plugin_s7.o src/protocol/proto_s7.o src/plugin_mqtt.o src/plugin_http_client.o src/plugin_spool.o src/dialin.o src/plugin_broker.o src/plugin_modbus_server.o src/modbus_listener.o src/modbus_rtu.o src/tls_listener.o src/protocol/proto_broker.o src/plugin_work.o $(PROTOCOL_SRC:.c=.o) $(MODBUS_SRC:.c=.o) $(HISTORY_SRC:.c=.o)
 NATIVE_OBJ += src/board_io.o src/device.o
 WAMR = .build/wamr/libgateway_wamr.a
 LDLIBS := $(WAMR) $(LDLIBS) -ldl
@@ -171,10 +171,10 @@ test-recovery: tests/event_fixture tests/installer_child tests/platform_fixture
 	python3 tests/test_recovery.py
 
 tests/plugin_runtime_fixture: tests/plugin_runtime_fixture.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/plugin_runtime_fixture.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR) -lz -lm -ldl
+	$(CC) $(CFLAGS) $(CPPFLAGS) -o $@ tests/plugin_runtime_fixture.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR) -lz -lm -ldl -l:libcurl.so.4
 
 tests/test_modbus_acquisition: tests/test_modbus_acquisition.c src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=dialin_attach,--wrap=dialin_detach,--wrap=dialin_write,--wrap=dialin_cancel,--wrap=clock_gettime -o $@ $^ -lz -lm -ldl
+	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=dialin_attach,--wrap=dialin_detach,--wrap=dialin_write,--wrap=dialin_cancel,--wrap=clock_gettime -o $@ $^ -lz -lm -ldl -l:libcurl.so.4
 
 tests/plugin_%.wasm: tests/plugin_%.c sdk/gw_plugin.h
 	clang --target=wasm32 -fuse-ld=/usr/bin/wasm-ld-10 -nostdlib -ffreestanding -O2 -Isdk -Wl,--no-entry -Wl,--allow-undefined -Wl,--initial-memory=131072 -Wl,--max-memory=524288 -Wl,-z,stack-size=32768 $< -o $@
@@ -218,7 +218,7 @@ tests/test_proto_modbus.san: tests/test_proto_modbus.c $(MODBUS_SRC) src/protoco
 	$(CC) -O1 -g -std=c11 -Wall -Wextra -Werror -Isrc/protocol -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/test_proto_modbus.c $(MODBUS_SRC) -lm
 
 tests/plugin_runtime_fixture.san: tests/plugin_runtime_fixture.c $(NATIVE_OBJ:.o=.c) src/plugin_runtime.c src/plugin_vm.c src/serial_ports.c src/gw.c vendor/cJSON.c $(wildcard src/*.h src/*.inc src/protocol/*.h) vendor/cJSON.h $(WAMR)
-	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE $(PROTOCOL_ARCH_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/plugin_runtime_fixture.c src/plugin_runtime.c $(NATIVE_OBJ:.o=.c) src/plugin_vm.c src/serial_ports.c src/gw.c vendor/cJSON.c $(WAMR) -lz -lm -ldl
+	$(CC) $(CPPFLAGS) -O1 -g -std=c11 -Wall -Wextra -Werror -pthread -D_GNU_SOURCE $(PROTOCOL_ARCH_FLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -o $@ tests/plugin_runtime_fixture.c src/plugin_runtime.c $(NATIVE_OBJ:.o=.c) src/plugin_vm.c src/serial_ports.c src/gw.c vendor/cJSON.c $(WAMR) -lz -lm -ldl -l:libcurl.so.4
 
 test-modbus-core: tests/test_proto_modbus
 	./tests/test_proto_modbus
@@ -355,6 +355,11 @@ tests/test_plugin_work: tests/test_plugin_work.c src/plugin_work.c $(PROTOCOL_SR
 tests/test_plugin_spool: tests/test_plugin_spool.c src/plugin_spool.c src/plugin_spool.h
 	$(CC) $(CFLAGS) -Isrc -o $@ tests/test_plugin_spool.c src/plugin_spool.c -lz
 
+.PHONY: test-plugin-http-client
+test-plugin-http-client: tests/plugin_runtime_fixture tests/httpd_fixture
+	python3 -u tests/test_plugin_http_client.py
+	python3 -u tests/test_plugin_http_api.py
+
 test-plugin-mqtt: tests/plugin_runtime_fixture tests/test_plugin_work tests/test_plugin_spool tools/mqtt_broker_probe tests/bench_mqtt_spool_seed
 	./tests/test_plugin_work
 	./tests/test_plugin_spool
@@ -470,7 +475,7 @@ test-native-security-modes: gw-agent tests/httpd_fixture tests/plugin_runtime_fi
 .PHONY: test-native-security-modes
 
 tests/test_resource_limits: tests/test_resource_limits.c src/history.c $(wildcard src/history*.inc) src/plugin_runtime.o $(NATIVE_OBJ) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR)
-	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=malloc -o $@ tests/test_resource_limits.c src/plugin_runtime.o $(filter-out src/history.o,$(NATIVE_OBJ)) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR) -lz -lm -ldl
+	$(CC) $(CFLAGS) $(CPPFLAGS) -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=malloc -o $@ tests/test_resource_limits.c src/plugin_runtime.o $(filter-out src/history.o,$(NATIVE_OBJ)) src/plugin_vm.o src/serial_ports.o src/gw.o vendor/cJSON.o $(WAMR) -lz -lm -ldl -l:libcurl.so.4
 
 tests/test_catalog_budget: tests/test_catalog_budget.c src/httpd.c $(filter-out src/main.o src/httpd.o,$(OBJ)) $(WAMR)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -Wl,--wrap=cJSON_BeginScratch -o $@ tests/test_catalog_budget.c $(filter-out src/main.o src/httpd.o,$(OBJ)) $(LDLIBS)

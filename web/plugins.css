@@ -214,6 +214,14 @@
 .pl-composer textarea { display:block;width:100%;resize:none;min-height:64px;max-height:240px;border:0;outline:0;background:transparent;padding:0 4px;font-size:16px;line-height:24px }
 .pl-composer-tools { display:flex;align-items:center;gap:6px;margin-top:8px }
 .pl-composer-context { display:flex;align-items:center;gap:4px;flex:1;min-width:0 }
+.pl-composer:has(.pl-manual-http:not([hidden])) { container:http-create / inline-size }
+.pl-protocol-control:has(+ .pl-manual-http:not([hidden])) { flex-basis:184px }
+.pl-manual-http { flex-shrink:0;padding:6px 12px;border:1px solid var(--border) }
+@container http-create (max-width:460px) {
+  .pl-composer-tools { display:grid;grid-template-columns:auto minmax(0,1fr) auto auto }
+  .pl-composer-context { display:contents }
+  .pl-manual-http { grid-column:1/-1;grid-row:2;min-height:40px }
+}
 .pl-create-materials > .pl-button { width:36px;height:36px;min-height:36px;padding:8px;gap:0;flex-shrink:0 }
 .pl-create-materials > .pl-button > span,.pl-create-send > span { display:none }
 .pl-create-materials > .pl-button svg { width:20px;height:20px }
@@ -355,6 +363,21 @@
 .pl-chip:hover { background:var(--hover) }
 .pl-report-preview { max-height:220px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere }
 .pl-report-status { margin:8px 0 }
+.pl-http-client { grid-column:1/-1;min-width:0;display:grid;gap:12px }
+.pl-http-client details, .pl-http-client fieldset, .pl-http-client .pl-native-grid { min-width:0 }
+.pl-http-client summary { cursor:pointer;padding:6px 0;font-size:14px }
+.pl-http-client > button { justify-self:start }
+.pl-http-row { display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr) auto;gap:8px;align-items:center }
+.pl-http-map { border-top:1px solid var(--border);padding:12px 0 }
+.pl-http-response:not(:empty) { margin:8px 0;overflow-wrap:anywhere }
+.pl-http-response button + button { margin-left:8px }
+.pl-http-client .pl-report { min-width:0;overflow-wrap:anywhere }
+.pl-http-client textarea { width:100%;min-height:7em;resize:vertical;font-family:monospace }
+@media (max-width:600px) {
+  .pl-http-row { grid-template-columns:1fr;gap:0;margin-bottom:12px }
+  .pl-http-row > button { justify-self:end }
+  .pl-http-client .pl-point { padding:10px }
+}
 .pl-report-title { margin:12px 0 4px;font-size:14px;font-weight:500 }
 .pl-control-more { margin:4px 0 8px }
 .pl-control-more > summary { cursor:pointer;color:var(--dim);font-size:13px;padding:4px 0 }

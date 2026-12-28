@@ -4812,6 +4812,161 @@ test("failed thread binding resumes the same saved task and sends the initial go
  }finally{h.close();}
 });
 
+test("HTTP Client under messaging configures JSON, previews, confirms and keeps secrets out of the template",async()=>{
+ const h=await harness({state:'dead'});try{
+  const data=pluginData(),calls=[],button=title=>[...h.w.document.querySelectorAll('.pl-editor button')].find(b=>b.textContent===title);
+  data.protocols=[{id:'mqtt-client',name:'MQTT Client'},{id:'http-client',name:'HTTP/HTTPS Client'}];
+  const points=[{key:'temp',name:'Temperature'},{key:'running',name:'Running'}];
+  data.plugins=[{...packageFixture('meter','Meter'),protocol:'modbus-tcp',runtime:'native',points}];
+  data.instances=[{plugin:'meter',id:'sensor-1',name:'1 号锅炉',enabled:true,config:{}}];
+  data.runtime=[{id:'sensor-1',phase:'running',data:{protocol:'modbus-tcp',ok:true,channels:[{key:'temp',value:61.5,quality:'good'},{key:'running',value:true,quality:'good'}]}}];
+  await openPluginFixture(h,data);pluginCreate(h);
+  const protocol=h.$('[data-protocol]'),manual=button('手动配置 HTTP 接口');
+  const choose=value=>{protocol.value=value;protocol.dispatchEvent(new h.w.Event('change'));};
+  assert.equal(manual.hidden,true);
+  choose('http-client');
+  assert.equal(protocol.selectedOptions[0].parentNode.label,'消息接入');
+  assert.equal(manual.hidden,false);
+  assert.equal(manual.type,'button');
+  assert.equal(protocol.closest('.pl-protocol-control').nextElementSibling,manual);
+  assert.ok(h.$('.pl-composer-tools').contains(manual));
+  h.$('.pl-connection-toggle').click();
+  assert.equal(h.$('.pl-connection').hidden,false);
+  assert.ok(!h.$('.pl-connection').contains(manual));
+  choose('mqtt-client');assert.equal(manual.hidden,true);
+  choose('http-client');assert.equal(manual.hidden,false);
+  h.$('.pl-connection input[placeholder*="https://"]').value='https://edge.example.org/v1';
+  manual.click();
+  const form=h.$('.pl-http-client');
+  const input=(title,host=form)=>[...host.querySelectorAll('label.pl-field')].find(l=>l.firstChild.textContent===title).querySelector('input,select,textarea');
+  const set=(control,value)=>{control.value=value;for(const type of ['input','change'])control.dispatchEvent(new h.w.Event(type,{bubbles:true}));};
+  assert.equal(input('平台地址').value,'https://edge.example.org/v1');
+  set(input('平台地址'),'https://api.example.org');
+  set(input('身份认证'),'bearer');set(input('凭据'),'mock-credential');
+  button('添加上报').click();
+  h.routes.set('POST /api/plugins',opts=>response({points,total:2,nextOffset:null}));
+  button('选择来源设备').click();await settle();await loadLibraryStyles(h);await settle();
+  assert.equal(h.$('.pl-pick-row .lib-file-title').textContent,'1 号锅炉');
+  h.$('.pl-pick-row').click();await settle();await settle();
+  const live=JSON.parse(h.$('.pl-report-preview').textContent);
+  assert.equal(live.temp,61.5);assert.equal(live.running,true);
+  const check=form.querySelectorAll('.pl-report-point input')[1];check.click();
+  assert.doesNotMatch(input('JSON 消息模板').value,/running/);
+  set(input('接口路径'),'/upload');set(input('JSON 消息模板'),'{"ts":${timestampSec},"v":[true,2]}');
+  assert.deepEqual(JSON.parse(h.$('.pl-report-preview').textContent).v,[true,2]);
+  h.routes.set('POST /api/plugins',opts=>{
+    const b=JSON.parse(opts.body);calls.push(b);
+    if(b.action==='native.save'){data.plugins=[{...packageFixture(b.definition.id),...b.definition,runtime:'native'}];return response({id:b.definition.id});}
+    if(b.action==='native.trial')return response({id:b.httpTest});
+    if(b.action==='native.trial.get')return response({phase:'trial_success',data:{reports:[{key:'report',httpStatus:200,result:'success',elapsedMs:10}],
+      preview:{method:'POST',url:'https://api.example.org/upload',headers:['Authorization: Bearer ***'],body:'{"v":[true,2]}'}}});
+    return response({});
+  });
+  button('测试连接').click();await settle();
+  assert.match(h.$('.pl-http-response').textContent,/连接成功/);
+  button('预览并试发').click();await settle();
+  assert.doesNotMatch(h.$('.pl-http-response').textContent,/mock-credential/);
+  assert.deepEqual(calls.filter(c=>c.httpTest).map(c=>c.httpTest),['connect','preview']);
+  set(input('接口路径'),'/changed');assert.equal(button('确认发送一次'),undefined);
+  button('预览并试发').click();await settle();button('确认发送一次').click();await settle();
+  assert.equal(calls.find(c=>c.httpTest==='send').confirmed,true);
+  for(const c of calls.filter(c=>c.action==='native.trial'))assert.equal(c.config.baseUrl,'https://api.example.org');
+  assert.match(h.$('.pl-http-response').textContent,/HTTP 200/);
+  button('添加命名凭据').click();set(input('凭据名称'),'tenant');
+  const named=host=>host.querySelector('.pl-http-pairs input[type=password]');
+  set(named(form),'mock-tenant');
+  input('平台支持去重，允许断线补发').click();
+  assert.match(form.textContent,/自动发送 Idempotency-Key/);
+  set(input('缓存目标标识'),'device-31');
+  button('添加轮询').click();
+  const poll=form.querySelectorAll('.pl-report')[1];
+  set(input('请求周期（秒）',poll),'600');
+  assert.equal(input('数据过期（秒）',poll).value,'1800');
+  set(input('粘贴脱敏 JSON 样例'),'{"data":{"values":[{"v":2,"run":true}]},"sensitive":"demo-private-value"}');
+  button('data.values[0].v = 2').click();button('data.values[0].run = true').click();
+  assert.equal(input('字段路径').value,'data.values[0].v');set(input('点位标识'),'voltage');
+  assert.ok(form.closest('form').checkValidity());
+  button('保存并配置设备').click();await settle();
+  const save=calls.find(c=>c.action==='native.save');
+  assert.equal(save.definition.operations[0].path,'/changed');assert.equal(save.definition.points[0].rule,'poll');
+  assert.equal(save.definition.points[1].type,'bool');
+  assert.equal(save.definition.operations[0].instanceId,undefined);
+  assert.doesNotMatch(JSON.stringify(save),/mock-credential|mock-tenant|device-31|demo-private-value/);
+  assert.equal(save.definition.operations[1].staleAfter,1800);
+  assert.equal(save.definition.operations[0].cache,true);
+  const device=h.$('.pl-http-client');
+  const pollEdit=device.querySelectorAll('.pl-report')[1];
+  set(input('请求周期（秒）',pollEdit),'300');
+  assert.equal(input('数据过期（秒）',pollEdit).value,'900');
+  set(input('数据过期（秒）',pollEdit),'30');set(input('请求周期（秒）',pollEdit),'120');
+  assert.equal(input('数据过期（秒）',pollEdit).value,'30');
+  assert.ok([...pollEdit.querySelectorAll('p')].some(p=>!p.hidden&&p.textContent.includes('过期时间短于')));
+  assert.equal(input('平台地址',device).value,'https://api.example.org');
+  assert.equal(input('凭据',device).value,'mock-credential');
+  assert.equal(named(device).value,'mock-tenant');
+  set(input('平台地址',device),'https://updated.example.org');
+  const cleared=()=>{
+    assert.equal(input('凭据',device).value,'');assert.equal(named(device).value,'');
+    assert.ok(!device.closest('form').checkValidity());
+  };
+  cleared();
+  const trials=calls.length;
+  button('预览并试发').click();await settle();
+  assert.ok(!calls.slice(trials).some(c=>c.action==='native.trial'));
+  set(input('凭据',device),'second');set(named(device),'second-tenant');
+  set(device.querySelector('[data-config-key="caCertificate"]'),'mock-ca');cleared();
+  set(input('身份认证',device),'basic');
+  set(input('用户名',device),'operator');
+  set(input('凭据',device),'third');set(named(device),'third-tenant');
+  input('允许访问指定平台的内网地址',device).click();
+  cleared();
+  set(input('凭据',device),'replacement');set(named(device),'new-tenant');
+  button('预览并试发').click();await settle();
+  const preview=calls.slice(trials).find(c=>c.httpTest==='preview');
+  assert.equal(preview.config.password,'replacement');assert.equal(preview.config.secrets[0].password,'new-tenant');
+  assert.equal(button('试读一次'),undefined);
+  button('保存配置').click();await settle();
+  const instance=calls.find(c=>c.action==='instance.save');
+  assert.equal(instance.config.baseUrl,'https://updated.example.org');
+  assert.equal(instance.config.auth,'basic');assert.equal(instance.config.username,'operator');
+  assert.equal(instance.config.password,'replacement');assert.equal(instance.config.allowPrivate,true);
+  assert.equal(instance.config.secrets[0].password,'new-tenant');
+  assert.equal(instance.config.reports[0].targetId,'device-31');
+  assert.equal(instance.config.reports[1].staleAfter,30);
+  assert.doesNotMatch(JSON.stringify(calls.slice(trials)),/mock-credential|mock-tenant|second-tenant|third-tenant/);
+  assert.equal(instance.config.reports.length,2);assert.equal(instance.history,false);assert.equal(instance.enabled,false);
+  assert.equal(instance.config.reports[0].instanceId,'sensor-1');assert.deepEqual(instance.config.reports[0].points,['temp']);
+ }finally{h.close();}
+});
+
+test("HTTP Client shows healthy isolated queues as a warning and confirms individual retry or discard",async()=>{
+ const h=await harness({state:'dead'});try{
+  const pkg={...packageFixture('http-qa','HTTP Queue'),runtime:'native',protocol:'http-client',tools:[{name:'read_status'}]};
+  const data=pluginData([pkg]),calls=[],issueId='a'.repeat(32),issueVersion='b'.repeat(32);
+  data.instances=[{id:'qa-one',plugin:pkg.id,name:'HTTP status',enabled:true,config:{}}];
+  data.runtime=[{id:'qa-one',phase:'running',data:{protocol:'http-client',state:'warning',ok:true,
+    reports:[{key:'push',method:'POST',httpStatus:200,result:'success',sent:2,failed:0,rejected:1,issueId,issueVersion,issueReason:'业务回执不符合预期',issueStatus:200,issueMs:Date.now()}],
+    spool:{capacityBytes:8388608,messages:0,quarantined:1,quarantinedBytes:144,resent:0}}}];
+  h.routes.set('POST /api/plugins',opts=>{calls.push(JSON.parse(opts.body));return response({});});
+  await openPluginFixture(h,data);
+  [...h.w.document.querySelectorAll('.pl-row')].find(r=>r.textContent.includes('HTTP Queue')).click();
+  const open=()=>{h.$('.pl-data').open=true;h.$('.pl-data').dispatchEvent(new h.w.Event('toggle'));};
+  open();
+  const badge=h.$('.pl-instance-title .pl-status');
+  assert.equal(badge.dataset.tone,'warning');assert.match(badge.textContent,/请求正常/);
+  const box=()=>h.$('.pl-report-status');
+  assert.match(box().textContent,/已隔离 1 条/);assert.match(box().textContent,/业务回执不符合预期 · HTTP 200/);
+  assert.doesNotMatch(box().textContent,/请求失败|已补发/);
+  const pick=label=>[...box().querySelectorAll('button')].find(b=>b.textContent===label).click();
+  pick('丢弃此条');h.$('dialog.pl-confirm button').click();assert.equal(calls.length,0);
+  for(const [title,decision] of [['重试此条','retry'],['丢弃此条','discard']]){
+    open();pick(title);assert.ok(h.$('.pl-confirm').textContent.includes(issueId));
+    h.$('.pl-confirm .pl-primary').click();await settle();
+    assert.deepEqual(calls.at(-1),{action:'http.resolve',id:'qa-one',rule:'push',messageId:issueId,issueVersion,decision,confirmed:true});
+  }
+ }finally{h.close();}
+});
+
 test("MQTT protocol selection uses network fields and previews topics without metadata forms",async()=>{
  const h=await harness({state:'dead'});try{
   const data=pluginData(),draft={id:'generated-mqtt',name:'Line messages',version:'1.0.0',protocol:'mqtt-client',subscriptions:[{key:'telemetry',name:'Telemetry',topic:'line/+/telemetry',qos:1}],publications:[{key:'status',name:'Status',topic:'line/status',qos:0}]};

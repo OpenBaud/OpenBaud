@@ -765,6 +765,7 @@ static int field_order(const void *a,const void *b)
 static void history_prepare(instance *in,const cJSON *definition)
 {
     const cJSON *points=cJSON_GetObjectItemCaseSensitive(definition,"points"),*p;
+    if(!strcmp(js(definition,"protocol"),"http-client"))points=cJSON_GetObjectItemCaseSensitive(in->config,"mappings");
     int count=cJSON_GetArraySize(points);
     snprintf(in->protocol,sizeof(in->protocol),"%s",js(definition,"protocol"));
     const cJSON *poll=cJSON_GetObjectItemCaseSensitive(in->config,"pollInterval");
@@ -958,6 +959,10 @@ static void execute(command *cmd)
         cmd->result = failure("Instance not found");
     } else if (!strcmp(cmd->action,"inspect")) {
         cmd->result=instance_snapshot(in);
+    } else if (!strcmp(cmd->action,"http.resolve")) {
+        cmd->status=in->running?plugin_native_http_resolve(in->native,cmd->request):409;
+        cmd->result=cmd->status?failure(cmd->status==422?"消息仍无法渲染，已保留原记录":
+                     cmd->status==503?"HTTP 缓存写入失败":"异常消息已变化，请刷新后重试"):cJSON_CreateObject();
     } else if (!strcmp(cmd->action, "history")) {   /* the switch, applied from the next cycle on */
         in->record = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(cmd->request, "history"));
         cmd->result = cJSON_CreateObject();

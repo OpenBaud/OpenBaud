@@ -17,7 +17,7 @@ from test_plugin_dialin import Dtu
 from test_plugin_dlt645 import Meter as DltMeter, config as dlt_config, ENERGY, VOLTAGE, reply as dlt_reply
 
 ROOT=Path(__file__).resolve().parents[1]
-PROTOCOLS={'modbus-rtu','modbus-tcp','modbus-dialin','mqtt-client','mqtt-broker','modbus-tcp-server',
+PROTOCOLS={'modbus-rtu','modbus-tcp','modbus-dialin','mqtt-client','http-client','mqtt-broker','modbus-tcp-server',
            'modbus-rtu-slave','melsec-mc','siemens-s7','opcua-client','opcua-server','local-io','dlt645-2007'}
 
 def port():
@@ -130,8 +130,8 @@ class Api:
             if predicate(last):return last
             time.sleep(.025)
         raise AssertionError(('no expected runtime data',i['id'],last))
-    def trial(self,draft,config,expected_value=None,expected_phase='trial_success',expected_error=None):
-        started=self.action('native.trial',definition=draft,config=config)
+    def trial(self,draft,config,expected_value=None,expected_phase='trial_success',expected_error=None,**options):
+        started=self.action('native.trial',definition=draft,config=config,**options)
         end=time.monotonic()+20
         while time.monotonic()<end:
             state=self.action('native.trial.get',id=started['id'])
@@ -389,6 +389,8 @@ def main():
         api.passed('opcua-client',initial=21.5,writeReadback=42.25,subscriptionUpdate=84.5,browse=True)
         api.passed('opcua-server',initial=21.5,writeReadback=42.25,localUpdate=84.5,noBindTrial=True)
         check_local_io(api,home)
+        from test_plugin_http_api import check_http
+        check_http(api,home)
         checks=api.checks
         assert {c['protocol'] for c in checks}==PROTOCOLS
     report=dict(ok=True,protocolCount=len(checks),checks=checks,cleanup=True,physicalDeviceTested=False)

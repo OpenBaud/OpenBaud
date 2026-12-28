@@ -217,7 +217,7 @@ export function init(ctx) {
 
   function ensureStyles() {
     if (styled) return styled;
-    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.10-20261222";
+    const sheet = el("link"); sheet.rel = "stylesheet"; sheet.href = "/plugins.css?v=0.3.11-20261228";
     styled = new Promise((resolve, reject) => {
       const finish = error => {
         clearTimeout(timer); sheet.onload = sheet.onerror = null;
@@ -383,7 +383,7 @@ export function init(ctx) {
     return tr(data.protocols.find(protocol => protocol.id === id)?.name || (id === "custom" ? "自定义协议" : id));
   }
   function protocolGlyph(protocol, large = false) {
-    const symbol = isService(protocol) ? "apps" : protocol === "mqtt-client" ? "send"
+    const symbol = isService(protocol) ? "apps" : ["mqtt-client","http-client"].includes(protocol) ? "send"
       : protocol?.startsWith("modbus-") || isDlt645(protocol) || isPlcClient(protocol) ? "terminal" : protocol === "opcua-client" ? "connection" : "plugins";
     return glyph(symbol, large);
   }
@@ -479,7 +479,7 @@ export function init(ctx) {
   function isDlt645(protocol) { return protocol==="dlt645-2007"; }
   function isPlcClient(protocol) { return protocol==="melsec-mc"||protocol==="siemens-s7"; }
   // Devices whose readings can be recorded as history: polled acquisition, and MQTT with message points.
-  function recordable(pkg) { return pkg?.protocol==="local-io"||isDlt645(pkg?.protocol)||isPlcClient(pkg?.protocol)||isModbusMaster(pkg?.protocol)||(pkg?.protocol==="mqtt-client"&&(pkg.points||[]).length>0); }
+  function recordable(pkg) { return pkg?.protocol==="http-client"||pkg?.protocol==="local-io"||isDlt645(pkg?.protocol)||isPlcClient(pkg?.protocol)||isModbusMaster(pkg?.protocol)||(pkg?.protocol==="mqtt-client"&&(pkg.points||[]).length>0); }
   function isModbusMaster(protocol) { return protocol==="modbus-tcp"||protocol==="modbus-rtu"||protocol==="modbus-dialin"; }
   const isDialin=protocol=>protocol==="modbus-dialin";
   function deviceDelivery(sample) {
@@ -496,6 +496,8 @@ export function init(ctx) {
     if(isService(runtime?.data?.protocol)&&runtime.phase==="running")return tr({starting:"正在启动服务",listening:"服务运行中",failed:"服务启动失败",stopped:"已停止"}[runtime.data.state]||"正在启动服务");
     if(runtime?.phase==="running"&&isDlt645(runtime.data?.protocol)&&runtime.data.ok===false)
       return tr(runtime.data.channels?.some(p=>p.quality==="good")?"部分点位读取失败":"抄表失败");
+    if(runtime?.phase==="running"&&runtime.data?.protocol==="http-client")
+      return tr({waiting:"等待首次响应",requesting:"正在请求平台…",ready:"等待下次请求",warning:"请求正常，有隔离缓存",failed:"请求失败"}[runtime.data.state]||"等待首次响应");
     if(runtime?.phase==="running"&&!isService(runtime.data?.protocol)&&runtime.error)return tr("连接失败");
     if(runtime?.phase==="running"&&runtime.data?.ok===true&&runtime.data?.channels?.length)return tr("采集中");
     if(runtime?.phase==="running"&&["opcua-client","melsec-mc","siemens-s7"].includes(runtime.data?.protocol)&&runtime.data?.channels?.some(p=>p.quality==="good"&&p.value!==null))return tr("采集中");
@@ -516,6 +518,7 @@ export function init(ctx) {
     if (!runtime || runtime.phase === "stopped" || runtime.phase === "stopping") return "neutral";
     const sample = runtime.data;
     if (runtime.phase === "failed" || runtime.error || sample?.state === "failed" || sample?.connection?.portError) return "error";
+    if(sample?.protocol==="http-client"&&sample.state==="warning")return "warning";
     if (isDlt645(sample?.protocol) && sample.ok === false) return "warning";
     if (sample?.state === "stopped" || sample?.state === "stopping") return "neutral";
     const connection = sample?.connection?.state;
@@ -559,12 +562,13 @@ export function init(ctx) {
   const reportResult={sent:"已发出",pending_puback:"等待 Broker 确认",broker_acknowledged:"Broker 已确认",cached:"已缓存，待补发",not_sent:"未发出"};
   const fill=(text,values)=>tr(text).replace(/\{(\w+)\}/g,(m,k)=>values[k]??m);
   const reportBytes=n=>n<1024?Math.round(n)+" B":n<1048576?(n/1024).toFixed(1)+" KB":(n/1048576).toFixed(1)+" MB";
-  function spoolText(s){
+  function spoolText(s,http=false){
     const parts=[s.messages>0?fill(s.resending?"断线缓存：待补发 {n} 条（{size}），最早 {time}，正在补发":"断线缓存：待补发 {n} 条（{size}），最早 {time}，连接恢复后补发",
       {n:s.messages,size:reportBytes(s.bytes||0),time:new Date(s.oldestMs).toLocaleString(uiLocale())}):s.resent?fill("断线缓存为空，已补发 {n} 条",{n:s.resent}):tr("断线缓存为空")];
-    if(s.dropped)parts.push(fill("缓存满后丢弃了最旧的 {n} 条",{n:s.dropped}));
+    if(s.quarantined)parts.push(fill("已隔离 {n} 条（{size}）",{n:s.quarantined,size:reportBytes(s.quarantinedBytes||0)}));
+    if(s.dropped)parts.push(fill(http?"未能保留或投递 {n} 条":"缓存满后丢弃了最旧的 {n} 条",{n:s.dropped}));
     if(s.full)parts.push(tr("磁盘剩余空间不足 10%，新消息没有缓存"));
-    if(s.error)parts.push(tr("断线缓存读写出错"));
+    if(s.error)parts.push(tr(http?s.error:"断线缓存读写出错"));
     return parts.join(tr("；"));
   }
   function mqttReportStatus(node,sample){
@@ -600,6 +604,7 @@ export function init(ctx) {
   }
   function writeOutput(node) {
     const sample = node.latest?.data, channels = sample?.channels;
+    if(sample?.protocol==="http-client"){httpStatus(node,sample);if(!channels?.length)return;}
     if(sample?.protocol==="mqtt-client"){mqttReportStatus(node,sample);mqttControlStatus(node,sample);}
     if(isUa(sample?.protocol)||sample?.protocol==="local-io"||isDlt645(sample?.protocol)){
       const local=sample.protocol==="local-io",meter=isDlt645(sample.protocol);
@@ -621,9 +626,9 @@ export function init(ctx) {
       if(node.raw.open){const text=JSON.stringify(sample,null,2);if(node.output.textContent!==text)node.output.textContent=text;}
       return;
     }
-    if(sample?.protocol==="mqtt-client"&&Array.isArray(channels)&&channels.length){   // southbound: points parsed from messages
+    if(["mqtt-client","http-client"].includes(sample?.protocol)&&Array.isArray(channels)&&channels.length){   // southbound: points parsed from messages
       const writes=channels.some(p=>p.writable);
-      const rows=channels.map(p=>[p.name+" · "+p.key,p.path||tr("整条消息"),p.value===null||p.value===undefined?"—":mqttShown(p.value,p.unit),
+      const rows=channels.map(p=>[(p.name||p.key)+" · "+p.key,p.path||tr("整条消息"),p.value===null||p.value===undefined?"—":mqttShown(p.value,p.unit),
         p.quality==="good"?tr("有效"):tr(p.status||"无有效数值"),p.timestampMs?new Date(p.timestampMs).toLocaleString(uiLocale()):"—",
         ...(writes?[!p.writable?"—":!p.writeResult?tr("尚未写入"):tr(p.writeResult==="awaiting_readback"?"等待设备读回":mqttWriteText[p.writeResult]||"交付结果不确定")+" · "+mqttShown(p.writeValue,p.unit)]:[])]);
       const signature=JSON.stringify([rows,uiLocale()]);node.table.hidden=node.raw.hidden=false;
@@ -707,7 +712,7 @@ export function init(ctx) {
       controls.append(toggle,button(store.historyEnabled===false?"历史未启用":"历史",event=>run(event.currentTarget,()=>openHistory(instance.id))));
     }
     else if (isModbusService(pkg.protocol)) { if(instance.config?.mappings?.some(p=>p.source==="local"))controls.append(button("更新本地值",()=>showModbusValues(pkg,instance))); }
-    else if (pkg.protocol!=="mqtt-broker"&&pkg.protocol!=="mqtt-client"&&pkg.tools?.length) controls.append(button("设备操作", () => showTools(pkg, instance)));
+    else if (pkg.protocol!=="mqtt-broker"&&pkg.protocol!=="mqtt-client"&&pkg.protocol!=="http-client"&&pkg.tools?.length) controls.append(button("设备操作", () => showTools(pkg, instance)));
     if (pkg.protocol==="mqtt-client"&&pkg.publications?.length) controls.append(button("发布消息", () => showMqttPublish(pkg, instance)));
     // The device as a reference in the conversation (composer "+" -> 插件).
     if(addReference)controls.append(button("添加到对话",()=>{const error=addReference(deviceRef(instance,pkg));if(error)note(error,true);}));
@@ -723,12 +728,12 @@ export function init(ctx) {
     if(error)note(error,true);
   }
   const deviceRef=(instance,pkg)=>({kind:"device",instanceId:instance.id,name:instance.name||pkg?.name||instance.id,plugin:pkg?.name||pkg?.id||"",
-    pointCount:(Array.isArray(pkg?.points)&&pkg.points.length?pkg.points:Array.isArray(instance.config?.mappings)?instance.config.mappings:[]).length});
+    pointCount:(pkg?.protocol!=="http-client"&&Array.isArray(pkg?.points)&&pkg.points.length?pkg.points:Array.isArray(instance.config?.mappings)?instance.config.mappings:[]).length});
   let libraryStyled=null;
   function libraryStyles() {   // the picker uses the library's dialog and list styles
     if(!libraryStyled)libraryStyled=new Promise((resolve,reject)=>{
       if(document.querySelector('link[href^="/library.css"]'))return resolve();
-      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.10-20261222";
+      const sheet=el("link");sheet.rel="stylesheet";sheet.href="/library.css?v=0.3.11-20261228";
       sheet.onload=()=>resolve();sheet.onerror=()=>{sheet.remove();libraryStyled=null;reject(new Error(tr("插件加载失败")));};
       document.head.append(sheet);
     });
@@ -977,7 +982,7 @@ export function init(ctx) {
 
   function buildProtocolForm() {
     const protocol=select([["auto","自动识别"]],"auto"),known=new Set();protocol.dataset.protocol="true";
-    for(const [title,ids] of [["采集设备",["local-io","dlt645-2007","modbus-rtu","modbus-tcp","modbus-dialin","melsec-mc","siemens-s7","opcua-client"]],["消息接入",["mqtt-client","mqtt-broker"]],["提供数据服务",["modbus-tcp-server","modbus-rtu-slave","opcua-server"]]]){
+    for(const [title,ids] of [["采集设备",["local-io","dlt645-2007","modbus-rtu","modbus-tcp","modbus-dialin","melsec-mc","siemens-s7","opcua-client"]],["消息接入",["mqtt-client","http-client","mqtt-broker"]],["提供数据服务",["modbus-tcp-server","modbus-rtu-slave","opcua-server"]]]){
       const group=el("optgroup");uiAttr(group,"label",title);
       for(const id of ids){const item=data.protocols.find(p=>p.id===id);if(!item)continue;known.add(id);const option=label("option","",id==="modbus-dialin"?item.name:(item.name||id).replace(/[（(].*$/,"").trim());option.value=id;group.append(option);}
       if(group.children.length)protocol.append(group);
@@ -1004,7 +1009,7 @@ export function init(ctx) {
     const instance=data.instances.find(i=>i.id===instanceId),pkg=data.plugins.find(p=>p.id===instance?.plugin),runtime=data.runtime.find(r=>r.id===instanceId),points=new Map();
     if(pkg?.installed!==true)return [];
     function add(point,key){if(point&&typeof point==="object"&&/^[a-zA-Z0-9_]{1,48}$/.test(key||"")&&(points.has(key)||points.size<128))points.set(key,{key,name:point.name||points.get(key)?.name||key});}
-    for(const point of Array.isArray(pkg?.points)?pkg.points:Array.isArray(instance?.config?.mappings)?instance.config.mappings:[])add(point,point?.key);
+    for(const point of pkg?.protocol!=="http-client"&&Array.isArray(pkg?.points)?pkg.points:Array.isArray(instance?.config?.mappings)?instance.config.mappings:[])add(point,point?.key);
     for(const [index,point] of (Array.isArray(runtime?.data?.channels)?runtime.data.channels.slice(0,128):[]).entries())add(point,point?.key||"channel_"+(index+1));
     return [...points.values()];
   }
@@ -1093,7 +1098,8 @@ export function init(ctx) {
     if(isDlt645(definition.protocol))entries.push(["电表地址",config.meterAddress||tr("尚未填写")]);
     if(config.unitId!==undefined)entries.push(["站号 / Unit ID",String(config.unitId)]);
     if(config.pollInterval!==undefined)entries.push(["采集周期（秒）",String(config.pollInterval)]);
-    const points=definition.points||config.mappings||[];
+    if(task.protocol==="http-client"&&config.baseUrl)entries.push(["平台地址",config.baseUrl]);
+    const points=task.protocol==="http-client"?config.mappings||[]:definition.points||config.mappings||[];
     if(points.length)entries.push([service?"服务点数":"采集点数",String(points.length)]);
     if(service&&definition.protocol==="opcua-server"&&points.some(p=>p.writable)){
       if(config.securityMode==="None"||!config.securityMode&&Object.hasOwn(config,"allowWrite"))entries.push(["客户端写入权限",tr(config.allowWrite?"已开放":"未开放")]);
@@ -1106,7 +1112,7 @@ export function init(ctx) {
     if(points.length) {
       const detail=el("details","pl-task-points"),table=el("table","pl-channel-table"),body=el("tbody");detail.append(label("summary","",service?"查看服务点位与来源":"查看点位"));
       for(const point of points.slice(0,128)){
-        const row=el("tr"),address=definition.protocol==="local-io"?tr(point.writable?"可写":"只读"):service?(definition.protocol==="opcua-server"?"ns=2;s="+point.key:(tr({holding:"保持寄存器",input:"输入寄存器",coil:"线圈",discrete:"离散输入"}[point.area]||point.area)+" / "+point.address)):point.di||point.nodeId||point.device||String(point.address??"");
+        const row=el("tr"),address=definition.protocol==="local-io"?tr(point.writable?"可写":"只读"):service?(definition.protocol==="opcua-server"?"ns=2;s="+point.key:(tr({holding:"保持寄存器",input:"输入寄存器",coil:"线圈",discrete:"离散输入"}[point.area]||point.area)+" / "+point.address)):point.di||point.nodeId||point.device||point.path||String(point.address??"");
         row.append(el("td","",point.name||point.key),el("td","",address),el("td","",isDlt645(definition.protocol)?point.unit||"—":point.type||""));if(service)row.append(label("td","",()=>sourcePointLabel(point)),label("td","",point.writable?"可写":"只读"));body.append(row);
       }
       table.append(body);const viewport=el("div","pl-task-point-table");viewport.append(table);detail.append(viewport);root.append(detail);
@@ -1119,7 +1125,8 @@ export function init(ctx) {
     }
     const schema=definition.configSchema||data.protocols.find(p=>p.id===task.protocol)?.configSchema||{};
     let read=()=>{const values=JSON.parse(JSON.stringify(config));for(const [index,pass] of passwords)if(pass.value)values.accounts[index].password=pass.value;return values;};
-    function editFields(values){name=field(fields,service?"服务名称":"设备名称",input("text",setup.name||definition.name||""));name.required=true;name.maxLength=160;return schemaFields(fields,schema,values,[],{instanceId:setup.instanceId,confirmation:true});}
+    function editFields(values){name=field(fields,service?"服务名称":"设备名称",input("text",setup.name||definition.name||""));name.required=true;name.maxLength=160;return schemaFields(fields,schema,values,[],{instanceId:setup.instanceId,confirmation:true,definition});}
+    if(task.protocol==="http-client")connection.open=true;
     if(!service)read=editFields(config);
     const error=el("p","pl-task-error"),stale=label("p","pl-field-help","配置已有更新，请重新载入后核对。"),reload=button("重新载入配置",()=>{record.editing=false;record.signature="";record.error="";renderTaskCard(record,record.task);});
     error.setAttribute("role","status");stale.hidden=reload.hidden=true;form.append(error,stale,reload);
@@ -1190,6 +1197,7 @@ export function init(ctx) {
     record.host.replaceChildren(root);record.update(task);
   }
   function buildNativeReview(task) {
+    if(task.protocol==="http-client")return buildHttpForm(task.nativeDraft,task.id,task.nativeConfig||{},()=>continueTask(task));
     if(task.protocol==="local-io")return localIoPoints(task.nativeDraft);
     if(isService(task.protocol)){
       const root=el("div","pl-native-review");root.append(el("h2","pl-section-title",task.nativeDraft.name),label("p","pl-field-help","服务配置由对话生成，请在确认卡中核对后启动。"),button("通过对话调整",()=>continueTask(task)));
@@ -1414,6 +1422,7 @@ export function init(ctx) {
     if(protocol==="local-io")return localIoPoints(draft);
     if(isService(protocol))return buildServiceCreate(protocol,draft,taskId);
     if(protocol==="opcua-client")return buildUaForm(draft,taskId,continueConversation);
+    if(protocol==="http-client")return buildHttpForm(draft,taskId,config,continueConversation);
     if(protocol==="mqtt-client")return buildMqttForm(draft,taskId,config,continueConversation);
     const root=el("div", "pl-native"), form=el("form"), pointsBox=el("div", "pl-points"), rows=[];
     const meter=isDlt645(protocol),mc=protocol==="melsec-mc",s7=protocol==="siemens-s7",plc=mc||s7;
@@ -1635,6 +1644,7 @@ export function init(ctx) {
     if(isDlt645(protocol))return {...meter,hint:"通过 RS-485 只读抄表。请提供电表地址和要读取的数据项，默认使用 2400、8E1。"};
     if(["modbus-rtu","modbus-tcp"].includes(protocol))return {...meter,hint:protocol==="modbus-rtu"?"通过串口采集设备数据，连接参数可稍后确认。":"通过网络采集 Modbus 设备数据，地址与站号可稍后确认。",address:"例如：192.168.1.10:502，以设备配置为准。"};
     if(protocol==="modbus-dialin")return {placeholder:"例如：现场 DTU 带注册包连到网关 1502 端口，每 10 秒读取电表的电压和电流。",hint:"设备主动连到网关，按注册包识别后由网关轮询；点位定义一次，设备可批量导入。"};
+    if(protocol==="http-client")return {placeholder:"例如，每分钟把温度和湿度以 JSON 上报到 /telemetry。",hint:"网关主动请求 HTTP/HTTPS 接口，可上报或轮询 JSON。请在配置页填写密钥。",address:"例如 https://api.example.com/v1，请勿填写密钥。"};
     if(protocol==="mqtt-client")return {placeholder:"例如：订阅温度主题，解析收到的消息。",hint:"连接已有 MQTT 服务器，按主题订阅或发布消息。",address:"例如：mqtt.example.com:1883，请注明 TCP 或 TLS。"};
     if(protocol==="opcua-client")return {placeholder:"例如：读取温度节点。可添加 NodeId 清单。",hint:"连接 OPC UA 服务器，读取指定节点的数据。",address:"例如：opc.tcp://192.168.1.10:4840"};
     if(["melsec-mc","siemens-s7"].includes(protocol))return {placeholder:protocol==="siemens-s7"?"例如：读取 PLC 数据块，可添加绝对地址表。":"例如：读取 PLC 寄存器，可添加软元件点表。",hint:protocol==="siemens-s7"?"通过经典 S7 TCP 访问 PLC，需确认 CPU 和绝对地址访问设置。":"通过 MC 3E 二进制 TCP 访问 PLC，需确认软元件地址和数据类型。",address:protocol==="siemens-s7"?"例如：192.168.1.10:102，以 PLC 配置为准。":"例如：192.168.1.10:5000，以 PLC 配置为准。"};
@@ -1720,7 +1730,12 @@ export function init(ctx) {
     protocol.classList.add("pl-protocol-select");uiAttr(protocol,"aria-label","选择协议");
     const protocolHint=label("p","pl-field-help pl-protocol-hint","");protocolHint.id="pl-create-protocol-hint";
     protocol.setAttribute("aria-describedby",protocolHint.id);
-    context.append(materials,protocolWrap);tools.append(context);
+    const manualHttp=button("手动配置 HTTP 接口",()=>{
+      const baseUrl=address.value.trim(),target=section("配置插件",{kind:"form"});
+      target.append(buildHttpForm({},"",/^https?:\/\/[^?#@]+$/.test(baseUrl)?{baseUrl}:{}));
+    });
+    manualHttp.classList.add("pl-manual-http");
+    context.append(materials,protocolWrap,manualHttp);tools.append(context);
     form.append(goal,attachments,files,status);composer.append(form,tools);
     const connectionDetails=el("div","pl-connection"), connectionBody=el("div");connectionDetails.id="pl-create-connection";connectionDetails.hidden=true;
     const connectionToggle=iconButton("连接信息（可选）","connection",()=>{closeMenu();setConnection(connectionDetails.hidden);});
@@ -1747,10 +1762,10 @@ export function init(ctx) {
     const mcModel = plcModelField("mcPlcModel", ["MELSEC iQ-R", "MELSEC iQ-F (FX5)", "MELSEC-Q", "MELSEC-L", "MELSEC-F (FX)"]);
     const address=field(networkFields,()=>tr(isService(protocol.value)?protocol.value==="opcua-server"?"端点地址（知道时填写）":"监听地址（知道时填写）":"设备或服务器地址（知道时填写）"),input("text",draft.address||""));address.maxLength=512;
     connectionBody.append(customConnectionWrap,serialFields,networkFields,label("p","pl-field-help","不确定的连接信息可以在对话中补齐。"));
-    function connectionMode(){return protocol.value==="local-io"?"local":protocol.value==="modbus-dialin"?"dialin":["modbus-rtu","modbus-rtu-slave","dlt645-2007"].includes(protocol.value)?"serial":["modbus-tcp","mqtt-client","melsec-mc","siemens-s7","opcua-client","modbus-tcp-server","mqtt-broker","opcua-server"].includes(protocol.value)?"network":connection.value;}
+    function connectionMode(){return protocol.value==="local-io"?"local":protocol.value==="modbus-dialin"?"dialin":["modbus-rtu","modbus-rtu-slave","dlt645-2007"].includes(protocol.value)?"serial":["modbus-tcp","mqtt-client","http-client","melsec-mc","siemens-s7","opcua-client","modbus-tcp-server","mqtt-broker","opcua-server"].includes(protocol.value)?"network":connection.value;}
     let submit=null;
     function updateConnection(){
-      closeMenu();
+      closeMenu();manualHttp.hidden=protocol.value!=="http-client";
       const mode=connectionMode(),guide=creationGuide(protocol.value),focused=document.activeElement===protocol;
       customConnectionWrap.hidden=!["custom","auto"].includes(protocol.value);serialFields.hidden=mode!=="serial";networkFields.hidden=mode!=="network";
       meterAddress.closest(".pl-field").hidden=meterAddress.disabled=!isDlt645(protocol.value);
@@ -1979,6 +1994,439 @@ export function init(ctx) {
       if(!Object.hasOwn(values,name))throw new Error(name);
       const v=values[name];return typeof v==="boolean"?String(v):Number.isFinite(v)?String(v):"null";
     });
+  }
+  // HTTP Client uses the same device picker, point chips, templates and
+  // status cards as MQTT. Preview never calls the configured cloud service.
+  function httpFields(parent,config,context){
+    const definition=context.definition||{},root=el("div","pl-http-client");
+    parent.append(root);
+    const rows=[],list=el("div","pl-points"),simple=el("div","pl-native-grid");
+    const notify=()=>root.dispatchEvent(new Event("input",{bubbles:true}));
+    const flagField=(host,title,checked)=>{
+      const control=field(host,title,input("checkbox"));control.checked=!!checked;return control;
+    };
+    const numberField=(host,title,value,min,max,step=1)=>{
+      const control=field(host,title,input("number",value));
+      Object.assign(control,{min,max,step,required:true});return control;
+    };
+    const textField=(host,title,value,placeholder="",max=1024)=>{
+      const control=field(host,title,input("text",value||""));
+      control.maxLength=max;control.placeholder=placeholder;control.translate=false;control.spellcheck=false;
+      return control;
+    };
+    const slot=(host,value)=>{
+      const pass=field(host,"凭据",input("password"));
+      if(value.password)pass.value=value.password;
+      pass.maxLength=2048;pass.autocomplete="new-password";pass.placeholder=tr(value.passwordSet?"已保存，留空保留":"请在此填写，避免将密钥写入模板");
+      return pass;
+    };
+    // Ordered rows allow repeated query keys. Avoid treating user input as object property names.
+    function pairs(host,title,initial=[],kind="text"){
+      const area=el("details","pl-http-pairs"),box=el("div"),items=[];
+      const summary=label("summary","",title),checks=kind==="checks",secret=kind==="secret";
+      area.open=!!initial.length;area.append(summary,box);host.append(area);
+      function append(item={}){
+        if(items.length>=(checks?8:16))return;
+        const line=el("div","pl-http-row");
+        const key=textField(line,checks?"字段路径":secret?"凭据名称":"参数名",checks?item.path:item.key,checks?"data.code":"",checks?128:96);
+        key.required=true;
+        const val=secret?slot(line,item):textField(line,checks?"等于（JSON 值）":"参数值",checks?JSON.stringify(item.equals??0):item.value,checks?'0 / true / "ok"':"",2048);
+        if(secret&&!item.passwordSet)val.required=true;
+        if(checks)val.required=true;
+        const read=()=>{
+          if(checks){
+            let equals;
+            try{equals=JSON.parse(val.value);}catch{throw Error(tr("回执值请填写 JSON 数字、布尔值或带引号的字符串"));}
+            return {path:key.value.trim(),equals};
+          }
+          return {key:key.value.trim(),...(secret?{password:val.value}:{value:val.value})};
+        };
+        items.push(read);
+        line.append(button("移除",()=>{items.splice(items.indexOf(read),1);line.remove();notify();}));box.append(line);
+      }
+      for(const item of initial)append(item);
+      area.append(button(checks?"添加成功条件":secret?"添加命名凭据":"添加参数",()=>{append();notify();}));
+      return ()=>items.map(read=>read());
+    }
+    const base=textField(root,"平台地址",config.baseUrl||"https://","https://api.example.com/v1");
+    base.type="url";base.required=true;base.dataset.configKey="baseUrl";
+    const warning=label("p","pl-field-help","HTTP 明文仅用于可信网络，不允许携带凭据。");
+    root.append(warning,simple);
+    const auth=field(simple,"身份认证",select([["none","无认证"],["bearer","Bearer Token"],["basic","Basic"],["custom","自定义凭据"]],config.auth||"none"));
+    const username=textField(simple,"用户名",config.username,"",128);
+    const pass=slot(simple,config),clear=flagField(simple,"清除已保存密码",false);
+    let retained=!!config.passwordSet;
+    const hint=label("p","pl-field-help","在路径、参数或 JSON 中用 ${secret} 引用凭据，用 ${secret.name} 引用命名凭据。");
+    function showAuth(){
+      warning.hidden=!base.value.startsWith("http://");hint.hidden=auth.value!=="custom";
+      username.closest("label").hidden=auth.value!=="basic";
+      pass.closest("label").hidden=auth.value==="none";
+      pass.required=!retained&&["basic","bearer"].includes(auth.value);
+      clear.closest("label").hidden=!retained;
+    }
+    auth.addEventListener("change",showAuth);base.addEventListener("input",showAuth);showAuth();
+    root.append(hint);
+    const secrets=pairs(root,"命名凭据",config.secrets,"secret");
+    const headers=pairs(root,"公共请求头",config.headers);
+    root.append(label("p","pl-field-help","业务参数用 ${arg.name}，命名凭据用 ${secret.name}。字符串占位符在 JSON 中需要双引号。"));
+    const advanced=el("details"),limits=el("div","pl-native-grid");
+    advanced.append(label("summary","","高级连接设置"),limits);
+    const conn=numberField(limits,"连接超时（毫秒）",config.connectTimeoutMs??5000,200,30000);
+    const timeout=numberField(limits,"请求超时（毫秒）",config.timeoutMs??15000,200,120000);
+    const spool=numberField(limits,"断线缓存（MB）",config.spoolMb??64,8,1024);
+    const allowPrivate=flagField(advanced,"允许访问指定平台的内网地址",config.allowPrivate);
+    // schemaFields preserves unlisted keys. Only pass the CA so it cannot restore stale connection settings.
+    const ca=schemaFields(advanced,{properties:{caCertificate:{type:"string",title:"受信任 CA 证书",format:"certificate-pem",maxLength:16384}}},{caCertificate:config.caCertificate});
+    advanced.append(label("p","pl-field-help","留空使用系统 CA。更改平台地址、CA 或内网权限后，请重新填写凭据。"));
+    const reenter=label("p","pl-field-help","连接目标已改变，原凭据已清空。请重新填写所需凭据。");
+    reenter.hidden=true;reenter.setAttribute("role","status");
+    root.append(advanced,reenter);
+    const destination=()=>JSON.stringify([base.value.trim(),ca().caCertificate||"",allowPrivate.checked]);
+    let bound=destination();
+    function checkDestination(){
+      const current=destination();
+      if(current===bound)return;
+      bound=current;
+      const inputs=[...root.querySelectorAll('input[type="password"]')];
+      if(retained||inputs.some(p=>p.value||p!==pass))reenter.hidden=false;
+      for(const p of inputs){
+        p.value="";p.placeholder=tr("请在此填写，避免将密钥写入模板");
+        if(p!==pass)p.required=true;
+      }
+      clear.checked=false;retained=false;showAuth();
+    }
+    const response=el("div","pl-http-response");response.setAttribute("role","status");
+    let revision=0;
+    function reset(){checkDestination();revision++;response.replaceChildren();}
+    root.addEventListener("input",reset);root.addEventListener("change",reset);
+    async function test(control,mode,row){
+      await run(control,async()=>{
+        if(!base.reportValidity())return;
+        const cfg=read(),rev=++revision;
+        const rule=row?.key;
+        const target=row?.result||connectionResult;
+        target.after(response);
+        response.replaceChildren(label("p","pl-field-help",mode==="connect"?"正在验证连接…":mode==="preview"?"正在生成预览…":"正在请求平台…"));
+        let job,cancelled=false;
+        try{
+          const d=context.create?.()||definition;
+          job=await request({action:"native.trial",definition:d,config:cfg,instanceId:context.instanceId||"",httpTest:mode,httpRule:rule,confirmed:mode==="send"});
+          if(rev!==revision)return;
+          response.append(button("取消",()=>{cancelled=true;reset();}));
+          for(let count=0;count<Math.ceil((cfg.timeoutMs+5000)/200)&&!cancelled&&root.isConnected&&rev===revision;count++){
+            const item=await request({action:"native.trial.get",id:job.id});
+            if(rev!==revision||cancelled)return;
+            if(item.phase==="running"){await new Promise(resolve=>setTimeout(resolve,200));continue;}
+            const data=item.data||{},report=data.reports?.find(r=>r.key===rule)||data.reports?.[0];
+            const good=item.phase==="trial_success";
+            response.replaceChildren();
+            if(!good){
+              response.append(el("p","pl-error",[report?.httpStatus?"HTTP "+report.httpStatus:"",tr(item.error||report?.error||"请求失败")].filter(Boolean).join(" · ")));return;
+            }
+            if(mode==="preview"){
+              const p=data.preview;
+              if(!p)throw Error(tr("未收到报文预览"));
+              const text=[p.method+" "+p.url,...p.headers,"",p.body?JSON.stringify(JSON.parse(p.body),null,2):""].join("\n");
+              response.append(label("p","pl-field-help","预览不会访问平台。确认后将向以上地址发送一次真实请求。"),el("pre","pl-output pl-report-preview",text),
+                button("确认发送一次",e=>test(e.currentTarget,"send",row),true),button("取消",reset));
+            }else{
+              const message=mode==="connect"?tr("连接成功，尚未发送业务数据"):["HTTP "+report.httpStatus,tr(report.result==="accepted"?"平台已受理":"请求成功"),report.elapsedMs+" ms"].join(" · ");
+              response.append(el("p","pl-field-help",message));
+              if(data.channels?.length)response.append(el("pre","pl-output",JSON.stringify(data.channels,null,2)));
+            }
+            return;
+          }
+          if(!cancelled&&rev===revision)throw Error(tr("请求超时"));
+        }catch(error){if(rev===revision)response.replaceChildren(el("p","pl-error",error.message));}
+        finally{if(job)await request({action:"native.trial.stop",id:job.id}).catch(()=>{});}
+      });
+    }
+    const connectionResult=button("测试连接",e=>test(e.currentTarget,"connect"));
+    const rules=el("fieldset","pl-mqtt-reports");
+    root.append(connectionResult,rules);
+    rules.append(label("legend","","接口规则"),label("p","pl-field-help","每条规则单独设置请求和触发方式。只发送 JSON，GET 不带正文。"),list);
+    function add(spec={},catalog=[]){
+      if(rows.length>=16){note("每台设备最多 16 条上报",true);return;}
+      const poll=spec.mode==="poll",baseKey=poll?"poll":"report";
+      let key=spec.key||baseKey;
+      if(!spec.key)for(let i=2;rows.some(r=>r.key===key);i++)key=baseKey+"_"+i;
+      const card=el("fieldset","pl-point pl-report"),grid=el("div","pl-native-grid");
+      card.append(label("legend","",poll?"轮询数据":"数据上报"),grid);list.append(card);
+      const enabled=flagField(grid,"启用",spec.enabled!==false);
+      const name=textField(grid,"名称",spec.name||key,"",96);
+      const method=field(grid,"请求方法",select((poll?["GET","POST"]:["POST","PUT","PATCH"]).map(k=>[k,k]),spec.method||(poll?"GET":"POST")));
+      const path=textField(card,"接口路径",spec.path||"/","/devices/${deviceId}/data");
+      path.required=true;
+      const args=pairs(card,"业务参数",spec.args),query=pairs(card,"查询参数",spec.query),headers=pairs(card,"请求头",spec.headers);
+      const interval=numberField(grid,"请求周期（秒）",spec.interval??60,1,86400);
+      const manual=flagField(grid,"仅手动发送",spec.manual);
+      const changes=el("div","pl-native-grid");
+      const change=flagField(changes,"变化时立即发送",spec.onChange);
+      const deadband=numberField(changes,"变化死区",spec.deadband??0,0,1e20,"any");
+      const missing=field(changes,"点位缺测",select([["skip","跳过本次"],["null","发送 null"]],spec.missing||"skip"));
+      const cache=flagField(changes,"平台支持去重，允许断线补发",spec.cache);
+      const targetId=textField(changes,"缓存目标标识",spec.targetId,"",96);
+      const replayHelp=label("p","pl-field-help","未引用 ${messageId} 时自动发送 Idempotency-Key。需要轮换认证令牌时，请先填写稳定的设备或租户标识，切换目标时同步更改。");
+      const chooser=el("div"),pointsBox=el("div","pl-report-points");
+      const device=()=>data.instances.find(i=>i.id===spec.instanceId);
+      const source=el("p","pl-report-source");
+      const picks=new Map();
+      const template=el("textarea");template.rows=5;template.maxLength=4096;template.spellcheck=false;template.translate=false;
+      template.value=spec.template||"";
+      const body=el("div"),chips=el("div","pl-report-chips"),preview=el("pre","pl-output pl-report-preview");
+      field(body,"JSON 消息模板",template);body.append(chips,label("p","pl-field-help","预览（当前读数）"),preview);
+      const selected=()=>[...picks].filter(([,node])=>node.checked).map(([key])=>key);
+      let automatic=!spec.template;
+      function drawPoints(items,checked){
+        picks.clear();pointsBox.replaceChildren();
+        source.textContent=device()?.name||spec.instanceId||tr("未选择来源设备，可发送固定 JSON");
+        for(const p of items){
+          if(picks.has(p.key))continue;
+          const check=input("checkbox");check.checked=!checked||checked.includes(p.key);picks.set(p.key,check);
+          const wrap=el("label","pl-report-point");wrap.append(check,el("span","",p.name&&p.name!==p.key?p.name+" · "+p.key:p.key));pointsBox.append(wrap);
+        }
+      }
+      const picker=button("选择来源设备",async()=>{
+        const ref=await pickDevice([],{report:true,title:"选择要上报的设备",hint:"选择一台设备及要发送的点位。",
+          filter:x=>x.instance.id!==context.instanceId&&deviceRef(x.instance,x.pkg).pointCount>0}).catch(pickerError);
+        if(!ref)return;
+        try{
+          const points=(await request({action:"variables",instanceId:ref.instanceId,limit:128}))?.points||[];
+          spec.instanceId=ref.instanceId;
+          if(name.value===key)name.value=device()?.name||key;
+          drawPoints(points);refreshBody();notify();
+        }catch(error){note(error.message,true);}
+      });
+      chooser.append(source,picker,pointsBox);
+      if(!poll){
+        const existing=catalog.length?catalog:sourcePointsFor(spec.instanceId);
+        drawPoints([...existing,...(spec.points||[]).map(key=>({key}))],spec.points);
+        card.append(chooser,changes,replayHelp);
+      }
+      card.append(body);
+      function example(){
+        const values=Object.create(null);
+        const channels=data.runtime.find(r=>r.id===spec.instanceId)?.data?.channels||[];
+        for(const k of selected()){
+          const c=channels.find(p=>p.key===k);
+          values[k]=c&&(!c.quality||["good","uncertain"].includes(c.quality))?c.value:null;
+        }
+        const now=Date.now(),variable={"timestampSec":String(Math.floor(now/1000)),messageId:"preview",deviceId:spec.instanceId||"",secret:"***"};
+        for(const p of args())variable["arg."+p.key]=p.value;
+        try{
+          const sample=template.value.replace(/\$\{(secret\.[^}]+|arg\.[^}]+|secret|deviceId|timestampSec|messageId)\}/g,(_,k)=>{
+            if(k.startsWith("secret."))return "***";
+            if(!Object.hasOwn(variable,k))throw Error(k);
+            return JSON.stringify(variable[k]).slice(1,-1);
+          });
+          const result=JSON.parse(reportRender(sample,values,name.value,data.gateway||"gateway",now));
+          if(!result||typeof result!=="object")throw Error();
+          preview.textContent=JSON.stringify(result,null,2);preview.classList.remove("pl-error");
+        }catch{preview.textContent=tr("请检查 JSON 模板和占位符");preview.classList.add("pl-error");}
+      }
+      function refreshBody(){
+        const keys=selected(),get=method.value==="GET";
+        interval.disabled=manual.checked;change.disabled=manual.checked;deadband.disabled=manual.checked||!change.checked;
+        cache.closest("label").hidden=method.value!=="POST"||manual.checked;
+        targetId.closest("label").hidden=replayHelp.hidden=poll||method.value!=="POST"||manual.checked||!cache.checked;
+        body.hidden=get;
+        if(automatic)template.value=poll?"{}":"{\n  "+['"ts": ${timestamp}',...keys.map(k=>JSON.stringify(k)+": ${"+k+"}")].join(",\n  ")+"\n}";
+        chips.replaceChildren(label("span","pl-field-help","点击插入："));
+        for(const k of [...keys,"gateway",...(poll?[]:["device","deviceId"]),"timestamp","timestampSec","time","messageId","secret"]){
+          const value="${"+k+"}",chip=el("button","pl-chip",value);
+          chip.type="button";chip.translate=false;
+          chip.onclick=()=>{template.setRangeText(value,template.selectionStart,template.selectionEnd,"end");template.focus();template.dispatchEvent(new Event("input",{bubbles:true}));};
+          chips.append(chip);
+        }
+        example();
+      }
+      template.addEventListener("input",()=>{automatic=!template.value;if(automatic)refreshBody();});
+      card.addEventListener("change",refreshBody);card.addEventListener("input",example);
+      const criteria=el("details"),ack=el("div","pl-native-grid");
+      criteria.append(label("summary","","成功条件"),ack);
+      const status=textField(ack,"HTTP 状态码",spec.status,"2xx",3);status.pattern="2[0-9]{2}";
+      const checks=pairs(criteria,"JSON 业务回执",spec.checks,"checks");card.append(criteria);
+      const maps=[],mapping=el("div","pl-points");
+      let timePath,stale,staleAuto=spec.staleAuto===true||spec.staleAfter==null;
+      function addMapping(p={}){
+        const row=el("div","pl-native-grid pl-http-map");
+        const k=textField(row,"点位标识",p.key,"temperature",48);k.pattern="[a-zA-Z0-9_]{1,48}";k.required=true;
+        const labelName=textField(row,"点位名称",p.name,"",96);
+        const jsonPath=textField(row,"字段路径",p.path,"data.values[0].v",128);jsonPath.required=true;
+        const type=field(row,"数值类型",select([["float64","数值"],["bool","开关量"]],p.type||"float64"));
+        const unit=textField(row,"单位",p.unit,"",32);
+        const scale=numberField(row,"倍率",p.scale??1,-1e20,1e20,"any");
+        const offset=numberField(row,"偏移",p.offset??0,-1e20,1e20,"any");
+        const read=()=>({rule:key,key:k.value.trim(),name:labelName.value||k.value.trim(),path:jsonPath.value.trim(),type:type.value,unit:unit.value,scale:+scale.value,offset:+offset.value});
+        read.fill=p=>{k.value=p.key;labelName.value=p.name;jsonPath.value=p.path;type.value=p.type;};
+        row.append(button("移除点位",()=>{row.remove();maps.splice(maps.indexOf(read),1);notify();}));mapping.append(row);maps.push(read);
+      }
+      if(poll){
+        const timing=el("div","pl-native-grid");
+        timePath=textField(timing,"来源时间路径（毫秒）",spec.timePath,"data.ts",128);
+        stale=numberField(timing,"数据过期（秒）",spec.staleAfter??Math.min(604800,interval.value*3),1,604800);
+        const expiryHint=label("p","pl-field-help","过期时间短于请求周期，点位将在下一次轮询前过期。");
+        timing.append(expiryHint);
+        function expiry(){
+          if(staleAuto&&interval.validity.valid)stale.value=String(Math.min(604800,+interval.value*3));
+          expiryHint.hidden=manual.checked||!stale.value||+stale.value>=+interval.value;
+        }
+        for(const type of ["input","change"]){
+          interval.addEventListener(type,expiry);
+          stale.addEventListener(type,()=>{staleAuto=false;expiry();});
+        }
+        manual.addEventListener("change",expiry);expiry();
+        const helper=el("details","pl-http-sample"),sample=el("textarea"),options=el("div","pl-report-chips");
+        sample.rows=4;sample.maxLength=65536;sample.spellcheck=false;sample.translate=false;
+        sample.placeholder='{"data":[{"temperature":25.6,"running":true}]}';
+        helper.append(label("summary","","从响应样例选择点位"));
+        field(helper,"粘贴脱敏 JSON 样例",sample);
+        helper.append(label("p","pl-field-help","样例仅在当前页面解析。点击数值或布尔字段即可添加点位。"),options);
+        sample.addEventListener("input",()=>{
+          options.replaceChildren();
+          if(!sample.value.trim())return;
+          function visit(value,path="",depth=0){
+            if(depth>16||path.length>128||options.childElementCount>=128)return;
+            if(value&&typeof value==="object"){
+              for(const [key,v] of Object.entries(value)){
+                if(!key||/[.\[\]]/.test(key))continue;
+                visit(v,Array.isArray(value)?path+"["+key+"]":path?path+"."+key:key,depth+1);
+              }
+            }else if(path&&(Number.isFinite(value)||typeof value==="boolean")){
+              const pick=el("button","pl-chip",path+" = "+value);pick.type="button";pick.translate=false;
+              pick.onclick=()=>{
+                const current=rows.flatMap(r=>r.maps.map(read=>read()));
+                if(maps.some(read=>read().path===path))return;
+                const empty=maps.find(read=>!read().path&&!read().key);
+                if(!empty&&current.length>=32){note("最多配置 32 个响应点位",true);return;}
+                const base=path.replace(/[^a-zA-Z0-9_]+/g,"_").replace(/^_+|_+$/g,"").slice(0,42)||"value";
+                let k=base;
+                for(let i=2;current.some(p=>p.key===k);i++)k=base+"_"+i;
+                const p={key:k,name:k,path,type:typeof value==="boolean"?"bool":"float64"};
+                if(empty)empty.fill(p);else addMapping(p);
+                notify();
+              };
+              options.append(pick);
+            }
+          }
+          try{visit(JSON.parse(sample.value));}catch{options.append(label("p","pl-field-help","请检查 JSON 样例"));return;}
+          if(!options.childElementCount)options.append(label("p","pl-field-help","样例中没有可用的数值或布尔字段"));
+        });
+        card.append(label("h3","pl-report-title","响应点位"),helper,timing,mapping,button("添加点位",()=>{addMapping();notify();}));
+        for(const p of (config.mappings||definition.points||[]).filter(m=>m.rule===key))addMapping(p);
+        if(!maps.length)addMapping();
+      }
+      const actions=el("div","pl-actions");
+      const row={key,result:actions,maps,read:()=>{
+        const cached=!poll&&!manual.checked&&method.value==="POST"&&cache.checked;
+        return {mode:poll?"poll":"push",key,enabled:enabled.checked,name:name.value,method:method.value,path:path.value.trim(),interval:+interval.value,manual:manual.checked,
+          args:args(),query:query(),headers:headers(),checks:checks(),...(status.value?{status:+status.value}:{}),
+          ...(method.value==="GET"?{}:{template:template.value}),
+          ...(poll?{timePath:timePath.value.trim(),staleAfter:+stale.value,staleAuto}:{instanceId:spec.instanceId||"",points:selected(),onChange:!manual.checked&&change.checked,
+            ...(targetId.value.trim()?{targetId:targetId.value.trim()}:{}),
+            deadband:+deadband.value,missing:missing.value,cache:cached,idempotent:cached})};
+      }};
+      actions.append(button(poll?"预览并试读":"预览并试发",e=>test(e.currentTarget,"preview",row)),
+        button("移除规则",()=>{rows.splice(rows.indexOf(row),1);card.remove();notify();}));
+      card.append(actions);rows.push(row);refreshBody();
+    }
+    for(const r of config.reports||definition.operations||[])add({...r});
+    rules.append(button("添加上报",()=>{add();notify();}),button("添加轮询",()=>{add({mode:"poll"});notify();}));
+    function read(){
+      checkDestination();
+      for(const p of root.querySelectorAll('input[type="password"]')){
+        if(p.required&&!p.value)throw Error(tr("请补齐平台认证凭据"));
+      }
+      return {baseUrl:base.value.trim(),auth:auth.value,username:auth.value==="basic"?username.value:"",
+        password:auth.value==="none"?"":pass.value,clearPassword:clear.checked||auth.value==="none",secrets:secrets(),headers:headers(),allowPrivate:allowPrivate.checked,
+        ...ca(),connectTimeoutMs:+conn.value,timeoutMs:+timeout.value,spoolMb:+spool.value,
+        reports:rows.map(r=>r.read()),mappings:rows.flatMap(r=>r.maps.map(read=>read()))};
+    }
+    return read;
+  }
+  function buildHttpForm(draft={},taskId="",config={},continueConversation){
+    const root=el("div","pl-native"),form=el("form"),meta=el("div","pl-native-grid");
+    root.append(label("h2","pl-section-title","HTTP/HTTPS Client"),form);
+    if(continueConversation)form.append(button("通过对话调整",continueConversation));
+    const name=field(meta,"插件名称",input("text",draft.name||"HTTP/HTTPS Client"));name.required=true;
+    const id=field(meta,"插件 ID",input("text",draft.id||"http-"+instanceCreateId().slice(0,12)));
+    id.required=true;id.pattern="[a-z0-9][a-z0-9\\-]{0,63}";
+    const version=field(meta,"版本",input("text",draft.version||"1.0.0"));version.required=true;
+    const definition=()=>({protocol:"http-client",id:id.value,name:name.value,version:version.value});
+    form.append(meta);
+    const read=httpFields(form,config,{definition:draft,create:definition});
+    const actions=el("div","pl-actions"),feedback=el("p","pl-field-help");
+    const portable=()=>{
+      const cfg=read();
+      const operations=cfg.reports.map(({instanceId,targetId,...operation})=>operation);
+      return {...definition(),operations,points:cfg.mappings};
+    };
+    actions.append(button("校验配置",e=>run(e.currentTarget,async()=>{
+      if(!form.reportValidity())return;
+      await request({action:"native.validate",definition:portable()});
+      uiText(feedback,()=>tr("接口定义有效，请预览并试发以验证平台。"));
+    })),button("保存并配置设备",e=>run(e.currentTarget,async()=>{
+      if(!form.reportValidity())return;
+      const cfg=read(),d=portable();
+      const saved=await request({action:"native.save",taskId,definition:d});
+      await refresh(true);createDraft=null;clearCreateDraft();
+      editInstance(data.plugins.find(p=>p.id===saved.id)||d,null,cfg);
+    }),true));
+    form.append(actions,feedback);
+    return root;
+  }
+  function resolveHttpIssue(node,r,retry){
+    const dialog=el("dialog","pl-confirm"),title=label("h2","",retry?"重试这条异常消息？":"丢弃这条异常消息？");
+    title.id="pl-http-issue-title";dialog.setAttribute("aria-labelledby",title.id);
+    const desc=label("p","pl-muted",retry?"将按原消息 ID 和采样值重新投递。请先确认平台未入库或支持去重。":"仅丢弃当前这条消息，操作无法撤销。");
+    const error=el("p","pl-error"),actions=el("div","pl-actions");
+    let busy=false;
+    const dismiss=()=>{if(!busy){dialog.close();dialog.remove();}};
+    const cancel=button("取消",dismiss),confirm=button(retry?"确认重试":"确认丢弃",async()=>{
+      busy=true;cancel.disabled=confirm.disabled=true;
+      try{
+        await request({action:"http.resolve",id:node.latest.id,rule:r.key,messageId:r.issueId,issueVersion:r.issueVersion,decision:retry?"retry":"discard",confirmed:true});
+        busy=false;dismiss();await refresh(true);
+      }catch(e){error.textContent=e.message;}
+      finally{busy=false;cancel.disabled=confirm.disabled=false;}
+    },true);
+    if(!retry)confirm.classList.add("pl-destructive");
+    actions.append(cancel,confirm);
+    dialog.append(title,el("p","pl-confirm-name",(r.name||r.key)+" · "+r.issueId),desc,error,actions);
+    dialog.oncancel=e=>{e.preventDefault();dismiss();};document.body.append(dialog);dialog.showModal();cancel.focus();
+  }
+  function httpStatus(node,sample){
+    const results={waiting:"等待首次响应",connected:"连接成功",success:"请求成功",accepted:"平台已受理",failed:"请求失败",skipped:"跳过本次",cached:"已缓存",unknown:"结果不确定"};
+    const time=ms=>ms?new Date(ms).toLocaleString(uiLocale()):"—";
+    const rows=(sample.reports||[]).map(r=>[r.name||r.key,r.method,r.httpStatus||"—",
+      tr(results[r.result]||r.result)+(r.error?" · "+tr(r.error):""),time(r.lastMs),time(r.successMs),time(r.nextMs),
+      r.lastMs?r.elapsedMs+" ms":"—",r.sent+" / "+r.failed]);
+    if(!node.reportBox){node.reportBox=el("div","pl-report-status");node.table.after(node.reportBox);}
+    const issues=(sample.reports||[]).filter(r=>r.issueId);
+    const sig=JSON.stringify([rows,sample.spool,issues,uiLocale()]);if(node.reportSignature===sig){
+      if(node.raw.open)node.output.textContent=JSON.stringify(sample,null,2);
+      return;
+    }
+    node.reportSignature=sig;
+    const table=el("table","pl-channel-table"),head=el("thead"),titles=el("tr"),body=el("tbody");
+    node.reportBox.style.overflowX="auto";
+    for(const t of ["规则","请求方法","HTTP","结果","最近请求","最近成功","下次请求","耗时","成功 / 失败"])titles.append(label("th","",t));
+    for(const values of rows){const row=el("tr");for(const v of values)row.append(el("td","",String(v)));body.append(row);}
+    head.append(titles);table.append(head,body);
+    node.reportBox.replaceChildren(label("h3","pl-report-title","接口请求"),table);
+    if(sample.spool?.capacityBytes||sample.spool?.quarantined)node.reportBox.append(el("p","pl-field-help",spoolText(sample.spool,true)));
+    for(const r of issues){
+      const line=el("div","pl-actions");
+      const why=[r.issueReason?tr(r.issueReason):"",r.issueStatus?"HTTP "+r.issueStatus:""].filter(Boolean).join(" · ")||tr("报文渲染失败");
+      line.append(el("span","pl-field-help",[r.name||r.key,fill("异常消息 {n} 条",{n:r.rejected}),time(r.issueMs),why].join(" · ")),
+        button("重试此条",()=>resolveHttpIssue(node,r,true)),button("丢弃此条",()=>resolveHttpIssue(node,r,false)));
+      node.reportBox.append(line);
+    }
+    if(!sample.channels?.length){
+      node.table.hidden=true;node.raw.hidden=false;
+      if(node.output.parentNode!==node.raw)node.raw.append(node.output);
+      if(node.raw.open)node.output.textContent=JSON.stringify(sample,null,2);
+    }
   }
   function mqttReportsFields(parent,list,context){
     const group=el("fieldset","pl-mqtt-reports"),box=el("div","pl-points"),rows=[],summary=el("p","pl-field-help");
@@ -2243,6 +2691,7 @@ export function init(ctx) {
     return ()=>enabled.checked?{enabled:true,topic:topic.value,payload:payload.value,encoding:encoding.value,qos:Number(qos.value),retain:retain.checked}:{enabled:false};
   }
   function schemaFields(parent,schema,value={},path=[],context={}) {
+    if(!path.length&&(schema?.format==="http-client"||context.definition?.protocol==="http-client"))return httpFields(parent,value,context);
     const getters=[],conditions=[],disabled=new WeakMap();let advanced=null;
     for(const [key,spec] of Object.entries(schema.properties || {})){
       if(["__proto__","constructor","prototype"].includes(key))continue;
@@ -2578,7 +3027,7 @@ export function init(ctx) {
     root.append(label("h1", "", title), el("p", "pl-muted", pkg.name || pkg.id));
     if(service)root.append(creationSteps(2),label("p","pl-field-help","保存服务配置后，可在服务详情中启动。"));
     if(isUa(pkg.protocol))form.append(label("p","pl-field-help","新建默认不签名、不加密，可选择仅签名或签名并加密。签名模式需导入应用证书、私钥和对端证书；连接失败不会自动切换模式。"));
-    const name = field(form, service?"服务名称":"设备名称", input("text", instance?.name || (service?pkg.name||pkg.id:isUa(pkg.protocol)?pkg.name||"OPC UA":""))); name.required = true; name.maxLength = 160;
+    const name = field(form, service?"服务名称":"设备名称", input("text", instance?.name || (service||pkg.protocol==="http-client"?pkg.name||pkg.id:isUa(pkg.protocol)?pkg.name||"OPC UA":""))); name.required = true; name.maxLength = 160;
     if(broker)form.append(label("p","pl-field-help","可选择 TLS 或 TCP 通信，设备通过账号密码接入。会话、离线消息及保留消息保存在内存中，重启服务后清空。"));
     if(broker)form.append(label("p","pl-field-help","同一网关同时运行一个 Broker 服务，可在其中配置多个设备账号。"));
     if(server)form.append(label("p","pl-field-help","本地写入只更新网关内存，重启恢复初始值；采集来源写入会发送设备命令，等待设备应答后返回结果。"),...(pkg.protocol==="modbus-rtu-slave"?[]:[label("p","pl-field-help","Modbus TCP 使用明文通信。请设置监听地址和允许访问的客户端，仅向可信网络开放。"),label("p","pl-field-help","配置站号同时兼容直连访问的 0 和 255；其他站号不应答。客户端范围每行填写一个 IPv4 或 CIDR 网段。") ]));
@@ -2589,8 +3038,8 @@ export function init(ctx) {
       const key=isUa(pkg.protocol)?"securityMode":["mqtt-client","mqtt-broker"].includes(pkg.protocol)?"transportSecurity":null;
       if(key&&!Object.hasOwn(config,key))config[key]=isUa(pkg.protocol)?"SignAndEncrypt":"tls";
     }
-    const read = schemaFields(form, pkg.configSchema, config,[],{instanceId:instance?.id});
-    if (pkg.runtime === "native") {
+    const read = schemaFields(form, pkg.configSchema, config,[],{instanceId:instance?.id,definition:pkg});
+    if (pkg.runtime === "native"&&pkg.protocol!=="http-client") {
       const trial = el("div");
       form.addEventListener("input",()=>invalidateTrial(trial));form.addEventListener("change",()=>invalidateTrial(trial));
       form.append(button(pkg.protocol==="opcua-server"?"校验配置":server?pkg.protocol==="modbus-rtu-slave"?"校验串口与映射":"校验监听与映射":broker?"校验配置":pkg.protocol==="mqtt-client"?"验证连接与订阅":"试读一次", e => run(e.currentTarget, async () => {

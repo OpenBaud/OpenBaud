@@ -92,6 +92,12 @@ static cJSON *setup_config(const cJSON *task,const cJSON *definition)
     if(!cJSON_IsObject(config)){cJSON_Delete(config);config=cJSON_CreateObject();}
     cJSON *confirmed=cJSON_Duplicate(previous,1);select_config_security(confirmed,previous,js(definition,"protocol"));
     setup_merge(config,confirmed,0);cJSON_Delete(confirmed);
+    if(!strcmp(js(definition,"protocol"),"http-client")){
+        const char *url=js(answers,"address");
+        if(!field(previous,"baseUrl")&&(!strncmp(url,"https://",8)||!strncmp(url,"http://",7))&&!strpbrk(url,"?#@"))
+            text(config,"baseUrl",url);
+        plugin_http_defaults(config,definition);
+    }
     cJSON *channel=field(field(config,"channels"),"device");
     const cJSON *prior_channel=field(field(previous,"channels"),"device");
     if(cJSON_IsObject(channel)) {
@@ -137,9 +143,13 @@ static int setup_valid(const cJSON *definition,const cJSON *config,char *why,siz
 }
 static int setup_credentials_only(const cJSON *definition,const cJSON *config)
 {
-    if(strcmp(js(definition,"protocol"),"mqtt-broker"))return 0;
+    int http=!strcmp(js(definition,"protocol"),"http-client");
+    if(!http&&strcmp(js(definition,"protocol"),"mqtt-broker"))return 0;
     cJSON *probe=cJSON_Duplicate(config,1),*account;unsigned missing=0;char why[192];
-    cJSON_ArrayForEach(account,field(probe,"accounts"))if(!*js(account,"password")){text(account,"password","validation-only-not-a-credential");missing++;}
+    if(http&&*js(probe,"auth")&&strcmp(js(probe,"auth"),"none")&&!*js(probe,"password")){
+        text(probe,"password","validation-only-not-a-credential");missing++;
+    }
+    cJSON_ArrayForEach(account,field(probe,http?"secrets":"accounts"))if(!*js(account,"password")){text(account,"password","validation-only-not-a-credential");missing++;}
     int valid=missing&&setup_valid(definition,probe,why,sizeof(why));cJSON_Delete(probe);return valid;
 }
 static void setup_revision(const cJSON *task,const cJSON *definition,const cJSON *config,char revision[65])
